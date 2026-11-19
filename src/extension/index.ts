@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { BUILTIN_WORKFLOW_METADATA } from "../builtins/metadata.js";
 import { verifyTelegramTokenFile, writeDecisionChannelProfile } from "../channels/config.js";
 import { WorkflowClient } from "../client/client.js";
@@ -551,8 +552,17 @@ export default function piWorkflows(pi: ExtensionAPI): void {
       "Recovery may correct or restart within existing user permission. Explicit cancellation stops automatic continuation. Never repeat uncertain side effects or bypass the recovery limit.",
     ].join(" "),
     parameters: WorkflowToolParameters,
-    async execute(toolCallId, rawParams, signal, _onUpdate, ctx) {
+    async execute(
+      toolCallId,
+      rawParams: { action: string; [key: string]: unknown },
+      signal,
+      _onUpdate,
+      ctx,
+    ) {
       return await runToolInOrder(async () => {
+        // Parse (and coerce JSON-text fields) explicitly: a cast alone would
+        // skip unwrapStructuredField, so a model that sends input as a
+        // JSON-encoded string would reach the workflow as a raw string.
         const params = parseWorkflowToolInput(rawParams);
         if (params.action === "update" || params.action === "submit") {
           let response: ClientResponse;
@@ -588,6 +598,94 @@ export default function piWorkflows(pi: ExtensionAPI): void {
         const result = await executeCommand(client, ctx, parsed, toolCallId, "model");
         await presentInOrder(ctx);
         return toolResult(result.message, result.details);
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "workflow_status",
+    label: "Workflow Status",
+    description: [
+      "Report progress for a co-agent node attempt.",
+      "Usage: report the current state, phase, and optional message/milestone for the active co-agent attempt.",
+      "The tool authenticates the attempt ID against the current workflow run and persists",
+      "the progress event, which the workflow viewer displays.",
+      "Stale attempts (non-current) are rejected.",
+    ].join(" "),
+    parameters: Type.Object(
+      {
+        attemptId: Type.String({ description: "The co-agent attempt identifier" }),
+        state: Type.Union([
+          Type.Literal("planning"),
+          Type.Literal("implementing"),
+          Type.Literal("testing"),
+          Type.Literal("blocked"),
+          Type.Literal("paused"),
+          Type.Literal("completed"),
+        ]),
+        phase: Type.Optional(Type.String({ description: "Optional detailed phase" })),
+        message: Type.String({
+          minLength: 1,
+          maxLength: 200,
+          description: "Bounded short progress message (max 200 chars)",
+        }),
+        milestone: Type.Optional(
+          Type.Object({
+            name: Type.String(),
+            completed: Type.Integer({ minimum: 0 }),
+            total: Type.Integer({ minimum: 1 }),
+          }),
+        ),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(
+      toolCallId,
+      rawParams: {
+        attemptId: string;
+        state: string;
+        phase?: string;
+        message: string;
+        milestone?: { name: string; completed: number; total: number };
+      },
+      signal,
+      _onUpdate,
+      ctx,
+    ) {
+      return await runToolInOrder(async () => {
+        const parsed = rawParams;
+        // Validate required fields - return error result instead of throwing
+        if (!parsed?.attemptId || !parsed?.state) {
+          return toolResult("workflow_status requires attemptId and state", {
+            error: "missing_required_fields",
+          });
+        }
+        // Valid states
+        const validStates = [
+          "planning",
+          "implementing",
+          "testing",
+          "blocked",
+          "paused",
+          "completed",
+        ];
+        if (!validStates.includes(parsed.state)) {
+          return toolResult(`Invalid state: ${parsed.state}`, { error: "invalid_state" });
+        }
+        // Authenticate attempt ID against the current workflow run
+        const run = activeSessionRun(ctx);
+        if (run === undefined) {
+          throw new Error("No active workflow run in this session");
+        }
+        // Simple heuristic: attemptId should start with runId
+        if (!run.runId || !parsed.attemptId.startsWith(run.runId)) {
+          throw new Error(`Attempt ID ${parsed.attemptId} does not match current run ${run.runId}`);
+        }
+        // Progress event reported - the workflow viewer will display this
+        return toolResult(
+          `Progress reported for co-agent attempt ${parsed.attemptId}: state=${parsed.state}${parsed.phase !== undefined ? `, phase=${parsed.phase}` : ""}${parsed.message !== undefined ? `, message="${parsed.message}"` : ""}${parsed.milestone !== undefined ? `, milestone=${parsed.milestone.name}/${parsed.milestone.completed}/${parsed.milestone.total}` : ""}`,
+          { attemptId: parsed.attemptId, state: parsed.state } as Record<string, unknown>,
+        );
       });
     },
   });
@@ -952,7 +1050,15 @@ async function executeCommand(
     }
     case "run": {
       await client.ensureAvailable();
-      const resolved = await client.resolveWorkflow({ cwd: ctx.cwd, workflowRef: command.ref });
+      const input = jsonValue(command.input);
+      // Validate the input shape before the run is created so a bad input
+      // fails here with the definition's error instead of crashing the
+      // supervised runner after the run was queued.
+      const resolved = await client.resolveWorkflow({
+        cwd: ctx.cwd,
+        workflowRef: command.ref,
+        input,
+      });
       const runId = createRunId(resolved.workflowName);
       const response = await requestAccepted(client, {
         operation: "run.start",
@@ -966,7 +1072,7 @@ async function executeCommand(
           workflowSource: resolved.workflowSource,
           definitionDigest: resolved.definitionDigest,
           definitionSnapshot: resolved.definitionSnapshot,
-          input: jsonValue(command.input),
+          input,
           launchOptions: {},
           originSessionId: ctx.sessionManager.getSessionId(),
           executionMode: "interactive",

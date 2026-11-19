@@ -6,6 +6,7 @@ const NODE_TYPE_GLYPHS: Readonly<Record<WorkflowNodeSnapshot["nodeType"], string
   notify: "!",
   action: "*",
   checkpoint: "◆",
+  "co-agent": "🤖",
 };
 
 /** A stable one-column glyph for a workflow node or action subtype. */

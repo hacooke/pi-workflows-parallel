@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import type {
   ActionNodeDefinition,
   CheckpointNodeDefinition,
+  CoAgentNodeDefinition,
   ComputeNodeDefinition,
   FunctionActionNodeDefinition,
   NotifyNodeDefinition,
@@ -538,6 +539,13 @@ function wrapNode(
           : {}),
       } as CheckpointNodeDefinition;
     }
+    case "co-agent":
+      return {
+        ...common,
+        nodeType: "co-agent",
+        ...(node.role !== undefined ? { role: node.role } : {}),
+        ...(node.skillPath !== undefined ? { skillPath: node.skillPath } : {}),
+      } as CoAgentNodeDefinition;
     case "action":
       if ("exec" in node) {
         const shell = node as ShellActionNodeDefinition;

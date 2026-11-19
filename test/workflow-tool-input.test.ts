@@ -103,6 +103,28 @@ describe("workflow tool input", () => {
     });
   });
 
+  it("unwraps repeated JSON-string encodings of structured fields", () => {
+    const object = { task: "check" };
+    const once = JSON.stringify(object);
+    const twice = JSON.stringify(once);
+    expect(parseWorkflowToolInput({ action: "start", workflow: "monitor", input: twice })).toEqual({
+      action: "start",
+      workflow: "monitor",
+      input: object,
+    });
+    expect(
+      parseWorkflowSubmissionInput({ action: "submit", requestId: "request-1", output: twice }),
+    ).toEqual({ action: "submit", requestId: "request-1", output: object });
+    // An answer that fully unwraps to a value keeps the value.
+    expect(
+      parseWorkflowToolInput({ action: "answer", requestId: "request-1", input: twice }),
+    ).toEqual({
+      action: "answer",
+      requestId: "request-1",
+      input: object,
+    });
+  });
+
   it("wraps free-text answer text like the command path", () => {
     expect(
       parseWorkflowToolInput({ action: "answer", requestId: "request-1", input: "approve now" }),

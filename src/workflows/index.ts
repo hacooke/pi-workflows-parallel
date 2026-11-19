@@ -223,6 +223,7 @@ export type {
   AgentStepSubmission,
   ActionNodeDefinition,
   CheckpointNodeDefinition,
+  CoAgentNodeDefinition,
   ConversationRange,
   ComputeNodeDefinition,
   FunctionActionNodeDefinition,

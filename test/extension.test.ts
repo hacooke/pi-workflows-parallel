@@ -60,6 +60,16 @@ function makePi(options: {
   const shortcuts = new Map<string, (ctx: unknown) => void>();
   const listeners = new Map<string, Array<(event: unknown, ctx: FakeContext) => Promise<void>>>();
   const commands = new Map<string, (args: string, ctx: FakeContext) => Promise<void>>();
+  const tools = new Map<
+    string,
+    (
+      toolCallId: string,
+      params: Record<string, unknown>,
+      signal: AbortSignal,
+      onUpdate: (update: unknown) => void,
+      ctx: FakeContext,
+    ) => Promise<unknown>
+  >();
   let tool:
     | ((
         toolCallId: string,
@@ -105,8 +115,17 @@ function makePi(options: {
     ) {
       commands.set(name, spec.handler);
     },
-    registerTool(spec: { execute: typeof tool }) {
-      tool = spec.execute;
+    registerTool(spec: {
+      name: string;
+      execute: (
+        toolCallId: string,
+        params: Record<string, unknown>,
+        signal: AbortSignal,
+        onUpdate: (update: unknown) => void,
+        ctx: FakeContext,
+      ) => Promise<unknown>;
+    }) {
+      tools.set(spec.name, spec.execute);
     },
     registerShortcut(shortcut: string, spec: { handler: (context: unknown) => void }) {
       shortcuts.set(shortcut, spec.handler);
@@ -162,8 +181,13 @@ function makePi(options: {
       await command(args, ctx);
     },
     runTool: async (toolCallId: string, params: Record<string, unknown>) => {
-      if (tool === undefined) throw new Error("workflow tool was not registered");
-      return await tool(toolCallId, params, new AbortController().signal, () => {}, ctx);
+      // Extract tool name from toolCallId (format: "toolName-action" or just use workflow tool)
+      // For backwards compatibility, default to "workflow" tool
+      const toolName = toolCallId.includes("-")
+        ? (toolCallId.split("-")[0] ?? "workflow")
+        : "workflow";
+      const execute = tools.get(toolName) ?? tools.get("workflow")!;
+      return await execute(toolCallId, params, new AbortController().signal, () => {}, ctx);
     },
     emit: async (name: string, event: unknown = {}) => {
       for (const listener of listeners.get(name) ?? []) await listener(event, ctx);
@@ -1229,6 +1253,27 @@ describe("pi-workflows workflow server extension", () => {
         store.close();
       }
     }, 30_000);
+    await fake.emit("session_shutdown");
+  }, 60_000);
+
+  it("coerces a JSON-encoded string input on the model-facing tool path", async () => {
+    const { cwd } = await setupProject();
+    const fake = makePi({ cwd, persistSentMessages: false });
+    await fake.emit("session_start");
+    const result = (await fake.runTool("start-string-input", {
+      action: "start",
+      workflow: "plain-summary",
+      input: JSON.stringify({
+        purpose: "tool coercion check",
+        source: "body text",
+        maxChars: 200,
+        maxSentences: 2,
+      }),
+    })) as { content?: { text?: string }[]; isError?: boolean };
+    expect(result.isError).toBeUndefined();
+    const text = result.content?.[0]?.text ?? "";
+    expect(text).toContain("Created workflow run plain-summary");
+    await fake.runCommand("cancel");
     await fake.emit("session_shutdown");
   }, 60_000);
 

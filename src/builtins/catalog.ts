@@ -3,6 +3,7 @@ import autodocWorkflow from "./autodoc.workflow.js";
 import autoimplementWorkflow from "./autoimplement.workflow.js";
 import autoplanWorkflow from "./autoplan.workflow.js";
 import changeVerificationWorkflow from "./change-verification.workflow.js";
+import coAgentMinimalWorkflow from "./co-agent-minimal.workflow.js";
 import monitorWorkflow from "./monitor.workflow.js";
 import plainSummaryWorkflow from "./plain-summary.workflow.js";
 import planApprovalWorkflow from "./plan-approval.workflow.js";
@@ -17,6 +18,7 @@ export const builtinWorkflowCatalog = new BuiltinWorkflowCatalog([
   { id: "autoimplement", revision: "14", definition: autoimplementWorkflow },
   { id: "plan-approval", revision: "4", definition: planApprovalWorkflow },
   { id: "sanity-check", revision: "6", definition: sanityCheckWorkflow },
+  { id: "co-agent-minimal", revision: "1", definition: coAgentMinimalWorkflow },
   {
     id: "change-verification",
     revision: "2",

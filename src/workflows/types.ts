@@ -462,12 +462,45 @@ export type CheckpointNodeDefinition = WorkflowNodeCommon & {
   humanDecision?: HumanDecisionNodeContract;
 };
 
+/** A first-class co-agent node that launches a native Pi worker via herdr-core/hc.
+ *  The worker receives a role, skill, and task prompt, and returns a structured result.
+ * 
+ *  role: Identifies the agent role (e.g. "planner", "dev", "reviewer")
+ *  skillPath: Path to the Pi skill (for --skill flag in hc run)
+ *  prompt: Function that generates the task prompt from workflow context
+ *  projectCwd: Existing worktree path (no automated creation in MVP)
+ *  allowedTools: Optional tool allowlist for the Pi worker
+ *  timeoutMs: Per-node timeout (null disables, omitted uses engine default)
+ *  resultSchema: Optional JSON schema for result validation
+ *  paneRetention: "on-success" | "on-failure" | "always" | "never" 
+ *    (since no Herdr TUI pane, this indicates worker retention policy)
+ *  blockedRecovery: "manual" | "idempotent"
+ * 
+ *  Key differences from Herdr TUI integration:
+ *  - Uses hc run --json --name <id> -- <pi> --skill <path> -- <task>
+ *  - Worker identity = herdr-core terminal address, NOT Herdr workspace/pane/agent
+ *  - No piw pane, viewer.mjs, or herdr-plugin.toml involved
+ */
+export type CoAgentNodeDefinition = WorkflowNodeCommon & {
+  nodeType: "co-agent";
+  role: string;
+  skillPath: string;
+  prompt: (context: WorkflowNodeContext) => MaybePromise<string>;
+  projectCwd: string;
+  allowedTools?: string[];
+  timeoutMs?: number | null;
+  resultSchema?: string;
+  paneRetention: "on-success" | "on-failure" | "always" | "never";
+  blockedRecovery: "manual" | "idempotent";
+};
+
 export type WorkflowNodeDefinition =
   | AgentNodeDefinition
   | ComputeNodeDefinition
   | NotifyNodeDefinition
   | ActionNodeDefinition
-  | CheckpointNodeDefinition;
+  | CheckpointNodeDefinition
+  | CoAgentNodeDefinition;
 
 /** Runtime parser that also carries its normalized TypeScript result type. */
 export type WorkflowValueParser<T> = (value: unknown) => MaybePromise<T>;

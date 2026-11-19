@@ -20,6 +20,7 @@ describe("bundled workflow skills", () => {
       "autodoc",
       "autoimplement",
       "autoplan",
+      "co-agent-minimal",
       "monitor",
       "pi-workflows",
       "sanity-check",

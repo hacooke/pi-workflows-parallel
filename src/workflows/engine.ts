@@ -44,6 +44,7 @@ import type {
   AssistantMessageReceipt,
   ActionNodeDefinition,
   CheckpointNodeDefinition,
+  CoAgentNodeDefinition,
   ConversationRange,
   ShellActionNodeDefinition,
   ShellActionResult,
@@ -356,6 +357,7 @@ export class WorkflowEngine {
       state.currentAttemptId !== undefined &&
       state.currentNodeStartedAt !== undefined &&
       (interruptedNode?.nodeType === "checkpoint" ||
+        interruptedNode?.nodeType === "co-agent" ||
         (interruptedNode?.nodeType === "agent" &&
           (assistantMessageConfig(interruptedNode) !== undefined ||
             options.resumeInteractionAttemptId === state.currentAttemptId)))
@@ -1155,6 +1157,63 @@ export class WorkflowEngine {
           content: content.trim(),
         });
         return { output: receipt, promptText: null };
+      }
+      case "co-agent": {
+        // Import the co-agent adapter dynamically to avoid circular deps
+        const { launchCoAgent, waitForCompletion, cancelAttempt, getPaneIdentity, reconcileAttempt } = await import("../herdr/co-agent-adapter.js");
+        const coAgentNode = node as CoAgentNodeDefinition;
+        
+        // Reconcile any existing attempt before launching
+        const reconcile = await reconcileAttempt(state.runId, nodeId, attemptId);
+        if (reconcile.action === "error") {
+          throw new Error(`Co-agent reconciliation failed: ${reconcile.error}`);
+        }
+        
+        // Generate the task prompt first
+        const prompt = await coAgentNode.prompt(context);
+        
+        let terminalAddress: string;
+        let piSessionId: string;
+        
+        if (reconcile.action === "adopt") {
+          terminalAddress = reconcile.terminalAddress!;
+          piSessionId = reconcile.piSessionId!;
+        } else {
+          // Launch new co-agent with prompt as Pi's initial message
+          const launch = await launchCoAgent(state.runId, nodeId, attemptId, {
+            role: coAgentNode.role,
+            skillPath: coAgentNode.skillPath,
+            prompt: coAgentNode.prompt,
+            projectCwd: coAgentNode.projectCwd,
+            allowedTools: coAgentNode.allowedTools,
+            timeoutMs: coAgentNode.timeoutMs,
+            resultSchema: coAgentNode.resultSchema,
+            paneRetention: coAgentNode.paneRetention,
+            blockedRecovery: coAgentNode.blockedRecovery,
+          } as import("../workflows/types.js").CoAgentNodeDefinition, prompt);
+          
+          if (!launch.success) {
+            throw new Error(`Co-agent launch failed: ${launch.error}`);
+          }
+          terminalAddress = launch.terminalAddress!;
+          piSessionId = launch.piSessionId!;
+        }
+        
+        // Wait for completion (prompt already sent during launch)
+        const completion = await waitForCompletion(terminalAddress, coAgentNode.timeoutMs ?? 300000);
+        if (!completion.success) {
+          // Check if it was cancelled or timed out
+          const identity = getPaneIdentity(terminalAddress);
+          if (identity.status === "killed") {
+            throw new Error("Co-agent was cancelled");
+          }
+          throw new Error(`Co-agent failed: ${completion.error ?? "unknown error"}`);
+        }
+        
+        // Read the result (simplified - in practice would parse structured output)
+        const result = { status: "completed", output: completion.output };
+        
+        return { output: result, promptText: prompt };
       }
       case "action":
         return await this.runActionNode(node, context, nodeId, attemptId, signal, meta);

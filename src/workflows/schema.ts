@@ -2,6 +2,7 @@ import type {
   AgentNodeDefinition,
   ActionNodeDefinition,
   CheckpointNodeDefinition,
+  CoAgentNodeDefinition,
   ComputeNodeDefinition,
   FunctionActionNodeDefinition,
   NotifyNodeDefinition,
@@ -221,6 +222,70 @@ export function assertValidCheckpointNode(
   assertCommonNodeFields(node, nodeId);
 }
 
+export function assertValidCoAgentNode(
+  node: CoAgentNodeDefinition,
+  nodeId = "co-agent",
+): void {
+  if (typeof node.role !== "string" || node.role.length === 0) {
+    fail(`node ${nodeId} requires a non-empty role string`);
+  }
+  if (typeof node.skillPath !== "string" || node.skillPath.length === 0) {
+    fail(`node ${nodeId} requires a non-empty skillPath string`);
+  }
+  if (typeof node.prompt !== "function") {
+    fail(`node ${nodeId} requires a prompt function`);
+  }
+  if (typeof node.projectCwd !== "string" || node.projectCwd.length === 0) {
+    fail(`node ${nodeId} requires a non-empty projectCwd string`);
+  }
+  if (
+    node.allowedTools !== undefined &&
+    (!Array.isArray(node.allowedTools) ||
+      node.allowedTools.some(
+        (name) =>
+          typeof name !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(name) ||
+          name === "workflow",
+      ) ||
+      new Set(node.allowedTools).size !== node.allowedTools.length)
+  ) {
+    fail(`node ${nodeId} allowedTools must contain unique exact tool names other than workflow`);
+  }
+  if (node.timeoutMs !== undefined && node.timeoutMs !== null) {
+    if (
+      typeof node.timeoutMs !== "number" ||
+      !Number.isFinite(node.timeoutMs) ||
+      node.timeoutMs <= 0
+    ) {
+      fail(`node ${nodeId} timeoutMs must be null, a finite positive number, or undefined`);
+    }
+  }
+  if (node.resultSchema !== undefined && typeof node.resultSchema !== "string") {
+    fail(`node ${nodeId} resultSchema must be a string when provided`);
+  }
+  if (
+    node.paneRetention !== undefined &&
+    node.paneRetention !== "on-success" &&
+    node.paneRetention !== "on-failure" &&
+    node.paneRetention !== "always" &&
+    node.paneRetention !== "never"
+  ) {
+    fail(
+      `node ${nodeId} paneRetention must be "on-success", "on-failure", "always", or "never"`,
+    );
+  }
+  if (
+    node.blockedRecovery !== undefined &&
+    node.blockedRecovery !== "manual" &&
+    node.blockedRecovery !== "idempotent"
+  ) {
+    fail(
+      `node ${nodeId} blockedRecovery must be "manual" or "idempotent"`,
+    );
+  }
+  assertCommonNodeFields(node, nodeId);
+}
+
 function assertValidNode(node: WorkflowNodeDefinition, nodeId: string): void {
   switch (node.nodeType) {
     case "agent":
@@ -237,6 +302,9 @@ function assertValidNode(node: WorkflowNodeDefinition, nodeId: string): void {
       return;
     case "checkpoint":
       assertValidCheckpointNode(node, nodeId);
+      return;
+    case "co-agent":
+      assertValidCoAgentNode(node, nodeId);
       return;
     default:
       fail(
