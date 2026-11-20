@@ -41,7 +41,7 @@ Do not start a second co-agent-minimal run for the same task while one is active
 ## How the run behaves
 
 - The workflow spawns exactly one co-agent in a Herdr terminal and waits for its `workflow_status` report.
-- The co-agent reports progress with `workflow_status` and finishes by reporting state `completed` with a summary message.
-- The run has two steps: the co-agent step, then a compute step that returns the co-agent's status and message as the final output.
-- The worker's tools are limited to `read`, `write`, `edit`, and `bash`. It cannot call the `workflow` tool to submit results.
+- The co-agent reports progress with `workflow_status` and finishes by reporting state `completed` with a summary message. A `failed` report, a missing report, or a killed terminal fails the attempt.
+- The run has two steps: the co-agent step, then a compute step that returns the co-agent's reported status and message as the final output.
+- The worker's tools are limited to `read`, `write`, `edit`, `bash`, and its own `workflow_status` reporting tool. It cannot call the `workflow` tool to submit results.
 - On success the Herdr pane is kept; on failure the run stops for manual recovery. Restart the run explicitly when the user asks for a fresh attempt.

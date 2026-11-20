@@ -14,7 +14,45 @@
  */
 
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
 import type { CoAgentNodeDefinition } from "../workflows/types.js";
+import {
+  CO_AGENT_STATUS_FILE_ENV,
+  CO_AGENT_STATUS_SCHEMA,
+  TERMINAL_CO_AGENT_STATES,
+  type CoAgentStatusReport,
+} from "./co-agent-bridge.js";
+
+/** The co-agent status bridge extension, resolved from dist or src. */
+const CO_AGENT_BRIDGE_PATH = ["./co-agent-bridge.js", "./co-agent-bridge.ts"]
+  .map((candidate) => fileURLToPath(new URL(candidate, import.meta.url)))
+  .find((candidate) => fs.existsSync(candidate));
+
+/** Build the status file path for one co-agent attempt. */
+export function coAgentStatusFilePath(runId: string, nodeId: string, attemptId: string): string {
+  const safe = `${runId}-${nodeId}-${attemptId}`.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 120);
+  return `${os.tmpdir()}/pi-workflows-co-agent-${safe}.json`;
+}
+
+/** Read and validate the latest co-agent status report, if one exists. */
+export function readCoAgentStatus(filePath: string): CoAgentStatusReport | undefined {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      (parsed as { schema?: unknown }).schema === CO_AGENT_STATUS_SCHEMA &&
+      typeof (parsed as { state?: unknown }).state === "string"
+    ) {
+      return parsed as CoAgentStatusReport;
+    }
+  } catch {
+    // No report yet, a partial write, or unreadable content: keep polling.
+  }
+  return undefined;
+}
 
 /**
  * Run an hc command and capture output.
@@ -37,11 +75,13 @@ function hc(
 function hcTry(
   args: string[],
   timeoutMs: number = 30000,
+  env?: NodeJS.ProcessEnv,
 ): { stdout: string; stderr: string; exitCode: number; error: Error | null } {
   try {
     const result = execFileSync("hc", args, {
       encoding: "utf8",
       timeout: timeoutMs,
+      ...(env === undefined ? {} : { env }),
     });
     return { stdout: result, stderr: "", exitCode: 0, error: null };
   } catch (error: any) {
@@ -88,13 +128,28 @@ export function launchCoAgent(
   success: boolean;
   terminalAddress: string;
   piSessionId: string;
+  statusFile?: string | undefined;
   error?: string | undefined;
   launchOutput?: string | undefined;
 } {
   const terminalName = coAgentTerminalName(runId, nodeId, attemptId);
+  if (CO_AGENT_BRIDGE_PATH === undefined) {
+    return {
+      success: false,
+      terminalAddress: "",
+      piSessionId: "",
+      error: "The pi-workflows co-agent status bridge is missing from this installation",
+    };
+  }
   // Use full path to pi to ensure it's found regardless of PATH
   const piPath = "/home/harry/.pi/agent/bin/pi";
-  // Pass the prompt directly as Pi's initial message (the task after `--`)
+  const statusFile = coAgentStatusFilePath(runId, nodeId, attemptId);
+  try {
+    fs.rmSync(statusFile, { force: true });
+  } catch {}
+  // Launch the worker with only the status bridge extension, so the worker
+  // can report progress and completion through the workflow_status tool.
+  // Pass the prompt directly as Pi's initial message (the task after `--`).
   const cmd = [
     "run",
     "--json",
@@ -102,12 +157,18 @@ export function launchCoAgent(
     terminalName,
     "--",
     piPath,
+    "--no-extensions",
+    "-e",
+    CO_AGENT_BRIDGE_PATH,
     "--skill",
     config.skillPath,
     "--",
     prompt,
   ];
-  const result = hcTry(cmd, 30000);
+  const result = hcTry(cmd, 30000, {
+    ...process.env,
+    [CO_AGENT_STATUS_FILE_ENV]: statusFile,
+  });
 
   if (result.exitCode !== 0) {
     return {
@@ -146,6 +207,7 @@ export function launchCoAgent(
     success: true,
     terminalAddress: String(parsed.address),
     piSessionId: parsed.agent ? String(parsed.agent) : "",
+    statusFile,
     error: undefined,
     launchOutput: result.stdout,
   };
@@ -168,75 +230,73 @@ export function submitTask(
 }
 
 /**
- * Wait for task completion by observing the hc terminal lifecycle.
+ * Wait for a co-agent attempt to finish by polling its status reports.
+ *
+ * The worker reports progress and completion through the workflow_status
+ * tool, which writes a status file. Terminal death without a completed
+ * report is a failure; the terminal screen is never read.
  */
 export function waitForCompletion(
   terminalAddress: string,
   timeoutMs: number = 300000,
+  statusFile?: string | undefined,
 ): Promise<{
   success: boolean;
-  terminated: boolean;
-  exitCode?: number | undefined;
-  output?: string | undefined;
+  status: "completed" | "failed" | "timeout" | "cancelled";
+  message?: string | undefined;
   error?: string | undefined;
   waitedMs: number;
 }> {
   return new Promise((resolve) => {
     const startMs = Date.now();
-    let waitExited = false;
-    let waitOutput: string | null = null;
-    let waitError: string | null = null;
-
-    try {
-      const waitResult = execFileSync("hc", ["wait", terminalAddress], {
-        encoding: "utf8",
-        timeout: timeoutMs,
-      });
-      waitExited = true;
-      waitOutput = waitResult;
-    } catch (error: any) {
-      waitOutput = error.stdout || error.stderr || String(error);
-    }
-
-    let output: string | null = null;
-    let exitCode: number | undefined;
-    let errorMsg: string | null = null;
-
-    try {
-      const readResult = execFileSync("hc", ["read", terminalAddress], {
-        encoding: "utf8",
-        timeout: 10000,
-      });
-      output = readResult;
-    } catch {}
-
-    try {
-      const lsResult = execFileSync("hc", ["ls", "--all", "--json"], {
-        encoding: "utf8",
-        timeout: 5000,
-      });
-      const lsParsed = JSON.parse(lsResult);
-      const terminal = lsParsed.terminals?.find((t: any) => t.address === terminalAddress);
-      if (terminal) {
-        exitCode = terminal.exit_code as number;
-        if (terminal.reason) {
-          errorMsg = String(terminal.reason);
-        } else if (terminal.status && terminal.status !== "working") {
-          errorMsg = `status: ${String(terminal.status)}`;
+    const deadline = startMs + Math.max(1000, timeoutMs);
+    const poll = (): void => {
+      const waitedMs = Date.now() - startMs;
+      if (statusFile !== undefined) {
+        const report = readCoAgentStatus(statusFile);
+        if (report !== undefined) {
+          if (report.state === "completed") {
+            resolve({ success: true, status: "completed", message: report.message, waitedMs });
+            return;
+          }
+          if (TERMINAL_CO_AGENT_STATES.has(report.state)) {
+            resolve({
+              success: false,
+              status: "failed",
+              message: report.message,
+              error: `Co-agent reported state '${report.state}'${report.message === undefined ? "" : `: ${report.message}`}`,
+              waitedMs,
+            });
+            return;
+          }
         }
       }
-    } catch {}
-
-    const waitedMs = Date.now() - startMs;
-
-    resolve({
-      success: waitExited || output !== null,
-      terminated: waitExited,
-      exitCode,
-      output: output || undefined,
-      error: errorMsg || undefined,
-      waitedMs,
-    });
+      const identity = getPaneIdentity(terminalAddress);
+      if (identity.status === "killed") {
+        resolve({ success: false, status: "cancelled", error: "Co-agent was cancelled", waitedMs });
+        return;
+      }
+      if (identity.status === "finished") {
+        resolve({
+          success: false,
+          status: "failed",
+          error: "Co-agent exited without reporting completed status",
+          waitedMs,
+        });
+        return;
+      }
+      if (Date.now() >= deadline) {
+        resolve({
+          success: false,
+          status: "timeout",
+          error: "Co-agent status wait timed out",
+          waitedMs,
+        });
+        return;
+      }
+      setTimeout(poll, 500);
+    };
+    poll();
   });
 }
 

@@ -1160,59 +1160,70 @@ export class WorkflowEngine {
       }
       case "co-agent": {
         // Import the co-agent adapter dynamically to avoid circular deps
-        const { launchCoAgent, waitForCompletion, cancelAttempt, getPaneIdentity, reconcileAttempt } = await import("../herdr/co-agent-adapter.js");
+        const { launchCoAgent, waitForCompletion, reconcileAttempt, coAgentStatusFilePath } =
+          await import("../herdr/co-agent-adapter.js");
         const coAgentNode = node as CoAgentNodeDefinition;
-        
+
         // Reconcile any existing attempt before launching
         const reconcile = await reconcileAttempt(state.runId, nodeId, attemptId);
         if (reconcile.action === "error") {
           throw new Error(`Co-agent reconciliation failed: ${reconcile.error}`);
         }
-        
+
         // Generate the task prompt first
         const prompt = await coAgentNode.prompt(context);
-        
+
         let terminalAddress: string;
         let piSessionId: string;
-        
+        let statusFile: string | undefined;
+
         if (reconcile.action === "adopt") {
           terminalAddress = reconcile.terminalAddress!;
           piSessionId = reconcile.piSessionId!;
+          // The adopted worker reports to the status file of its original attempt.
+          statusFile = coAgentStatusFilePath(state.runId, nodeId, reconcile.existingAttemptId);
         } else {
           // Launch new co-agent with prompt as Pi's initial message
-          const launch = await launchCoAgent(state.runId, nodeId, attemptId, {
-            role: coAgentNode.role,
-            skillPath: coAgentNode.skillPath,
-            prompt: coAgentNode.prompt,
-            projectCwd: coAgentNode.projectCwd,
-            allowedTools: coAgentNode.allowedTools,
-            timeoutMs: coAgentNode.timeoutMs,
-            resultSchema: coAgentNode.resultSchema,
-            paneRetention: coAgentNode.paneRetention,
-            blockedRecovery: coAgentNode.blockedRecovery,
-          } as import("../workflows/types.js").CoAgentNodeDefinition, prompt);
-          
+          const launch = await launchCoAgent(
+            state.runId,
+            nodeId,
+            attemptId,
+            {
+              role: coAgentNode.role,
+              skillPath: coAgentNode.skillPath,
+              prompt: coAgentNode.prompt,
+              projectCwd: coAgentNode.projectCwd,
+              allowedTools: coAgentNode.allowedTools,
+              timeoutMs: coAgentNode.timeoutMs,
+              resultSchema: coAgentNode.resultSchema,
+              paneRetention: coAgentNode.paneRetention,
+              blockedRecovery: coAgentNode.blockedRecovery,
+            } as import("../workflows/types.js").CoAgentNodeDefinition,
+            prompt,
+          );
+
           if (!launch.success) {
             throw new Error(`Co-agent launch failed: ${launch.error}`);
           }
           terminalAddress = launch.terminalAddress!;
           piSessionId = launch.piSessionId!;
+          statusFile = launch.statusFile;
         }
-        
-        // Wait for completion (prompt already sent during launch)
-        const completion = await waitForCompletion(terminalAddress, coAgentNode.timeoutMs ?? 300000);
+
+        // Wait for the worker's status reports (prompt already sent during
+        // launch). Completion is the worker's own reported status, never a
+        // terminal screen read.
+        const completion = await waitForCompletion(
+          terminalAddress,
+          coAgentNode.timeoutMs ?? 300000,
+          statusFile,
+        );
         if (!completion.success) {
-          // Check if it was cancelled or timed out
-          const identity = getPaneIdentity(terminalAddress);
-          if (identity.status === "killed") {
-            throw new Error("Co-agent was cancelled");
-          }
           throw new Error(`Co-agent failed: ${completion.error ?? "unknown error"}`);
         }
-        
-        // Read the result (simplified - in practice would parse structured output)
-        const result = { status: "completed", output: completion.output };
-        
+
+        const result = { status: completion.status, message: completion.message ?? "" };
+
         return { output: result, promptText: prompt };
       }
       case "action":
