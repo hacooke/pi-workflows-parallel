@@ -150,6 +150,8 @@ export function launchCoAgent(
   // Launch the worker with only the status bridge extension, so the worker
   // can report progress and completion through the workflow_status tool.
   // Pass the prompt directly as Pi's initial message (the task after `--`).
+  // Include workflow_status in allowedTools so the model can call it.
+  const tools = [...(config.allowedTools ?? []), "workflow_status"];
   const cmd = [
     "run",
     "--json",
@@ -162,6 +164,8 @@ export function launchCoAgent(
     CO_AGENT_BRIDGE_PATH,
     "--skill",
     config.skillPath,
+    "--tools",
+    tools.join(","),
     "--",
     prompt,
   ];
