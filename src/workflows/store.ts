@@ -191,6 +191,52 @@ export type CoAgentReportResult =
   | { accepted: true; report: CoAgentReportRecord }
   | { accepted: false; reason: "duplicate" | "closed"; report?: CoAgentReportRecord };
 
+/**
+ * Launch intent recorded before the backend is asked to spawn a worker. The owning run is the
+ * `runId` scope argument of `beginCoAgentLaunch`, so every co-agent operation is scoped the same
+ * way.
+ */
+export type CoAgentBeginLaunchRequest = {
+  attemptId: string;
+  nodeId: string;
+  terminalName: string;
+  orchestratorKey: string;
+};
+
+/** Backend identity returned by a successful co-agent spawn. */
+export type CoAgentCompleteLaunchRequest = {
+  attemptId: string;
+  backendId: string;
+  terminalName: string;
+  inboxKey?: string;
+};
+
+/** An existing worker adopted by a resumed or restarted runner. */
+export type CoAgentAdoptRequest = {
+  attemptId: string;
+  backendId?: string;
+  terminalName?: string;
+  inboxKey?: string;
+};
+
+export type CoAgentAmbiguousRequest = { attemptId: string; error: string };
+
+export type CoAgentReportRequest = {
+  attemptId: string;
+  reportId: string;
+  state: CoAgentReportState;
+  message: string;
+  data?: JsonValue;
+};
+
+export type CoAgentReportReminderRequest = {
+  attemptId: string;
+  reminderNumber: number;
+  message: string;
+};
+
+export type CoAgentCloseRequest = { attemptId: string; error?: string };
+
 export type WorkflowRunDisplayState = {
   status: WorkflowRunState["status"];
   paused: boolean;
@@ -285,6 +331,49 @@ export interface WorkflowExecutionStore {
     result?: JsonValue;
     error?: string;
   }): Promise<void>;
+  /**
+   * Records the durable launch intent before a co-agent backend spawn. Every co-agent operation is
+   * scoped to `runId`, so a runner cannot read or write another run's co-agent row.
+   */
+  beginCoAgentLaunch(
+    runId: string,
+    request: CoAgentBeginLaunchRequest,
+  ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Records the backend identity returned by a co-agent spawn. */
+  completeCoAgentLaunch(
+    runId: string,
+    request: CoAgentCompleteLaunchRequest,
+  ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Records that an existing co-agent worker was adopted instead of spawned. */
+  markCoAgentAdopted(
+    runId: string,
+    request: CoAgentAdoptRequest,
+  ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Records an ambiguous co-agent launch outcome. */
+  markCoAgentAmbiguous(
+    runId: string,
+    request: CoAgentAmbiguousRequest,
+  ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Records the first accepted terminal co-agent report. */
+  recordCoAgentReport(
+    runId: string,
+    request: CoAgentReportRequest,
+  ): CoAgentReportResult | Promise<CoAgentReportResult>;
+  /** Records one bounded missing-report reminder. */
+  recordCoAgentReportReminder(
+    runId: string,
+    request: CoAgentReportReminderRequest,
+  ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Marks a co-agent attempt closed. */
+  closeCoAgentAttempt(
+    runId: string,
+    request: CoAgentCloseRequest,
+  ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Finds the latest non-closed co-agent attempt for a run node. */
+  findCoAgentAttempt(
+    runId: string,
+    nodeId: string,
+  ): CoAgentAttemptRecord | undefined | Promise<CoAgentAttemptRecord | undefined>;
 }
 
 type RunContext = {
@@ -923,29 +1012,23 @@ export class WorkflowRunStore {
    * Records the launch intent before the backend is asked to spawn. The row is the durable proof that
    * a worker may exist, so a resumed runner can adopt it instead of spawning a duplicate.
    */
-  beginCoAgentLaunch(request: {
-    runId: string;
-    attemptId: string;
-    nodeId: string;
-    terminalName: string;
-    orchestratorKey: string;
-  }): CoAgentAttemptRecord {
+  beginCoAgentLaunch(runId: string, request: CoAgentBeginLaunchRequest): CoAgentAttemptRecord {
     assertCoAgentText(request.attemptId, "co-agent attempt id");
     assertCoAgentText(request.nodeId, "co-agent node id");
     assertCoAgentText(request.terminalName, "co-agent terminal name");
     assertCoAgentText(request.orchestratorKey, "co-agent orchestrator key");
     return this.state.transaction(() => {
       const attempt = this.requireNodeAttemptIdentity(request.attemptId);
-      if (attempt.runId !== request.runId || attempt.nodeId !== request.nodeId) {
+      if (attempt.runId !== runId || attempt.nodeId !== request.nodeId) {
         throw new Error(
-          `Co-agent attempt ${request.attemptId} does not belong to ${request.runId}/${request.nodeId}`,
+          `Co-agent attempt ${request.attemptId} does not belong to ${runId}/${request.nodeId}`,
         );
       }
       if (this.coAgentAttemptRow(request.attemptId) !== undefined) {
         throw new Error(`Co-agent attempt already recorded a launch: ${request.attemptId}`);
       }
       this.commitCoAgentTransition({
-        runId: request.runId,
+        runId,
         nodeId: request.nodeId,
         attemptId: request.attemptId,
         type: "co_agent_launch_requested",
@@ -963,7 +1046,7 @@ export class WorkflowRunStore {
             )
             .run(
               request.attemptId,
-              request.runId,
+              runId,
               request.nodeId,
               request.terminalName,
               request.orchestratorKey,
@@ -976,17 +1059,15 @@ export class WorkflowRunStore {
   }
 
   /** Records the backend identity returned by the spawn call. */
-  completeCoAgentLaunch(request: {
-    attemptId: string;
-    backendId: string;
-    terminalName: string;
-    inboxKey?: string;
-  }): CoAgentAttemptRecord {
+  completeCoAgentLaunch(
+    runId: string,
+    request: CoAgentCompleteLaunchRequest,
+  ): CoAgentAttemptRecord {
     assertCoAgentText(request.backendId, "co-agent backend id");
     assertCoAgentText(request.terminalName, "co-agent terminal name");
     if (request.inboxKey !== undefined) assertCoAgentText(request.inboxKey, "co-agent inbox key");
     return this.state.transaction(() => {
-      const current = this.requireCoAgentAttempt(request.attemptId);
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
       if (current.launchStatus !== "launching") {
         throw new Error(
           `Co-agent launch cannot complete from ${current.launchStatus}: ${request.attemptId}`,
@@ -1026,12 +1107,7 @@ export class WorkflowRunStore {
   }
 
   /** Records that an existing worker was adopted instead of spawned again. */
-  markCoAgentAdopted(request: {
-    attemptId: string;
-    backendId?: string;
-    terminalName?: string;
-    inboxKey?: string;
-  }): CoAgentAttemptRecord {
+  markCoAgentAdopted(runId: string, request: CoAgentAdoptRequest): CoAgentAttemptRecord {
     if (request.backendId !== undefined)
       assertCoAgentText(request.backendId, "co-agent backend id");
     if (request.terminalName !== undefined) {
@@ -1039,7 +1115,7 @@ export class WorkflowRunStore {
     }
     if (request.inboxKey !== undefined) assertCoAgentText(request.inboxKey, "co-agent inbox key");
     return this.state.transaction(() => {
-      const current = this.requireCoAgentAttempt(request.attemptId);
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
       const backendId = request.backendId ?? current.backendId;
       if (backendId === undefined) {
         throw new Error(`Co-agent adoption requires a backend id: ${request.attemptId}`);
@@ -1083,10 +1159,10 @@ export class WorkflowRunStore {
    * whether a spawn happened. The error must explain the ambiguity and recovery policy lives with
    * the caller.
    */
-  markCoAgentAmbiguous(request: { attemptId: string; error: string }): CoAgentAttemptRecord {
+  markCoAgentAmbiguous(runId: string, request: CoAgentAmbiguousRequest): CoAgentAttemptRecord {
     assertCoAgentText(request.error, "co-agent error");
     return this.state.transaction(() => {
-      const current = this.requireCoAgentAttempt(request.attemptId);
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
       if (current.launchStatus === "closed") {
         throw new Error(`Co-agent attempt is closed: ${request.attemptId}`);
       }
@@ -1118,13 +1194,7 @@ export class WorkflowRunStore {
    * from a durable inbox and must be able to ack it. An `ambiguous` attempt still accepts the report:
    * the report is evidence the worker exists, and the caller decides what that means for recovery.
    */
-  recordCoAgentReport(request: {
-    attemptId: string;
-    reportId: string;
-    state: CoAgentReportState;
-    message: string;
-    data?: JsonValue;
-  }): CoAgentReportResult {
+  recordCoAgentReport(runId: string, request: CoAgentReportRequest): CoAgentReportResult {
     assertCoAgentReportId(request.reportId);
     assertCoAgentReportState(request.state);
     assertCoAgentReportMessage(request.message);
@@ -1136,7 +1206,7 @@ export class WorkflowRunStore {
       ...(request.data === undefined ? {} : { data: request.data }),
     };
     return this.state.transaction(() => {
-      const current = this.requireCoAgentAttempt(request.attemptId);
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
       if (current.report !== undefined) {
         return { accepted: false, reason: "duplicate", report: current.report } as const;
       }
@@ -1174,17 +1244,16 @@ export class WorkflowRunStore {
    * Records one bounded missing-report reminder for a live worker. The stored reminder count is
    * authoritative, so two runners cannot both record the same reminder number.
    */
-  recordCoAgentReportReminder(request: {
-    attemptId: string;
-    reminderNumber: number;
-    message: string;
-  }): CoAgentAttemptRecord {
+  recordCoAgentReportReminder(
+    runId: string,
+    request: CoAgentReportReminderRequest,
+  ): CoAgentAttemptRecord {
     assertCoAgentText(request.message, "co-agent reminder message");
     if (!Number.isInteger(request.reminderNumber) || request.reminderNumber <= 0) {
       throw new Error("Co-agent reminder number must be a positive integer");
     }
     return this.state.transaction(() => {
-      const current = this.requireCoAgentAttempt(request.attemptId);
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
       if (current.launchStatus === "closed") {
         throw new Error(`Co-agent attempt is closed: ${request.attemptId}`);
       }
@@ -1216,10 +1285,10 @@ export class WorkflowRunStore {
   }
 
   /** Marks the attempt closed and records why. Closing twice is a no-op. */
-  closeCoAgentAttempt(request: { attemptId: string; error?: string }): CoAgentAttemptRecord {
+  closeCoAgentAttempt(runId: string, request: CoAgentCloseRequest): CoAgentAttemptRecord {
     if (request.error !== undefined) assertCoAgentText(request.error, "co-agent error");
     return this.state.transaction(() => {
-      const current = this.requireCoAgentAttempt(request.attemptId);
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
       if (current.launchStatus === "closed") return current;
       this.commitCoAgentTransition({
         runId: current.runId,
@@ -1280,6 +1349,15 @@ export class WorkflowRunStore {
     const row = this.coAgentAttemptRow(attemptId);
     if (row === undefined) throw new Error(`Co-agent attempt is missing: ${attemptId}`);
     return this.coAgentAttemptRecord(row);
+  }
+
+  /** Every co-agent operation is run-scoped, so a stale runner cannot reach another run's row. */
+  private requireCoAgentAttemptInRun(runId: string, attemptId: string): CoAgentAttemptRecord {
+    const current = this.requireCoAgentAttempt(attemptId);
+    if (current.runId !== runId) {
+      throw new Error(`Co-agent attempt ${attemptId} does not belong to run ${runId}`);
+    }
+    return current;
   }
 
   private coAgentAttemptRecord(row: CoAgentAttemptRow): CoAgentAttemptRecord {

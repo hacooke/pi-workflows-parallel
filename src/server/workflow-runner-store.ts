@@ -3,6 +3,15 @@ import type { JsonValue } from "../state/json.js";
 import type { WorkflowSettingsScopeRecord } from "../workflows/settings.js";
 import {
   createDefinitionSnapshot,
+  type CoAgentAdoptRequest,
+  type CoAgentAmbiguousRequest,
+  type CoAgentAttemptRecord,
+  type CoAgentBeginLaunchRequest,
+  type CoAgentCloseRequest,
+  type CoAgentCompleteLaunchRequest,
+  type CoAgentReportReminderRequest,
+  type CoAgentReportRequest,
+  type CoAgentReportResult,
   type InitializeWorkflowRunOptions,
   type WorkflowExecutionStore,
 } from "../workflows/store.js";
@@ -191,6 +200,118 @@ export class ServerBackedWorkflowStore implements WorkflowExecutionStore {
       { request },
       request.attemptId,
     );
+  }
+
+  async beginCoAgentLaunch(
+    runId: string,
+    request: CoAgentBeginLaunchRequest,
+  ): Promise<CoAgentAttemptRecord> {
+    return await this.coAgentCall<CoAgentAttemptRecord>(
+      "store.beginCoAgentLaunch",
+      runId,
+      { request },
+      request.attemptId,
+    );
+  }
+
+  async completeCoAgentLaunch(
+    runId: string,
+    request: CoAgentCompleteLaunchRequest,
+  ): Promise<CoAgentAttemptRecord> {
+    return await this.coAgentCall<CoAgentAttemptRecord>(
+      "store.completeCoAgentLaunch",
+      runId,
+      { request },
+      request.attemptId,
+    );
+  }
+
+  async markCoAgentAdopted(
+    runId: string,
+    request: CoAgentAdoptRequest,
+  ): Promise<CoAgentAttemptRecord> {
+    return await this.coAgentCall<CoAgentAttemptRecord>(
+      "store.markCoAgentAdopted",
+      runId,
+      { request },
+      request.attemptId,
+    );
+  }
+
+  async markCoAgentAmbiguous(
+    runId: string,
+    request: CoAgentAmbiguousRequest,
+  ): Promise<CoAgentAttemptRecord> {
+    return await this.coAgentCall<CoAgentAttemptRecord>(
+      "store.markCoAgentAmbiguous",
+      runId,
+      { request },
+      request.attemptId,
+    );
+  }
+
+  async recordCoAgentReport(
+    runId: string,
+    request: CoAgentReportRequest,
+  ): Promise<CoAgentReportResult> {
+    return await this.coAgentCall<CoAgentReportResult>(
+      "store.recordCoAgentReport",
+      runId,
+      { request },
+      request.attemptId,
+    );
+  }
+
+  async recordCoAgentReportReminder(
+    runId: string,
+    request: CoAgentReportReminderRequest,
+  ): Promise<CoAgentAttemptRecord> {
+    return await this.coAgentCall<CoAgentAttemptRecord>(
+      "store.recordCoAgentReportReminder",
+      runId,
+      { request },
+      request.attemptId,
+    );
+  }
+
+  async closeCoAgentAttempt(
+    runId: string,
+    request: CoAgentCloseRequest,
+  ): Promise<CoAgentAttemptRecord> {
+    return await this.coAgentCall<CoAgentAttemptRecord>(
+      "store.closeCoAgentAttempt",
+      runId,
+      { request },
+      request.attemptId,
+    );
+  }
+
+  async findCoAgentAttempt(
+    runId: string,
+    nodeId: string,
+  ): Promise<CoAgentAttemptRecord | undefined> {
+    const value = await this.coAgentCall<CoAgentAttemptRecord | null>(
+      "store.findCoAgentAttempt",
+      runId,
+      { nodeId },
+    );
+    return value ?? undefined;
+  }
+
+  /**
+   * The server scopes every co-agent operation to the message run, so a call for another run is a
+   * local bug: fail before sending instead of silently writing through the runner's own run.
+   */
+  private async coAgentCall<T>(
+    operation: WorkflowRunnerStoreOperation,
+    runId: string,
+    payload: Record<string, unknown>,
+    attemptId?: string,
+  ): Promise<T> {
+    if (runId !== this.runId) {
+      throw new Error(`Co-agent ${operation} is scoped to run ${this.runId}, not ${runId}`);
+    }
+    return await this.call<T>(operation, payload, attemptId);
   }
 
   private async call<T>(

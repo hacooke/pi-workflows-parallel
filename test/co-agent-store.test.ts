@@ -148,8 +148,7 @@ function insertNodeAttempt(
 }
 
 function startLaunch(fixture: ParkedAttempt, attemptId = fixture.attemptId): void {
-  fixture.store.beginCoAgentLaunch({
-    runId: fixture.runId,
+  fixture.store.beginCoAgentLaunch(fixture.runId, {
     attemptId,
     nodeId: fixture.nodeId,
     terminalName: `co-agent-${attemptId}`,
@@ -176,8 +175,7 @@ describe("co-agent attempt store", () => {
     const { store, runId, attemptId, nodeId } = fixture;
     const before = fixture.revision();
 
-    const started = store.beginCoAgentLaunch({
-      runId,
+    const started = store.beginCoAgentLaunch(runId, {
       attemptId,
       nodeId,
       terminalName: "co-agent-hash-slug",
@@ -195,7 +193,7 @@ describe("co-agent attempt store", () => {
     });
     expect(fixture.revision()).toBe(before + 1);
 
-    const launched = store.completeCoAgentLaunch({
+    const launched = store.completeCoAgentLaunch(runId, {
       attemptId,
       backendId: "backend-1",
       terminalName: "co-agent-returned-name",
@@ -210,7 +208,7 @@ describe("co-agent attempt store", () => {
     });
     expect(fixture.revision()).toBe(before + 2);
 
-    const accepted = store.recordCoAgentReport({
+    const accepted = store.recordCoAgentReport(runId, {
       attemptId,
       reportId: "report-1",
       state: "completed",
@@ -230,7 +228,7 @@ describe("co-agent attempt store", () => {
     });
     expect(fixture.revision()).toBe(before + 3);
 
-    const reminded = store.recordCoAgentReportReminder({
+    const reminded = store.recordCoAgentReportReminder(runId, {
       attemptId,
       reminderNumber: 1,
       message: "Call workflow_status with a terminal state.",
@@ -238,7 +236,10 @@ describe("co-agent attempt store", () => {
     expect(reminded).toMatchObject({ reminderCount: 1, lastReminderAt: expect.any(Number) });
     expect(fixture.revision()).toBe(before + 4);
 
-    const closed = store.closeCoAgentAttempt({ attemptId, error: "worker closed after report" });
+    const closed = store.closeCoAgentAttempt(runId, {
+      attemptId,
+      error: "worker closed after report",
+    });
     expect(closed).toMatchObject({
       launchStatus: "closed",
       error: "worker closed after report",
@@ -269,7 +270,7 @@ describe("co-agent attempt store", () => {
     const fixture = await parkedAttempt("co-agent-report-duplicate");
     const { store, runId, attemptId } = fixture;
     startLaunch(fixture);
-    const first = store.recordCoAgentReport({
+    const first = store.recordCoAgentReport(runId, {
       attemptId,
       reportId: "report-1",
       state: "completed",
@@ -278,7 +279,7 @@ describe("co-agent attempt store", () => {
     expect(first.accepted).toBe(true);
     const revisionAfterFirst = fixture.revision();
 
-    const redelivered = store.recordCoAgentReport({
+    const redelivered = store.recordCoAgentReport(runId, {
       attemptId,
       reportId: "report-1",
       state: "completed",
@@ -291,7 +292,7 @@ describe("co-agent attempt store", () => {
     });
     expect(fixture.revision()).toBe(revisionAfterFirst);
 
-    const later = store.recordCoAgentReport({
+    const later = store.recordCoAgentReport(runId, {
       attemptId,
       reportId: "report-2",
       state: "failed",
@@ -319,14 +320,14 @@ describe("co-agent attempt store", () => {
 
     // Adoption rewrites `updated_at` on the older attempt; attempt order must still win.
     await tick();
-    const adopted = store.markCoAgentAdopted({ attemptId, backendId: "backend-1" });
+    const adopted = store.markCoAgentAdopted(runId, { attemptId, backendId: "backend-1" });
     expect(adopted.launchStatus).toBe("adopted");
     expect(store.findCoAgentAttempt(runId, nodeId)?.attemptId).toBe(secondAttemptId);
 
-    store.closeCoAgentAttempt({ attemptId: secondAttemptId });
+    store.closeCoAgentAttempt(runId, { attemptId: secondAttemptId });
     expect(store.findCoAgentAttempt(runId, nodeId)?.attemptId).toBe(attemptId);
 
-    store.closeCoAgentAttempt({ attemptId });
+    store.closeCoAgentAttempt(runId, { attemptId });
     expect(store.findCoAgentAttempt(runId, nodeId)).toBeUndefined();
     expect(store.findCoAgentAttempt(runId, "other-node")).toBeUndefined();
   });
@@ -353,8 +354,7 @@ describe("co-agent attempt store", () => {
     });
     stores.push({ store: stale });
     expect(() =>
-      stale.beginCoAgentLaunch({
-        runId: fixture.runId,
+      stale.beginCoAgentLaunch(fixture.runId, {
         attemptId: fixture.attemptId,
         nodeId: fixture.nodeId,
         terminalName: "co-agent-stale",
@@ -363,8 +363,7 @@ describe("co-agent attempt store", () => {
     ).toThrow(ClaimLostError);
     expect(coAgentRowCount(fixture.store)).toBe(0);
 
-    const started = fixture.store.beginCoAgentLaunch({
-      runId: fixture.runId,
+    const started = fixture.store.beginCoAgentLaunch(fixture.runId, {
       attemptId: fixture.attemptId,
       nodeId: fixture.nodeId,
       terminalName: "co-agent-owned",
@@ -377,7 +376,7 @@ describe("co-agent attempt store", () => {
     });
     stores.push({ store: wrongToken });
     expect(() =>
-      wrongToken.completeCoAgentLaunch({
+      wrongToken.completeCoAgentLaunch(fixture.runId, {
         attemptId: fixture.attemptId,
         backendId: "backend-1",
         terminalName: "co-agent-owned",
@@ -390,7 +389,7 @@ describe("co-agent attempt store", () => {
     const { store, runId, attemptId, nodeId } = fixture;
     startLaunch(fixture);
 
-    const ambiguous = store.markCoAgentAmbiguous({
+    const ambiguous = store.markCoAgentAmbiguous(runId, {
       attemptId,
       error: "backend did not confirm the spawn",
     });
@@ -408,16 +407,16 @@ describe("co-agent attempt store", () => {
 
     const revision = fixture.revision();
     expect(
-      store.markCoAgentAmbiguous({ attemptId, error: "backend did not confirm the spawn" }),
+      store.markCoAgentAmbiguous(runId, { attemptId, error: "backend did not confirm the spawn" }),
     ).toEqual(ambiguous);
     expect(fixture.revision()).toBe(revision);
-    expect(() => store.markCoAgentAmbiguous({ attemptId, error: "   " })).toThrow(
+    expect(() => store.markCoAgentAmbiguous(runId, { attemptId, error: "   " })).toThrow(
       "error must be a non-empty string",
     );
 
     // A report from an ambiguous attempt is still evidence, so it is stored without clearing status.
     expect(
-      store.recordCoAgentReport({
+      store.recordCoAgentReport(runId, {
         attemptId,
         reportId: "report-ambiguous",
         state: "completed",
@@ -426,8 +425,8 @@ describe("co-agent attempt store", () => {
     ).toMatchObject({ accepted: true, report: { reportId: "report-ambiguous" } });
     expect(store.findCoAgentAttempt(runId, nodeId)?.launchStatus).toBe("ambiguous");
 
-    store.closeCoAgentAttempt({ attemptId });
-    expect(() => store.markCoAgentAmbiguous({ attemptId, error: "late" })).toThrow(
+    store.closeCoAgentAttempt(runId, { attemptId });
+    expect(() => store.markCoAgentAmbiguous(runId, { attemptId, error: "late" })).toThrow(
       "Co-agent attempt is closed",
     );
   });
@@ -436,11 +435,11 @@ describe("co-agent attempt store", () => {
     const fixture = await parkedAttempt("co-agent-closed-report");
     const { store, runId, attemptId } = fixture;
     startLaunch(fixture);
-    store.closeCoAgentAttempt({ attemptId });
+    store.closeCoAgentAttempt(runId, { attemptId });
     const revision = fixture.revision();
 
     expect(
-      store.recordCoAgentReport({
+      store.recordCoAgentReport(runId, {
         attemptId,
         reportId: "report-late",
         state: "completed",
@@ -455,19 +454,19 @@ describe("co-agent attempt store", () => {
 
   it("returns the accepted report when the same report redelivers after close", async () => {
     const fixture = await parkedAttempt("co-agent-closed-redelivery");
-    const { store, attemptId } = fixture;
+    const { store, runId, attemptId } = fixture;
     startLaunch(fixture);
-    const accepted = store.recordCoAgentReport({
+    const accepted = store.recordCoAgentReport(runId, {
       attemptId,
       reportId: "report-1",
       state: "completed",
       message: "done",
     });
-    store.closeCoAgentAttempt({ attemptId });
+    store.closeCoAgentAttempt(runId, { attemptId });
     const revision = fixture.revision();
 
     expect(
-      store.recordCoAgentReport({
+      store.recordCoAgentReport(runId, {
         attemptId,
         reportId: "report-1",
         state: "completed",
@@ -480,12 +479,12 @@ describe("co-agent attempt store", () => {
 
   it("bounds the report id, message, and data at the store boundary", async () => {
     const fixture = await parkedAttempt("co-agent-report-bounds");
-    const { store, attemptId } = fixture;
+    const { store, runId, attemptId } = fixture;
     startLaunch(fixture);
     const revision = fixture.revision();
 
     expect(() =>
-      store.recordCoAgentReport({
+      store.recordCoAgentReport(runId, {
         attemptId,
         reportId: "r".repeat(201),
         state: "completed",
@@ -493,7 +492,7 @@ describe("co-agent attempt store", () => {
       }),
     ).toThrow("report id must be 1 to 200 characters");
     expect(() =>
-      store.recordCoAgentReport({
+      store.recordCoAgentReport(runId, {
         attemptId,
         reportId: "report\u0000",
         state: "completed",
@@ -501,7 +500,7 @@ describe("co-agent attempt store", () => {
       }),
     ).toThrow("report id must not contain control characters");
     expect(() =>
-      store.recordCoAgentReport({
+      store.recordCoAgentReport(runId, {
         attemptId,
         reportId: "report-1",
         state: "completed",
@@ -509,7 +508,7 @@ describe("co-agent attempt store", () => {
       }),
     ).toThrow("report message must be at most 4096 bytes");
     expect(() =>
-      store.recordCoAgentReport({
+      store.recordCoAgentReport(runId, {
         attemptId,
         reportId: "report-1",
         state: "completed",
@@ -525,8 +524,7 @@ describe("co-agent attempt store", () => {
     const fixture = await parkedAttempt("co-agent-guards");
     const { store, runId, attemptId, nodeId } = fixture;
     expect(() =>
-      store.beginCoAgentLaunch({
-        runId,
+      store.beginCoAgentLaunch(runId, {
         attemptId: "missing-attempt",
         nodeId,
         terminalName: "co-agent-missing",
@@ -534,8 +532,7 @@ describe("co-agent attempt store", () => {
       }),
     ).toThrow("no node attempt row");
     expect(() =>
-      store.beginCoAgentLaunch({
-        runId,
+      store.beginCoAgentLaunch(runId, {
         attemptId,
         nodeId: "other-node",
         terminalName: "co-agent-mismatch",
@@ -543,8 +540,7 @@ describe("co-agent attempt store", () => {
       }),
     ).toThrow("does not belong to");
     expect(() =>
-      store.beginCoAgentLaunch({
-        runId: "other-run",
+      store.beginCoAgentLaunch("other-run", {
         attemptId,
         nodeId,
         terminalName: "co-agent-mismatch",
@@ -552,7 +548,7 @@ describe("co-agent attempt store", () => {
       }),
     ).toThrow("does not belong to");
     expect(() =>
-      store.completeCoAgentLaunch({
+      store.completeCoAgentLaunch(runId, {
         attemptId,
         backendId: "backend-1",
         terminalName: "co-agent-name",
@@ -561,9 +557,9 @@ describe("co-agent attempt store", () => {
 
     startLaunch(fixture);
     expect(() => startLaunch(fixture)).toThrow("already recorded a launch");
-    expect(() => store.markCoAgentAdopted({ attemptId })).toThrow("requires a backend id");
+    expect(() => store.markCoAgentAdopted(runId, { attemptId })).toThrow("requires a backend id");
     expect(() =>
-      store.recordCoAgentReport({
+      store.recordCoAgentReport(runId, {
         attemptId,
         reportId: "report-1",
         state: "unknown" as never,
@@ -571,7 +567,7 @@ describe("co-agent attempt store", () => {
       }),
     ).toThrow("report state is invalid");
     expect(() =>
-      store.recordCoAgentReport({
+      store.recordCoAgentReport(runId, {
         attemptId,
         reportId: "report-1",
         state: "completed",
@@ -579,39 +575,141 @@ describe("co-agent attempt store", () => {
       }),
     ).toThrow("report message must be a non-empty string");
     expect(() =>
-      store.recordCoAgentReportReminder({ attemptId, reminderNumber: 2, message: "remind" }),
+      store.recordCoAgentReportReminder(runId, { attemptId, reminderNumber: 2, message: "remind" }),
     ).toThrow("does not follow 0");
     expect(() =>
-      store.recordCoAgentReportReminder({ attemptId, reminderNumber: 0, message: "remind" }),
+      store.recordCoAgentReportReminder(runId, { attemptId, reminderNumber: 0, message: "remind" }),
     ).toThrow("positive integer");
 
-    store.completeCoAgentLaunch({
+    store.completeCoAgentLaunch(runId, {
       attemptId,
       backendId: "backend-1",
       terminalName: "co-agent-returned",
     });
     expect(() =>
-      store.completeCoAgentLaunch({
+      store.completeCoAgentLaunch(runId, {
         attemptId,
         backendId: "backend-2",
         terminalName: "co-agent-returned",
       }),
     ).toThrow("cannot complete from launched");
 
-    const adopted = store.markCoAgentAdopted({ attemptId });
+    const adopted = store.markCoAgentAdopted(runId, { attemptId });
     expect(adopted.launchStatus).toBe("adopted");
     const revisionAfterAdoption = fixture.revision();
-    expect(store.markCoAgentAdopted({ attemptId })).toEqual(adopted);
+    expect(store.markCoAgentAdopted(runId, { attemptId })).toEqual(adopted);
     expect(fixture.revision()).toBe(revisionAfterAdoption);
 
-    const closed = store.closeCoAgentAttempt({ attemptId });
+    const closed = store.closeCoAgentAttempt(runId, { attemptId });
     expect(closed.launchStatus).toBe("closed");
     const revisionAfterClose = fixture.revision();
-    expect(store.closeCoAgentAttempt({ attemptId })).toEqual(closed);
+    expect(store.closeCoAgentAttempt(runId, { attemptId })).toEqual(closed);
     expect(fixture.revision()).toBe(revisionAfterClose);
-    expect(() => store.markCoAgentAdopted({ attemptId })).toThrow("Co-agent attempt is closed");
+    expect(() => store.markCoAgentAdopted(runId, { attemptId })).toThrow(
+      "Co-agent attempt is closed",
+    );
     expect(() =>
-      store.recordCoAgentReportReminder({ attemptId, reminderNumber: 1, message: "remind" }),
+      store.recordCoAgentReportReminder(runId, { attemptId, reminderNumber: 1, message: "remind" }),
     ).toThrow("Co-agent attempt is closed");
+  });
+
+  it("scopes every co-agent operation to the run that owns the row", async () => {
+    const projectPath = await makeTempDir("co-agent-run-scope-project");
+    const databasePath = path.join(await makeTempDir("co-agent-run-scope-state"), "state.sqlite");
+    const queue = new WorkflowRunQueueStore(databasePath, { projectPath });
+    const tokens = new Map([
+      ["co-agent-scope-a", "token-a"],
+      ["co-agent-scope-b", "token-b"],
+    ]);
+    for (const [runId, claimToken] of tokens) {
+      claimTestRun(queue, {
+        runId,
+        workflowName: workflow.name,
+        workflowSourceRef: "builtin:echo",
+        workflowSource: { kind: "builtin", id: "echo", revision: "test" },
+        definitionDigest,
+        definitionSnapshot: snapshot,
+        input: {},
+        launchOptions: {},
+        runnerId: "co-agent-runner",
+        originSessionId: `co-agent-session-${runId}`,
+        claimToken,
+        leaseMs: 60_000,
+      });
+    }
+    const store = new WorkflowRunStore(databasePath, {
+      authorityProvider: (runId) => {
+        const token = tokens.get(runId);
+        return token === undefined ? undefined : queue.workflowRunAuthority(runId, token);
+      },
+    });
+    stores.push({ store, queue });
+
+    const [runA, runB] = [...tokens.keys()] as [string, string];
+    const attemptA = "co-agent-scope-attempt-a";
+    const attemptB = "co-agent-scope-attempt-b";
+    insertNodeAttempt(store, runA, attemptA, "work", 1);
+    insertNodeAttempt(store, runB, attemptB, "work", 1);
+    store.beginCoAgentLaunch(runA, {
+      attemptId: attemptA,
+      nodeId: "work",
+      terminalName: "co-agent-scope-a",
+      orchestratorKey: `pi-workflows-run-${runA}`,
+    });
+    store.beginCoAgentLaunch(runB, {
+      attemptId: attemptB,
+      nodeId: "work",
+      terminalName: "co-agent-scope-b",
+      orchestratorKey: `pi-workflows-run-${runB}`,
+    });
+
+    const outsideRun = `does not belong to run ${runA}`;
+    expect(() =>
+      store.beginCoAgentLaunch(runA, {
+        attemptId: attemptB,
+        nodeId: "work",
+        terminalName: "co-agent-scope-b",
+        orchestratorKey: `pi-workflows-run-${runB}`,
+      }),
+    ).toThrow(`does not belong to ${runA}/work`);
+    expect(() =>
+      store.completeCoAgentLaunch(runA, {
+        attemptId: attemptB,
+        backendId: "backend-b",
+        terminalName: "co-agent-scope-b",
+      }),
+    ).toThrow(outsideRun);
+    expect(() =>
+      store.markCoAgentAdopted(runA, { attemptId: attemptB, backendId: "backend-b" }),
+    ).toThrow(outsideRun);
+    expect(() =>
+      store.markCoAgentAmbiguous(runA, { attemptId: attemptB, error: "ambiguous" }),
+    ).toThrow(outsideRun);
+    expect(() =>
+      store.recordCoAgentReport(runA, {
+        attemptId: attemptB,
+        reportId: "report-b",
+        state: "completed",
+        message: "written by another run",
+      }),
+    ).toThrow(outsideRun);
+    expect(() =>
+      store.recordCoAgentReportReminder(runA, {
+        attemptId: attemptB,
+        reminderNumber: 1,
+        message: "written by another run",
+      }),
+    ).toThrow(outsideRun);
+    expect(() => store.closeCoAgentAttempt(runA, { attemptId: attemptB })).toThrow(outsideRun);
+
+    expect(store.findCoAgentAttempt(runA, "work")?.launchStatus).toBe("launching");
+    const untouched = store.findCoAgentAttempt(runB, "work");
+    expect(untouched).toMatchObject({
+      attemptId: attemptB,
+      launchStatus: "launching",
+      reminderCount: 0,
+    });
+    expect(untouched?.backendId).toBeUndefined();
+    expect(untouched?.report).toBeUndefined();
   });
 });

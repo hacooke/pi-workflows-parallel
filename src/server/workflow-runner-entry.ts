@@ -56,7 +56,8 @@ type WorkflowRunnerBootstrap = {
   };
 };
 
-class StdioRunnerTransport implements WorkflowRunnerStoreTransport {
+/** NDJSON transport over the runner process stdio, exported for the runner entry and tests. */
+export class StdioRunnerTransport implements WorkflowRunnerStoreTransport {
   private readonly pending = new Map<
     string,
     { resolve: (response: WorkflowRunnerResponse) => void; reject: (error: Error) => void }
@@ -503,7 +504,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readLaunchEnvelope(): WorkflowRunnerLaunchEnvelope {
+export function readLaunchEnvelope(): WorkflowRunnerLaunchEnvelope {
   const encoded = process.env[STARTUP_ENV];
   if (encoded === undefined) throw new Error("Workflow runner launch envelope is missing");
   const value = parseJson(Buffer.from(encoded, "base64url").toString("utf8"));

@@ -72,7 +72,7 @@ import { recordViewerDeltas } from "../state/viewer.js";
 import { workflowMessageIdFor } from "../state/workflow-messages.js";
 import { humanDecisionChannelRequest } from "../workflows/decision-presentation.js";
 import { workflowStateViolations } from "../workflows/diagnostics.js";
-import { errorMessage } from "../workflows/errors.js";
+import { errorMessage, isClaimLostError } from "../workflows/errors.js";
 import { HumanDecisionStore } from "../workflows/human-decision.js";
 import { WorkflowRunQueueStore, type WorkflowRunQueueRecord } from "../workflows/queue.js";
 import { workflowRequestId, type InteractiveRequestRecord } from "../workflows/requests.js";
@@ -80,7 +80,16 @@ import {
   type WorkflowSettingsDefinition,
   type WorkflowSettingsPathRule,
 } from "../workflows/settings.js";
-import { WorkflowRunStore } from "../workflows/store.js";
+import {
+  WorkflowRunStore,
+  type CoAgentAdoptRequest,
+  type CoAgentAmbiguousRequest,
+  type CoAgentBeginLaunchRequest,
+  type CoAgentCloseRequest,
+  type CoAgentCompleteLaunchRequest,
+  type CoAgentReportReminderRequest,
+  type CoAgentReportRequest,
+} from "../workflows/store.js";
 import type { WorkflowTransition } from "../workflows/transitions.js";
 import type {
   HumanDecisionAnswerSource,
@@ -4370,6 +4379,61 @@ export class WorkflowServer {
             requireString(payload.attemptId, "attemptId"),
           );
           break;
+        /* Co-agent operations are scoped to the message's run, never to a request field. */
+        case "store.beginCoAgentLaunch":
+          result = await this.runStore.beginCoAgentLaunch(
+            message.runId,
+            requireRecord(payload.request, "co-agent launch request") as CoAgentBeginLaunchRequest,
+          );
+          break;
+        case "store.completeCoAgentLaunch":
+          result = await this.runStore.completeCoAgentLaunch(
+            message.runId,
+            requireRecord(
+              payload.request,
+              "co-agent launch result",
+            ) as CoAgentCompleteLaunchRequest,
+          );
+          break;
+        case "store.markCoAgentAdopted":
+          result = await this.runStore.markCoAgentAdopted(
+            message.runId,
+            requireRecord(payload.request, "co-agent adoption request") as CoAgentAdoptRequest,
+          );
+          break;
+        case "store.markCoAgentAmbiguous":
+          result = await this.runStore.markCoAgentAmbiguous(
+            message.runId,
+            requireRecord(payload.request, "co-agent ambiguous request") as CoAgentAmbiguousRequest,
+          );
+          break;
+        case "store.recordCoAgentReport":
+          result = await this.runStore.recordCoAgentReport(
+            message.runId,
+            requireRecord(payload.request, "co-agent report request") as CoAgentReportRequest,
+          );
+          break;
+        case "store.recordCoAgentReportReminder":
+          result = await this.runStore.recordCoAgentReportReminder(
+            message.runId,
+            requireRecord(
+              payload.request,
+              "co-agent reminder request",
+            ) as CoAgentReportReminderRequest,
+          );
+          break;
+        case "store.closeCoAgentAttempt":
+          result = await this.runStore.closeCoAgentAttempt(
+            message.runId,
+            requireRecord(payload.request, "co-agent close request") as CoAgentCloseRequest,
+          );
+          break;
+        case "store.findCoAgentAttempt":
+          result = await this.runStore.findCoAgentAttempt(
+            message.runId,
+            requireString(payload.nodeId, "nodeId"),
+          );
+          break;
         case "store.reserveEffect":
           result = await this.runStore.reserveEffect(payload.options as never);
           if (
@@ -4440,6 +4504,11 @@ export class WorkflowServer {
         this.runStore.runRevision(message.runId),
       );
     } catch (error) {
+      if (isClaimLostError(error)) {
+        active.claimLost = true;
+        setImmediate(() => void active.supervisor.stop("claimLost"));
+        return runnerResponse(message, "claimLost", undefined, errorMessage(error));
+      }
       return runnerResponse(message, "rejected", undefined, errorMessage(error));
     }
   }
