@@ -390,6 +390,40 @@ CREATE UNIQUE INDEX node_attempts_active_idx ON node_attempts(run_id)
 WHERE status IN ('pending', 'running', 'waiting');
 CREATE INDEX node_attempts_run_idx ON node_attempts(run_id, created_at);
 CREATE INDEX node_attempts_order_idx ON node_attempts(run_id, attempt_number);
+
+CREATE TABLE co_agent_attempts (
+  attempt_id TEXT PRIMARY KEY REFERENCES node_attempts(attempt_id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  node_id TEXT NOT NULL,
+  backend_id TEXT,
+  terminal_name TEXT NOT NULL,
+  inbox_key TEXT,
+  orchestrator_key TEXT NOT NULL,
+  launch_status TEXT NOT NULL CHECK (launch_status IN (
+    'launching', 'launched', 'adopted', 'closed', 'ambiguous'
+  )),
+  error TEXT,
+  report_id TEXT,
+  report_state TEXT CHECK (report_state IS NULL OR report_state IN (
+    'completed', 'failed', 'aborted', 'cancelled'
+  )),
+  report_payload_hash BLOB REFERENCES blobs(blob_hash),
+  reported_at INTEGER,
+  reminder_count INTEGER NOT NULL DEFAULT 0 CHECK (reminder_count >= 0),
+  last_reminder_at INTEGER,
+  spawned_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  CHECK (
+    (report_id IS NULL AND report_state IS NULL
+      AND report_payload_hash IS NULL AND reported_at IS NULL)
+    OR
+    (report_id IS NOT NULL AND report_state IS NOT NULL
+      AND report_payload_hash IS NOT NULL AND reported_at IS NOT NULL)
+  )
+) STRICT;
+
+CREATE INDEX co_agent_attempts_run_node_idx
+  ON co_agent_attempts(run_id, node_id, updated_at DESC);
 -- NULL means not configured; zero is an explicitly unlimited timeout.
 CREATE TABLE attempt_active_intervals (
   attempt_id TEXT NOT NULL REFERENCES node_attempts(attempt_id) ON DELETE CASCADE,

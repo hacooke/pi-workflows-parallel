@@ -68,7 +68,12 @@ import type {
   WorkflowUpdateInput,
   WorkflowUpdateRecord,
 } from "./types.js";
-import { MAX_CURRENT_UPDATES, createUpdateId, updateProjection } from "./updates.js";
+import {
+  MAX_CURRENT_UPDATES,
+  MAX_UPDATE_DATA_BYTES,
+  createUpdateId,
+  updateProjection,
+} from "./updates.js";
 import { followUpWorkflowMessageContent } from "./workflow-message-content.js";
 
 export const RUN_STATE_SCHEMA = "pi-workflows.run-state.v1" as const;
@@ -117,6 +122,17 @@ const FOLLOW_UP_ROW_SELECT = `
   FROM workflow_follow_ups f
   JOIN resources r ON r.resource_id = f.resource_id`;
 
+const CO_AGENT_ATTEMPT_SELECT = `
+  SELECT ca.attempt_id AS attemptId, ca.run_id AS runId, ca.node_id AS nodeId,
+         ca.backend_id AS backendId, ca.terminal_name AS terminalName, ca.inbox_key AS inboxKey,
+         ca.orchestrator_key AS orchestratorKey, ca.launch_status AS launchStatus,
+         ca.error, ca.report_id AS reportId, ca.report_state AS reportState,
+         ca.report_payload_hash AS reportPayloadHash, ca.reported_at AS reportedAt,
+         ca.reminder_count AS reminderCount, ca.last_reminder_at AS lastReminderAt,
+         ca.spawned_at AS spawnedAt, ca.updated_at AS updatedAt
+  FROM co_agent_attempts ca
+  JOIN node_attempts na ON na.attempt_id = ca.attempt_id`;
+
 export function workflowStateDatabasePath(homeDir?: string): string {
   return workflowStatePath(homeDir);
 }
@@ -135,6 +151,55 @@ export type RunWriteAuthority = {
   /** Duration used when a protected write renews this exact live claim. */
   leaseMs?: number;
 };
+
+export type CoAgentLaunchStatus = "launching" | "launched" | "adopted" | "closed" | "ambiguous";
+
+/** Terminal report states a worker may submit. */
+export type CoAgentReportState = "completed" | "failed" | "aborted" | "cancelled";
+
+/** Durable transport identity for one co-agent node attempt. */
+export type CoAgentAttemptRecord = {
+  attemptId: string;
+  runId: string;
+  nodeId: string;
+  backendId?: string;
+  terminalName: string;
+  inboxKey?: string;
+  orchestratorKey: string;
+  launchStatus: CoAgentLaunchStatus;
+  error?: string;
+  /** The first accepted terminal report, when one arrived. */
+  report?: CoAgentReportRecord;
+  reminderCount: number;
+  lastReminderAt?: number;
+  spawnedAt?: number;
+  updatedAt: number;
+};
+
+/** The first accepted terminal report for a co-agent attempt. */
+export type CoAgentReportRecord = {
+  attemptId: string;
+  reportId: string;
+  state: CoAgentReportState;
+  message: string;
+  data?: JsonValue;
+  recordedAt: number;
+};
+
+/**
+ * A report write either wins once or settles without writing. `duplicate` means an earlier report
+ * was already accepted, and `closed` means the attempt was closed before the report arrived; the
+ * runtime must ack the inbox message in both cases.
+ */
+export type CoAgentReportResult =
+  | { accepted: true; report: CoAgentReportRecord }
+  | { accepted: false; reason: "duplicate" | "closed"; report?: CoAgentReportRecord };
+
+/** Maximum accepted co-agent report message size, matching the report contract. */
+export const CO_AGENT_REPORT_MESSAGE_MAX_BYTES = 4 * 1024;
+
+/** Maximum serialized co-agent report `data` size, matching workflow updates. */
+export const CO_AGENT_REPORT_DATA_MAX_BYTES = MAX_UPDATE_DATA_BYTES;
 
 export type WorkflowRunDisplayState = {
   status: WorkflowRunState["status"];
@@ -261,6 +326,31 @@ type RunSourceRow = {
   sourceType: "builtin" | "file";
   sourceRef: string;
   sourceRevision: string;
+};
+
+type CoAgentAttemptRow = {
+  attemptId: string;
+  runId: string;
+  nodeId: string;
+  backendId: string | null;
+  terminalName: string;
+  inboxKey: string | null;
+  orchestratorKey: string;
+  launchStatus: CoAgentLaunchStatus;
+  error: string | null;
+  reportId: string | null;
+  reportState: string | null;
+  reportPayloadHash: Buffer | null;
+  reportedAt: number | null;
+  reminderCount: number;
+  lastReminderAt: number | null;
+  spawnedAt: number | null;
+  updatedAt: number;
+};
+
+type NodeAttemptIdentityRow = {
+  runId: string;
+  nodeId: string;
 };
 
 type StoredAttemptReceipt = Pick<WorkflowStepRecord, "action" | "assistantMessage">;
@@ -837,6 +927,455 @@ export class WorkflowRunStore {
         authority?.generation ?? 1,
         now,
       );
+  }
+
+  /**
+   * Records the launch intent before the backend is asked to spawn. The row is the durable proof that
+   * a worker may exist, so a resumed runner can adopt it instead of spawning a duplicate.
+   */
+  beginCoAgentLaunch(request: {
+    runId: string;
+    attemptId: string;
+    nodeId: string;
+    terminalName: string;
+    orchestratorKey: string;
+  }): CoAgentAttemptRecord {
+    assertCoAgentText(request.attemptId, "co-agent attempt id");
+    assertCoAgentText(request.nodeId, "co-agent node id");
+    assertCoAgentText(request.terminalName, "co-agent terminal name");
+    assertCoAgentText(request.orchestratorKey, "co-agent orchestrator key");
+    return this.state.transaction(() => {
+      const attempt = this.requireNodeAttemptIdentity(request.attemptId);
+      if (attempt.runId !== request.runId || attempt.nodeId !== request.nodeId) {
+        throw new Error(
+          `Co-agent attempt ${request.attemptId} does not belong to ${request.runId}/${request.nodeId}`,
+        );
+      }
+      if (this.coAgentAttemptRow(request.attemptId) !== undefined) {
+        throw new Error(`Co-agent attempt already recorded a launch: ${request.attemptId}`);
+      }
+      this.commitCoAgentTransition({
+        runId: request.runId,
+        nodeId: request.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_launch_requested",
+        payload: {
+          terminalName: request.terminalName,
+          orchestratorKey: request.orchestratorKey,
+        },
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `INSERT INTO co_agent_attempts(
+                 attempt_id, run_id, node_id, backend_id, terminal_name, inbox_key,
+                 orchestrator_key, launch_status, error, spawned_at, updated_at
+               ) VALUES (?, ?, ?, NULL, ?, NULL, ?, 'launching', NULL, NULL, ?)`,
+            )
+            .run(
+              request.attemptId,
+              request.runId,
+              request.nodeId,
+              request.terminalName,
+              request.orchestratorKey,
+              now,
+            );
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /** Records the backend identity returned by the spawn call. */
+  completeCoAgentLaunch(request: {
+    attemptId: string;
+    backendId: string;
+    terminalName: string;
+    inboxKey?: string;
+  }): CoAgentAttemptRecord {
+    assertCoAgentText(request.backendId, "co-agent backend id");
+    assertCoAgentText(request.terminalName, "co-agent terminal name");
+    if (request.inboxKey !== undefined) assertCoAgentText(request.inboxKey, "co-agent inbox key");
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttempt(request.attemptId);
+      if (current.launchStatus !== "launching") {
+        throw new Error(
+          `Co-agent launch cannot complete from ${current.launchStatus}: ${request.attemptId}`,
+        );
+      }
+      this.commitCoAgentTransition({
+        runId: current.runId,
+        nodeId: current.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_launched",
+        payload: {
+          adopted: false,
+          backendId: request.backendId,
+          terminalName: request.terminalName,
+          inboxKey: request.inboxKey ?? null,
+        },
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET backend_id = ?, terminal_name = ?, inbox_key = ?, launch_status = 'launched',
+                   error = NULL, spawned_at = ?, updated_at = ?
+               WHERE attempt_id = ? AND launch_status = 'launching'`,
+            )
+            .run(
+              request.backendId,
+              request.terminalName,
+              request.inboxKey ?? null,
+              now,
+              now,
+              request.attemptId,
+            );
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /** Records that an existing worker was adopted instead of spawned again. */
+  markCoAgentAdopted(request: {
+    attemptId: string;
+    backendId?: string;
+    terminalName?: string;
+    inboxKey?: string;
+  }): CoAgentAttemptRecord {
+    if (request.backendId !== undefined)
+      assertCoAgentText(request.backendId, "co-agent backend id");
+    if (request.terminalName !== undefined) {
+      assertCoAgentText(request.terminalName, "co-agent terminal name");
+    }
+    if (request.inboxKey !== undefined) assertCoAgentText(request.inboxKey, "co-agent inbox key");
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttempt(request.attemptId);
+      const backendId = request.backendId ?? current.backendId;
+      if (backendId === undefined) {
+        throw new Error(`Co-agent adoption requires a backend id: ${request.attemptId}`);
+      }
+      const terminalName = request.terminalName ?? current.terminalName;
+      const inboxKey = request.inboxKey ?? current.inboxKey;
+      if (current.launchStatus === "closed") {
+        throw new Error(`Co-agent attempt is closed: ${request.attemptId}`);
+      }
+      if (
+        current.launchStatus === "adopted" &&
+        current.backendId === backendId &&
+        current.terminalName === terminalName &&
+        current.inboxKey === inboxKey
+      ) {
+        return current;
+      }
+      this.commitCoAgentTransition({
+        runId: current.runId,
+        nodeId: current.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_launched",
+        payload: { adopted: true, backendId, terminalName, inboxKey: inboxKey ?? null },
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET backend_id = ?, terminal_name = ?, inbox_key = ?, launch_status = 'adopted',
+                   error = NULL, updated_at = ?
+               WHERE attempt_id = ? AND launch_status <> 'closed'`,
+            )
+            .run(backendId, terminalName, inboxKey ?? null, now, request.attemptId);
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /**
+   * Records that an ambiguous launch outcome was observed, for example when the backend cannot say
+   * whether a spawn happened. The error must explain the ambiguity and recovery policy lives with
+   * the caller.
+   */
+  markCoAgentAmbiguous(request: { attemptId: string; error: string }): CoAgentAttemptRecord {
+    assertCoAgentText(request.error, "co-agent error");
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttempt(request.attemptId);
+      if (current.launchStatus === "closed") {
+        throw new Error(`Co-agent attempt is closed: ${request.attemptId}`);
+      }
+      if (current.launchStatus === "ambiguous" && current.error === request.error) return current;
+      this.commitCoAgentTransition({
+        runId: current.runId,
+        nodeId: current.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_ambiguous",
+        payload: { launchStatus: current.launchStatus, error: request.error },
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET launch_status = 'ambiguous', error = ?, updated_at = ?
+               WHERE attempt_id = ? AND launch_status <> 'closed'`,
+            )
+            .run(request.error, now, request.attemptId);
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /**
+   * Records the first accepted terminal report. A redelivered or later report writes nothing: the
+   * first accepted report wins and the call returns it with `accepted: false`. A report that arrives
+   * after the attempt closed settles as `closed` instead of throwing, because the runner drains it
+   * from a durable inbox and must be able to ack it. An `ambiguous` attempt still accepts the report:
+   * the report is evidence the worker exists, and the caller decides what that means for recovery.
+   */
+  recordCoAgentReport(request: {
+    attemptId: string;
+    reportId: string;
+    state: CoAgentReportState;
+    message: string;
+    data?: JsonValue;
+  }): CoAgentReportResult {
+    assertCoAgentReportId(request.reportId);
+    assertCoAgentReportState(request.state);
+    assertCoAgentReportMessage(request.message);
+    if (request.data !== undefined) assertCoAgentReportData(request.data);
+    const payload = {
+      reportId: request.reportId,
+      state: request.state,
+      message: request.message,
+      ...(request.data === undefined ? {} : { data: request.data }),
+    };
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttempt(request.attemptId);
+      if (current.report !== undefined) {
+        return { accepted: false, reason: "duplicate", report: current.report } as const;
+      }
+      if (current.launchStatus === "closed") {
+        return { accepted: false, reason: "closed" } as const;
+      }
+      this.commitCoAgentTransition({
+        runId: current.runId,
+        nodeId: current.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_report",
+        payload,
+        apply: (now) => {
+          const payloadHash = this.state.putJson(payload, now);
+          const update = this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET report_id = ?, report_state = ?, report_payload_hash = ?, reported_at = ?,
+                   updated_at = ?
+               WHERE attempt_id = ? AND report_id IS NULL`,
+            )
+            .run(request.reportId, request.state, payloadHash, now, now, request.attemptId);
+          /* istanbul ignore if -- the transaction already read report_id as NULL */
+          if (update.changes !== 1) throw new Error("Co-agent report changed during its write");
+        },
+      });
+      const recorded = this.requireCoAgentAttempt(request.attemptId);
+      /* istanbul ignore if -- the transition above accepted this report */
+      if (recorded.report === undefined) throw new Error("Co-agent report did not commit");
+      return { accepted: true, report: recorded.report } as const;
+    });
+  }
+
+  /**
+   * Records one bounded missing-report reminder for a live worker. The stored reminder count is
+   * authoritative, so two runners cannot both record the same reminder number.
+   */
+  recordCoAgentReportReminder(request: {
+    attemptId: string;
+    reminderNumber: number;
+    message: string;
+  }): CoAgentAttemptRecord {
+    assertCoAgentText(request.message, "co-agent reminder message");
+    if (!Number.isInteger(request.reminderNumber) || request.reminderNumber <= 0) {
+      throw new Error("Co-agent reminder number must be a positive integer");
+    }
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttempt(request.attemptId);
+      if (current.launchStatus === "closed") {
+        throw new Error(`Co-agent attempt is closed: ${request.attemptId}`);
+      }
+      if (request.reminderNumber !== current.reminderCount + 1) {
+        throw new Error(
+          `Co-agent reminder ${request.reminderNumber} does not follow ${current.reminderCount}`,
+        );
+      }
+      this.commitCoAgentTransition({
+        runId: current.runId,
+        nodeId: current.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_report_reminder",
+        payload: { reminderNumber: request.reminderNumber, message: request.message },
+        apply: (now) => {
+          const update = this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET reminder_count = reminder_count + 1, last_reminder_at = ?, updated_at = ?
+               WHERE attempt_id = ? AND launch_status <> 'closed' AND reminder_count = ?`,
+            )
+            .run(now, now, request.attemptId, current.reminderCount);
+          /* istanbul ignore if -- the transaction already read this reminder count */
+          if (update.changes !== 1) throw new Error("Co-agent reminder count changed");
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /** Marks the attempt closed and records why. Closing twice is a no-op. */
+  closeCoAgentAttempt(request: { attemptId: string; error?: string }): CoAgentAttemptRecord {
+    if (request.error !== undefined) assertCoAgentText(request.error, "co-agent error");
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttempt(request.attemptId);
+      if (current.launchStatus === "closed") return current;
+      this.commitCoAgentTransition({
+        runId: current.runId,
+        nodeId: current.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_closed",
+        payload: { launchStatus: current.launchStatus, error: request.error ?? null },
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET launch_status = 'closed', error = ?, updated_at = ?
+               WHERE attempt_id = ? AND launch_status <> 'closed'`,
+            )
+            .run(request.error ?? current.error, now, request.attemptId);
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /**
+   * Latest non-closed attempt for a node, ordered by node attempt number. Attempt ids change across
+   * resume, so recovery looks at the node, not only the current attempt. Adoption rewrites
+   * `updated_at`, so it must not affect this order. `launchStatus` is returned as-is: an `ambiguous`
+   * row is not a plain adoptable candidate and the caller decides what to do with it.
+   */
+  findCoAgentAttempt(runId: string, nodeId: string): CoAgentAttemptRecord | undefined {
+    const row = this.state.connection
+      .prepare(
+        `${CO_AGENT_ATTEMPT_SELECT}
+         WHERE ca.run_id = ? AND ca.node_id = ? AND ca.launch_status <> 'closed'
+         ORDER BY na.attempt_number DESC, na.created_at DESC, ca.attempt_id DESC
+         LIMIT 1`,
+      )
+      .get(runId, nodeId);
+    return isCoAgentAttemptRow(row) ? this.coAgentAttemptRecord(row) : undefined;
+  }
+
+  private requireNodeAttemptIdentity(attemptId: string): NodeAttemptIdentityRow {
+    const row = this.state.connection
+      .prepare("SELECT run_id AS runId, node_id AS nodeId FROM node_attempts WHERE attempt_id = ?")
+      .get(attemptId);
+    if (!isNodeAttemptIdentityRow(row)) {
+      throw new Error(`Co-agent attempt has no node attempt row: ${attemptId}`);
+    }
+    return row;
+  }
+
+  private coAgentAttemptRow(attemptId: string): CoAgentAttemptRow | undefined {
+    const row = this.state.connection
+      .prepare(`${CO_AGENT_ATTEMPT_SELECT} WHERE ca.attempt_id = ?`)
+      .get(attemptId);
+    return isCoAgentAttemptRow(row) ? row : undefined;
+  }
+
+  private requireCoAgentAttempt(attemptId: string): CoAgentAttemptRecord {
+    const row = this.coAgentAttemptRow(attemptId);
+    if (row === undefined) throw new Error(`Co-agent attempt is missing: ${attemptId}`);
+    return this.coAgentAttemptRecord(row);
+  }
+
+  private coAgentAttemptRecord(row: CoAgentAttemptRow): CoAgentAttemptRecord {
+    return {
+      attemptId: row.attemptId,
+      runId: row.runId,
+      nodeId: row.nodeId,
+      ...(row.backendId === null ? {} : { backendId: row.backendId }),
+      terminalName: row.terminalName,
+      ...(row.inboxKey === null ? {} : { inboxKey: row.inboxKey }),
+      orchestratorKey: row.orchestratorKey,
+      launchStatus: row.launchStatus,
+      ...(row.error === null ? {} : { error: row.error }),
+      ...(row.reportId === null || row.reportedAt === null
+        ? {}
+        : {
+            report: {
+              attemptId: row.attemptId,
+              reportId: row.reportId,
+              state: coAgentReportStateOf(row.reportState),
+              ...this.coAgentReportContent(row.reportPayloadHash),
+              recordedAt: row.reportedAt,
+            },
+          }),
+      reminderCount: row.reminderCount,
+      ...(row.lastReminderAt === null ? {} : { lastReminderAt: row.lastReminderAt }),
+      ...(row.spawnedAt === null ? {} : { spawnedAt: row.spawnedAt }),
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  /** Reads the stored report body. The row keeps the identity; the payload blob keeps the content. */
+  private coAgentReportContent(payloadHash: Buffer | null): {
+    message: string;
+    data?: JsonValue;
+  } {
+    /* istanbul ignore if -- the row CHECK requires a payload hash with a report id */
+    if (payloadHash === null) throw new Error("Co-agent report payload is missing");
+    const payload = this.state.readJson(payloadHash);
+    if (!isRecord(payload) || typeof payload.message !== "string") {
+      throw new Error("Co-agent report payload is invalid");
+    }
+    return {
+      message: payload.message,
+      ...(payload.data === undefined ? {} : { data: payload.data as JsonValue }),
+    };
+  }
+
+  /**
+   * One transaction for the co-agent row, its trace event, and the run resource revision. The write
+   * is fenced by the current run claim, exactly like any other protected run mutation.
+   */
+  private commitCoAgentTransition(options: {
+    runId: string;
+    nodeId: string;
+    attemptId: string;
+    type: string;
+    payload: Record<string, unknown>;
+    apply: (now: number) => void;
+  }): void {
+    const context = this.contextFor(options.runId);
+    const run = this.requireRunRow(options.runId);
+    this.assertWriteAuthority(run, context.revision);
+    const revision = context.revision + 1;
+    const now = Date.now();
+    const at = new Date(now).toISOString();
+    const state = this.readRunState(options.runId);
+    if (state === null) throw new Error(`Workflow run state is unreadable: ${options.runId}`);
+    options.apply(now);
+    const event: WorkflowTraceEvent = {
+      seq: revision,
+      at,
+      runId: options.runId,
+      scope: "node",
+      type: options.type,
+      nodeId: options.nodeId,
+      attemptId: options.attemptId,
+      payload: options.payload,
+    };
+    state.traceSeq = revision;
+    state.updatedAt = at;
+    insertRunEvent(this.state, run.resourceId, revision, at, event);
+    const committedAt = Date.now();
+    this.persistRunState(run, state, revision, committedAt);
+    recordViewerDeltas(this.state, options.runId, runViewerTargets(state, event), committedAt);
+    context.revision = revision;
   }
 
   async initializeRun(
@@ -4618,6 +5157,95 @@ function traceScope(value: unknown): WorkflowTraceEvent["scope"] {
   return value === "node" || value === "agent" || value === "action" || value === "session"
     ? value
     : "run";
+}
+
+function isCoAgentAttemptRow(value: unknown): value is CoAgentAttemptRow {
+  return (
+    isRecord(value) &&
+    typeof value.attemptId === "string" &&
+    typeof value.runId === "string" &&
+    typeof value.nodeId === "string" &&
+    (typeof value.backendId === "string" || value.backendId === null) &&
+    typeof value.terminalName === "string" &&
+    (typeof value.inboxKey === "string" || value.inboxKey === null) &&
+    typeof value.orchestratorKey === "string" &&
+    isCoAgentLaunchStatus(value.launchStatus) &&
+    (typeof value.error === "string" || value.error === null) &&
+    (typeof value.reportId === "string" || value.reportId === null) &&
+    (typeof value.reportState === "string" || value.reportState === null) &&
+    (Buffer.isBuffer(value.reportPayloadHash) || value.reportPayloadHash === null) &&
+    (typeof value.reportedAt === "number" || value.reportedAt === null) &&
+    typeof value.reminderCount === "number" &&
+    (typeof value.lastReminderAt === "number" || value.lastReminderAt === null) &&
+    (typeof value.spawnedAt === "number" || value.spawnedAt === null) &&
+    typeof value.updatedAt === "number"
+  );
+}
+
+function isNodeAttemptIdentityRow(value: unknown): value is NodeAttemptIdentityRow {
+  return isRecord(value) && typeof value.runId === "string" && typeof value.nodeId === "string";
+}
+
+function isCoAgentLaunchStatus(value: unknown): value is CoAgentLaunchStatus {
+  return (
+    value === "launching" ||
+    value === "launched" ||
+    value === "adopted" ||
+    value === "closed" ||
+    value === "ambiguous"
+  );
+}
+
+function assertCoAgentText(value: string, field: string): void {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${field} must be a non-empty string`);
+  }
+}
+
+function assertCoAgentReportId(value: string): void {
+  if (typeof value !== "string" || value.length === 0 || value.length > 200) {
+    throw new Error("Co-agent report id must be 1 to 200 characters");
+  }
+  if (hasControlCharacters(value)) {
+    throw new Error("Co-agent report id must not contain control characters");
+  }
+}
+
+function assertCoAgentReportMessage(value: string): void {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error("Co-agent report message must be a non-empty string");
+  }
+  if (Buffer.byteLength(value, "utf8") > CO_AGENT_REPORT_MESSAGE_MAX_BYTES) {
+    throw new Error(
+      `Co-agent report message must be at most ${CO_AGENT_REPORT_MESSAGE_MAX_BYTES} bytes`,
+    );
+  }
+}
+
+function assertCoAgentReportData(data: JsonValue): void {
+  /* canonicalJson rejects values that are not finite JSON. */
+  const bytes = Buffer.byteLength(canonicalJson(data), "utf8");
+  if (bytes > CO_AGENT_REPORT_DATA_MAX_BYTES) {
+    throw new Error(`Co-agent report data must be at most ${CO_AGENT_REPORT_DATA_MAX_BYTES} bytes`);
+  }
+}
+
+function hasControlCharacters(value: string): boolean {
+  return [...value].some((character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code < 32 || (code >= 127 && code <= 159);
+  });
+}
+
+function assertCoAgentReportState(value: unknown): asserts value is CoAgentReportState {
+  coAgentReportStateOf(value);
+}
+
+function coAgentReportStateOf(value: unknown): CoAgentReportState {
+  if (value === "completed" || value === "failed" || value === "aborted" || value === "cancelled") {
+    return value;
+  }
+  throw new Error("Co-agent report state is invalid");
 }
 
 function emptySegment(): SessionCaptureSegment {
