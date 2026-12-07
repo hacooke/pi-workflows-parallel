@@ -553,7 +553,14 @@ export type WorkflowDefinition<
   source?: string;
   /** Stable public input-and-exit contract identity for compatible overrides. */
   contractId?: string;
-  /** Optional runtime input normalizer and validator. */
+  /**
+   * Optional runtime input normalizer and validator.
+   *
+   * Keep it pure: it runs twice when the launch carries input, once in the
+   * resolver process to reject bad input before a run is created and again in
+   * the engine to normalize the stored input. It must be deterministic for the
+   * same value and free of side effects, counters, clocks, and expensive reads.
+   */
   input?: WorkflowValueParser<TInput>;
   /** Optional human-readable run title (static or derived from input). */
   title?:

@@ -103,6 +103,28 @@ describe("workflow tool input", () => {
     });
   });
 
+  it("unwraps repeated JSON-string encodings of structured fields", () => {
+    const object = { task: "check" };
+    const once = JSON.stringify(object);
+    const twice = JSON.stringify(once);
+    expect(parseWorkflowToolInput({ action: "start", workflow: "monitor", input: twice })).toEqual({
+      action: "start",
+      workflow: "monitor",
+      input: object,
+    });
+    expect(
+      parseWorkflowSubmissionInput({ action: "submit", requestId: "request-1", output: twice }),
+    ).toEqual({ action: "submit", requestId: "request-1", output: object });
+    // An answer that fully unwraps to a value keeps the value.
+    expect(
+      parseWorkflowToolInput({ action: "answer", requestId: "request-1", input: twice }),
+    ).toEqual({
+      action: "answer",
+      requestId: "request-1",
+      input: object,
+    });
+  });
+
   it("wraps free-text answer text like the command path", () => {
     expect(
       parseWorkflowToolInput({ action: "answer", requestId: "request-1", input: "approve now" }),
@@ -131,6 +153,54 @@ describe("workflow tool input", () => {
       workflow: "monitor",
       input: "123",
     });
+  });
+
+  it("wraps free-text answer text that starts with a quote like the command path", () => {
+    // Quoted scalars are free text, not transport-encoded JSON: the command
+    // path treats them as answer text, and quoting must not change the result.
+    expect(
+      parseWorkflowToolInput({
+        action: "answer",
+        requestId: "request-1",
+        input: '"quoted" text',
+      }),
+    ).toEqual({
+      action: "answer",
+      requestId: "request-1",
+      input: { answer: '"quoted" text' },
+    });
+    expect(
+      parseWorkflowToolInput({ action: "answer", requestId: "request-1", input: '"hello"' }),
+    ).toEqual({
+      action: "answer",
+      requestId: "request-1",
+      input: { answer: '"hello"' },
+    });
+    // A quoted JSON text that does unwrap to an object is still a structured answer.
+    expect(
+      parseWorkflowToolInput({
+        action: "answer",
+        requestId: "request-1",
+        input: JSON.stringify(JSON.stringify({ choice: "approve" })),
+      }),
+    ).toEqual({
+      action: "answer",
+      requestId: "request-1",
+      input: { choice: "approve" },
+    });
+  });
+
+  it("keeps quoted scalars literal on other structured fields", () => {
+    expect(
+      parseWorkflowToolInput({ action: "start", workflow: "monitor", input: '"plain"' }),
+    ).toEqual({ action: "start", workflow: "monitor", input: '"plain"' });
+    expect(
+      parseWorkflowToolInput({
+        action: "start",
+        workflow: "monitor",
+        input: JSON.stringify(JSON.stringify({ task: "check" })),
+      }),
+    ).toEqual({ action: "start", workflow: "monitor", input: { task: "check" } });
   });
 
   it("keeps object parameters unchanged", () => {

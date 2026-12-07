@@ -430,6 +430,7 @@ export class WorkflowClient {
   async resolveWorkflow(options: {
     cwd: string;
     workflowRef: string;
+    input?: JsonValue;
     timeoutMs?: number;
   }): Promise<ResolvedWorkflowLaunch> {
     return (await this.runResolver(
@@ -437,6 +438,7 @@ export class WorkflowClient {
         schema: "pi-workflows.resolve-request.v1",
         cwd: options.cwd,
         workflowRef: options.workflowRef,
+        ...(options.input === undefined ? {} : { input: options.input }),
       },
       options.cwd,
       "pi-workflows.resolved-launch.v1",

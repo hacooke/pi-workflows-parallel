@@ -952,7 +952,15 @@ async function executeCommand(
     }
     case "run": {
       await client.ensureAvailable();
-      const resolved = await client.resolveWorkflow({ cwd: ctx.cwd, workflowRef: command.ref });
+      const input = jsonValue(command.input);
+      // Validate the input shape before the run is created so a bad input
+      // fails here with the definition's error instead of crashing the
+      // supervised runner after the run was queued.
+      const resolved = await client.resolveWorkflow({
+        cwd: ctx.cwd,
+        workflowRef: command.ref,
+        input,
+      });
       const runId = createRunId(resolved.workflowName);
       const response = await requestAccepted(client, {
         operation: "run.start",
@@ -966,7 +974,7 @@ async function executeCommand(
           workflowSource: resolved.workflowSource,
           definitionDigest: resolved.definitionDigest,
           definitionSnapshot: resolved.definitionSnapshot,
-          input: jsonValue(command.input),
+          input,
           launchOptions: {},
           originSessionId: ctx.sessionManager.getSessionId(),
           executionMode: "interactive",

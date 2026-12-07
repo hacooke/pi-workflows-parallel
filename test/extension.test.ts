@@ -1232,6 +1232,63 @@ describe("pi-workflows workflow server extension", () => {
     await fake.emit("session_shutdown");
   }, 60_000);
 
+  it("unwraps a repeated JSON encoding before the input is validated", async () => {
+    const { cwd } = await setupProject();
+    const fake = makePi({ cwd });
+    await fake.emit("session_start");
+    // Encode twice, and make the inner value invalid: only an unwrapped object
+    // reaches the definition validator, so the tool call must reject with the
+    // definition's own error instead of starting a run.
+    await expect(
+      fake.runTool("start-string-input", {
+        action: "start",
+        workflow: "plain-summary",
+        input: JSON.stringify(JSON.stringify({ source: "body text" })),
+      }),
+    ).rejects.toThrow("plain-summary purpose must be a non-empty string");
+    const store = new WorkflowRunQueueStore(workflowStatePath(), {
+      readOnly: true,
+      global: true,
+    });
+    try {
+      expect(store.listWorkflowRuns()).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+    await fake.emit("session_shutdown");
+  }, 60_000);
+
+  it("rejects an invalid --input-json value before the run is created", async () => {
+    const { cwd } = await setupProject();
+    const fake = makePi({ cwd });
+    await fake.emit("session_start");
+    await fake.runCommand('plain-summary --input-json {"source":"body text"}');
+    // The definition's own error, not a runner crash after the run was queued.
+    expect(fake.notifications.at(-1)).toMatchObject({
+      message: "plain-summary purpose must be a non-empty string",
+      level: "error",
+    });
+    const store = new WorkflowRunQueueStore(workflowStatePath(), {
+      readOnly: true,
+      global: true,
+    });
+    try {
+      expect(store.listWorkflowRuns()).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+
+    // A valid value still starts the run through the same command path.
+    await fake.runCommand(
+      'plain-summary --input-json {"purpose":"command check","source":"body text","maxChars":200}',
+    );
+    expect(fake.notifications.at(-1)).toMatchObject({
+      message: expect.stringContaining("Created workflow run plain-summary"),
+    });
+    await fake.runCommand("cancel");
+    await fake.emit("session_shutdown");
+  }, 60_000);
+
   it("keeps protected decisions out of the model-facing workflow tool", async () => {
     const { cwd } = await setupProject();
     const workflowPath = await writeCheckpointWorkflow(cwd, true);

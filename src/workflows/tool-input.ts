@@ -10,7 +10,7 @@ const workflowSchema = Type.String({
 });
 const inputSchema = Type.Unknown({
   description:
-    "Ordinary checkpoint answer for answer; protected human decisions require a human channel; optional structured workflow input for start",
+    "For start: the structured workflow input as a JSON object, not a quoted or JSON-encoded string; required fields come from the workflow's skill or input contract. For answer: the exact checkpoint response value, or plain answer text",
 });
 const runIdSchema = Type.String({
   description:
@@ -217,6 +217,12 @@ function providerObjectSchema(variants: readonly TObject[]): TObject {
  * untouched. Scalars stay literal because a transport-encoded scalar such as
  * `123` is indistinguishable from the literal text, and the runner's own
  * validation still rejects a value whose shape the workflow cannot accept.
+ *
+ * Models sometimes wrap the value twice (a JSON text of a JSON text), so a
+ * quote-leading JSON string is unwrapped as well. Only a chain that ends in an
+ * object or array counts as a transport-encoded field: a quoted scalar such as
+ * `"hello"` is ordinary free text, and rewriting it would change what the
+ * `answer` and command paths store for the same text.
  */
 const structuredFieldsByAction: Readonly<Record<string, readonly string[]>> = {
   start: ["input"],
@@ -225,6 +231,42 @@ const structuredFieldsByAction: Readonly<Record<string, readonly string[]>> = {
   update: ["update"],
   "change-settings": ["patch"],
 };
+
+const MAX_STRUCTURED_UNWRAP_PASSES = 8;
+
+function unwrapStructuredField(field: string, raw: unknown, action: string): unknown {
+  let current = raw;
+  for (let pass = 0; pass < MAX_STRUCTURED_UNWRAP_PASSES; pass += 1) {
+    if (typeof current !== "string") return current;
+    const trimmed = current.trim();
+    const looksStructured =
+      trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith('"');
+    if (!looksStructured) break;
+    let parsed: unknown;
+    try {
+      parsed = parseJson(trimmed);
+    } catch {
+      // Text that merely looks like JSON is a literal string; the runner's
+      // input validation reports it if the shape cannot be accepted.
+      break;
+    }
+    if (typeof parsed !== "string") {
+      // Only a structured value is a transport-encoded field; a quoted scalar
+      // stays literal so free text keeps its exact characters.
+      return typeof parsed === "object" && parsed !== null ? parsed : raw;
+    }
+    current = parsed;
+  }
+  if (action === "answer" && field === "input") {
+    // Free-text answers are legitimate: the command path wraps text that is
+    // not JSON in { answer: text }, and the tool path behaves the same. The
+    // original text is wrapped, not an unwrapped remnant of it.
+    return { answer: raw };
+  }
+  // Text that merely looks like JSON is a literal string; the runner's input
+  // validation reports it if the shape cannot be accepted.
+  return raw;
+}
 
 function coerceStructuredFields(
   action: string,
@@ -235,23 +277,10 @@ function coerceStructuredFields(
   if (fields === undefined) return value;
   const coerced = { ...value };
   for (const field of fields) {
-    const raw = coerced[field];
-    if (typeof raw !== "string") continue;
-    const trimmed = raw.trim();
-    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-      if (action === "answer" && field === "input") {
-        // Free-text answers are legitimate: the command path wraps text that
-        // is not JSON in { answer: text }, and the tool path behaves the same.
-        coerced[field] = { answer: raw };
-      }
-      continue;
-    }
-    try {
-      coerced[field] = parseJson(raw);
-    } catch {
-      // Text that merely looks like JSON is a literal string; the runner's
-      // input validation reports it if the shape cannot be accepted.
-    }
+    // Keep absent fields absent: adding an explicit undefined would satisfy
+    // the permissive Unknown schema and skip required-field validation.
+    if (!Object.hasOwn(value, field)) continue;
+    coerced[field] = unwrapStructuredField(field, coerced[field], action);
   }
   return coerced;
 }
