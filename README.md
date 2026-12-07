@@ -34,7 +34,7 @@ Or try the npm package without installing it:
 pi -e npm:@osolmaz/pi-workflows
 ```
 
-The Pi package includes the extension and six optional skills:
+The Pi package includes the extension and seven optional skills:
 
 - `pi-workflows` teaches the agent how to operate and author workflows.
 - `monitor` starts and operates the built-in monitor workflow.
@@ -42,6 +42,7 @@ The Pi package includes the extension and six optional skills:
 - `autodoc` records an existing plan in canonical documentation.
 - `autoimplement` implements an existing plan and verifies the result.
 - `sanity-check` reviews whether a contribution is necessary, and whether it is focused and well supported.
+- `co-agent-minimal` starts the built-in co-agent workflow: one worker on one bounded task. It requires the co-agent node runtime; until that runtime ships, a start fails with a clear runtime-not-available error.
 
 Pi discovers these skills when it loads the package. Use `pi config` to disable
 the extension, all bundled skills, or one skill independently. The equivalent
