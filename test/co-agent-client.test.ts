@@ -206,6 +206,18 @@ describe("CoAgentClient", () => {
     });
   });
 
+  it("reports the backend the client actually drives", async () => {
+    const store = await createTestInboxStore("co-agent-backend-kind");
+    const backend = { ...createFakeBackend(), kind: "injected-kind" };
+    const client = createCoAgentClient({
+      api: { backend, inboxStore: store },
+      config: { backend: "herdr", stateDir: store.rootDir },
+    });
+    // An injected backend instance wins over the configured kind, because it is
+    // what every other call actually uses.
+    expect(client.resolveBackend()).toBe("injected-kind");
+  });
+
   it("reports the injected store root as the state root", async () => {
     const { store, client } = await harness("co-agent-state-root");
     await expect(client.resolveStateRoot()).resolves.toBe(store.rootDir);

@@ -25,6 +25,7 @@ import {
   CO_AGENT_TERMINAL_REPORT_STATES,
   isCoAgentTerminalReportState,
 } from "../src/workflows/types.js";
+import { createFailingClient } from "./co-agent-helpers.js";
 import { makeStateDatabasePath, ScriptedExecutor } from "./helpers.js";
 
 function childWithCoAgent() {
@@ -227,10 +228,14 @@ describe("co-agent node rendering", () => {
 });
 
 describe("co-agent node execution", () => {
-  it("fails clearly until the co-agent runtime is available", async () => {
+  it("fails the node when the co-agent transport cannot spawn", async () => {
     const store = new WorkflowRunStore(await makeStateDatabasePath("co-agent-runtime"));
     try {
-      const engine = new WorkflowEngine({ store, executor: new ScriptedExecutor() });
+      const engine = new WorkflowEngine({
+        store,
+        executor: new ScriptedExecutor(),
+        coAgent: { client: createFailingClient("backend is down") },
+      });
       const workflow = defineWorkflow({
         name: "co-agent-runtime",
         startAt: "review",
@@ -239,11 +244,18 @@ describe("co-agent node execution", () => {
         },
         edges: [],
       });
-      const { state } = await engine.run(workflow, {});
+      const { runId, state } = await engine.run(workflow, {});
       expect(state.status).toBe("failed");
-      expect(state.error).toMatch(/co-agent node and its runtime is not available yet/);
+      expect(state.error).toMatch(/ensure inbox failed: backend is down/);
       expect(state.steps[0]?.nodeType).toBe("co-agent");
       expect(state.steps[0]?.outcome).toBe("failed");
+      // The run inbox is created before any launch intent: a transport that
+      // cannot even provide a mailbox never records a possible worker.
+      const events = (store.readRun(runId, { includeTrace: true })?.traceEvents ?? [])
+        .filter((event) => event.type.startsWith("co_agent_"))
+        .map((event) => event.type);
+      expect(events).toEqual([]);
+      expect(store.findCoAgentAttempt(runId, "review")).toBeUndefined();
     } finally {
       store.close();
     }
@@ -293,6 +305,7 @@ describe("co-agent node execution", () => {
       const result = await new WorkflowEngine({
         store,
         executor: new ScriptedExecutor(),
+        coAgent: { client: createFailingClient("backend is down") },
       }).resumeRun(workflow, runId);
       expect(result.state.status).toBe("failed");
       const events = store.readRun(runId, { includeTrace: true })?.traceEvents ?? [];

@@ -1,5 +1,6 @@
 import type { InboxMessage } from "@hacooke/pi-co-agent";
 import { describe, expect, it } from "vitest";
+import type { JsonValue } from "../src/state/json.js";
 import {
   createCoAgentClient,
   resetCoAgentClient,
@@ -78,6 +79,7 @@ function stubClient(overrides: Partial<CoAgentClient>): CoAgentClient {
     receive: unexpected,
     ack: unexpected,
     resolveStateRoot: unexpected,
+    resolveBackend: () => "herdr",
     ...overrides,
   };
 }
@@ -95,12 +97,17 @@ function recordingChild(
   options: {
     commitProgress?: (update: CoAgentProgressUpdate) => void | Promise<void>;
     commitTerminal?: (request: CoAgentTerminalCommitRequest) => CoAgentReportResult;
-    settledReason?: () => CoAgentSettledReason | undefined;
+    prepareTerminal?: (data: JsonValue | undefined) => unknown | Promise<unknown>;
+    settledReason?: () =>
+      | CoAgentSettledReason
+      | undefined
+      | Promise<CoAgentSettledReason | undefined>;
   } = {},
 ): CoAgentChildBinding {
   return {
     key,
     attemptId: `attempt-${key}`,
+    ...(options.prepareTerminal === undefined ? {} : { prepareTerminal: options.prepareTerminal }),
     settledReason: options.settledReason ?? (() => undefined),
     commitProgress:
       options.commitProgress ??
@@ -761,7 +768,7 @@ describe("CoAgentOrchestrator", () => {
     expect(keys).toEqual(["pi-workflows-run-run-1-sanitised"]);
   });
 
-  it("builds a child binding over the store's report write", () => {
+  it("builds a child binding over the store's report write", async () => {
     const requests: CoAgentTerminalCommitRequest[] = [];
     const binding = coAgentChildBinding({
       key: "co-agent-a",
@@ -776,7 +783,7 @@ describe("CoAgentOrchestrator", () => {
       settledReason: () => undefined,
     });
     expect(binding.settledReason?.()).toBeUndefined();
-    const commit = binding.commitTerminal({
+    const commit = await binding.commitTerminal({
       attemptId: "attempt-a",
       reportId: "report-1",
       state: "failed",
@@ -834,5 +841,148 @@ describe("CoAgentOrchestrator", () => {
     await expect(store.pendingCount(runA.key)).resolves.toBe(0);
     await expect(store.pendingCount(runB.key)).resolves.toBe(0);
     await expect(client.receive(runA.key)).resolves.toEqual({ ok: true, value: [] });
+  });
+});
+
+describe("CoAgentOrchestrator terminal validation", () => {
+  it("commits the validated data the prepare hook returns before acking", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({
+            id: "report-1",
+            type: "report",
+            body: terminalBody("completed", "done", { raw: true }),
+            taskId: "co-agent-a",
+          }),
+        ]),
+      ack: async (_key, ids) => {
+        recorder.acked.push(ids);
+        return resultOk(undefined);
+      },
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(
+      recordingChild("co-agent-a", recorder, {
+        prepareTerminal: (data) => ({ validated: data }),
+      }),
+    );
+
+    const result = await orchestrator.drain();
+    expect(recorder.terminals).toEqual([
+      {
+        attemptId: "attempt-co-agent-a",
+        reportId: "report-1",
+        state: "completed",
+        message: "done",
+        data: { validated: { raw: true } },
+      },
+    ]);
+    expect(result.terminals).toHaveLength(1);
+    expect(result.rejected).toEqual([]);
+    expect(result.acked).toEqual(["report-1"]);
+  });
+
+  it("acks a validator-rejected report without committing it", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({
+            id: "report-1",
+            type: "report",
+            body: terminalBody("completed", "done", { count: -1 }),
+            taskId: "co-agent-a",
+          }),
+        ]),
+      ack: async (_key, ids) => {
+        recorder.acked.push(ids);
+        return resultOk(undefined);
+      },
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(
+      recordingChild("co-agent-a", recorder, {
+        prepareTerminal: () => {
+          throw new Error("count must be positive");
+        },
+      }),
+    );
+
+    const result = await orchestrator.drain();
+    expect(recorder.terminals).toEqual([]);
+    expect(result.terminals).toEqual([]);
+    expect(result.rejected).toEqual([
+      { messageId: "report-1", childKey: "co-agent-a", error: "count must be positive" },
+    ]);
+    // Acked so the rejected report cannot redeliver forever.
+    expect(result.acked).toEqual(["report-1"]);
+  });
+
+  it("does not run the validator for a non-completed terminal report", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({
+            id: "report-1",
+            type: "report",
+            body: terminalBody("failed", "tests are red"),
+            taskId: "co-agent-a",
+          }),
+        ]),
+      ack: async (_key, ids) => {
+        recorder.acked.push(ids);
+        return resultOk(undefined);
+      },
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    let validated = 0;
+    orchestrator.registerChild(
+      recordingChild("co-agent-a", recorder, {
+        prepareTerminal: (data) => {
+          validated += 1;
+          return data;
+        },
+      }),
+    );
+
+    const result = await orchestrator.drain();
+    expect(validated).toBe(0);
+    expect(result.terminals).toHaveLength(1);
+    expect(recorder.terminals[0]).toMatchObject({ state: "failed", message: "tests are red" });
+  });
+
+  it("awaits an asynchronous durable settled read", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({ id: "m-1", body: progressBody("working"), taskId: "co-agent-a" }),
+        ]),
+      ack: async (_key, ids) => {
+        recorder.acked.push(ids);
+        return resultOk(undefined);
+      },
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(
+      recordingChild("co-agent-a", recorder, {
+        settledReason: async () => "already-reported" as const,
+      }),
+    );
+
+    const result = await orchestrator.drain();
+    expect(result.progress).toEqual([]);
+    expect(result.stale).toEqual([
+      {
+        messageId: "m-1",
+        childKey: "co-agent-a",
+        taskId: "co-agent-a",
+        reason: "already-reported",
+      },
+    ]);
+    expect(result.acked).toEqual(["m-1"]);
   });
 });

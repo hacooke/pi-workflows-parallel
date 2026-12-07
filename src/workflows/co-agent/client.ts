@@ -3,6 +3,7 @@ import {
   closeCoAgentTask,
   ensureCoAgentInbox,
   getCoAgentTerminal,
+  getResolvedCoAgentConfig,
   initCoAgentApi,
   interruptCoAgent,
   listCoAgentChildren,
@@ -73,6 +74,12 @@ export interface CoAgentClient {
   ack(key: string, messageIds: string[]): Promise<CoAgentResult<void>>;
   /** Inbox state root the store actually uses; forwarded to spawned children. */
   resolveStateRoot(): Promise<string>;
+  /**
+   * Backend kind the client actually drives: an injected `ApiOpts.backend`
+   * instance wins over the resolved config. Forwarded to the child as
+   * `PI_CO_AGENT_BACKEND` so both sides agree on the transport.
+   */
+  resolveBackend(): string;
 }
 
 /** Construction options: injected API bindings and lazy module config. */
@@ -151,6 +158,12 @@ export function createCoAgentClient(options: CoAgentClientOptions = {}): CoAgent
     resolveStateRoot: () => {
       const apiOptions = ready();
       return resolveCoAgentStateRoot(apiOptions);
+    },
+    resolveBackend: () => {
+      ready();
+      // An injected backend instance is what every other call actually drives,
+      // so its kind is authoritative for the child's PI_CO_AGENT_BACKEND.
+      return api?.backend?.kind ?? getResolvedCoAgentConfig().backend;
     },
   };
 }

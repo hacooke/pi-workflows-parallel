@@ -1177,4 +1177,10 @@ export type WorkflowEngineOptions = {
   maxSteps?: number;
   /** Observer invoked after every persisted trace event. */
   onEvent?: (event: WorkflowTraceEvent, state: WorkflowRunState) => void;
+  /**
+   * Dependency-injection seam for the co-agent node runtime: transport client,
+   * Pi executable, and wait slice. The runtime store always comes from the
+   * engine's execution store.
+   */
+  coAgent?: Omit<import("./co-agent/runtime.js").CoAgentRuntimeOptions, "store">;
 };

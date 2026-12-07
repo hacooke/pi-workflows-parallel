@@ -8,6 +8,7 @@ import type {
   SpawnParams,
   TerminalInfo,
 } from "@hacooke/pi-co-agent";
+import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
 import { makeTempDir } from "./helpers.js";
 
 /** `CoAgentResult` success value for test fakes. */
@@ -120,4 +121,32 @@ export function createFakeBackend(options: FakeBackendOptions = {}): FakeBackend
 /** Inbox store rooted in a test temp directory. */
 export async function createTestInboxStore(prefix = "co-agent-inbox"): Promise<InboxStore> {
   return new InboxStore(await makeTempDir(prefix));
+}
+
+/**
+ * Client that fails every transport call before touching a backend. Use it to
+ * prove a workflow path never reaches a real terminal: spawn fails with the
+ * given error, and every other call errors the same way.
+ */
+export function createFailingClient(error = "co-agent transport unavailable"): CoAgentClient {
+  const fail = async <T>(): Promise<CoAgentResult<T>> => resultErr(error);
+  return {
+    spawn: fail,
+    message: fail,
+    wait: fail,
+    close: fail,
+    interrupt: fail,
+    getTerminal: fail,
+    list: fail,
+    listChildren: fail,
+    ensureInbox: fail,
+    receive: fail,
+    ack: fail,
+    resolveStateRoot: async () => {
+      throw new Error(error);
+    },
+    resolveBackend: () => {
+      throw new Error(error);
+    },
+  } as CoAgentClient;
 }

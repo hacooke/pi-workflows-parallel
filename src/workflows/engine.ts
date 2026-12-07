@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { canonicalJson, type JsonValue } from "../state/json.js";
 import { StaleResourceError } from "../state/mutation.js";
+import { loadCoAgentRuntime } from "./co-agent/load.js";
+import type { CoAgentRuntimeOptions } from "./co-agent/runtime.js";
 import {
   compileWorkflowDefinition,
   compositionMetadata,
@@ -126,6 +128,7 @@ export class WorkflowEngine {
   private readonly maxSteps: number;
   private readonly onEvent?: WorkflowEngineOptions["onEvent"];
   private readonly onRunStarted?: WorkflowEngineOptions["onRunStarted"];
+  private readonly coAgentRuntime: Omit<CoAgentRuntimeOptions, "store">;
   private activeAbort: AbortController | null = null;
   private activeAttempt:
     | {
@@ -152,6 +155,7 @@ export class WorkflowEngine {
     this.maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
     this.onEvent = options.onEvent;
     this.onRunStarted = options.onRunStarted;
+    this.coAgentRuntime = options.coAgent ?? {};
   }
 
   get databasePath(): string {
@@ -1055,9 +1059,16 @@ export class WorkflowEngine {
       assertJsonSerializable(execution.output, `Node ${nodeId} output`);
       return execution;
     } catch (error) {
-      if (node.nodeType === "action" && "exec" in node && dispatchSettled !== undefined) {
-        // Give the killed shell command a short grace period to close so its
-        // action receipt lands in `meta` before the failed attempt persists.
+      if (
+        dispatchSettled !== undefined &&
+        (node.nodeType === "co-agent" || (node.nodeType === "action" && "exec" in node))
+      ) {
+        // Give the aborted dispatch a short grace period to finish its cleanup
+        // before the failed attempt persists and the run goes terminal:
+        // a killed shell command closes so its action receipt lands in `meta`,
+        // and a co-agent runtime interrupts and closes its worker and records
+        // `co_agent_closed`. A co-agent worker must never keep mutating after
+        // the run is terminal.
         await Promise.race([
           dispatchSettled,
           new Promise((resolve) => setTimeout(resolve, ABORT_CLEANUP_GRACE_MS)),
@@ -1195,13 +1206,24 @@ export class WorkflowEngine {
         delete state.finishedAt;
         throw new RunParkedError();
       }
-      case "co-agent":
-        // The co-agent contract validates and renders, but spawn, reporting,
-        // and retention belong to the co-agent runtime. Fail clearly instead
-        // of running the node as if it were another kind.
-        throw new Error(
-          `Workflow node ${nodeId} is a co-agent node and its runtime is not available yet`,
+      case "co-agent": {
+        // Loaded on demand for the unpublished `file:` transport dependency; a
+        // missing module becomes a clear node error instead of a raw
+        // ERR_MODULE_NOT_FOUND. Switch to a static import at release.
+        const { runCoAgentNode } = await loadCoAgentRuntime();
+        const output = await runCoAgentNode(
+          node,
+          context,
+          state.runId,
+          nodeId,
+          attemptId,
+          signal,
+          async (update, idempotencyKey) =>
+            await this.publishUpdate(nodeId, attemptId, update, idempotencyKey),
+          { ...this.coAgentRuntime, store: this.store },
         );
+        return { output, promptText: null };
+      }
     }
   }
 

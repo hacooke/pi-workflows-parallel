@@ -1,16 +1,34 @@
 /**
  * Co-agent primitives (HCO-67): the pi-co-agent client seam, worker naming,
- * report parsing, and per-run inbox orchestration.
+ * report parsing, and per-run inbox orchestration, plus the node runtime loop
+ * (HCO-74).
  *
- * This layer owns only transport-facing primitives. The node runtime loop,
- * missing-report reminders, cancellation policy, the child bridge, and viewer
- * projection are separate tickets.
+ * This layer owns only transport-facing primitives and the node runtime. The
+ * child bridge lives in `src/extension/co-agent-bridge.ts`; adoption and
+ * ambiguous-worker recovery are separate tickets.
  *
  * Dependency note: `package.json` pins `@hacooke/pi-co-agent` to the local
  * `file:../pi-co-agent` checkout because 0.2.0 is not published yet. Release
  * switches this dependency to the published `^0.2.0`; do not publish the file
  * link.
  */
+
+export { CoAgentRuntimeUnavailableError, loadCoAgentRuntime } from "./load.js";
+export {
+  CO_AGENT_PROGRESS_KEY_PREFIX,
+  CO_AGENT_WAIT_SLICE_MS,
+  coAgentAllowedTools,
+  coAgentReminderMessage,
+  coAgentReportReminderBudget,
+  runCoAgentNode,
+  shouldCloseWorker,
+  workflowStatusBridgePath,
+  type CoAgentPublishUpdate,
+  type CoAgentRuntimeOptions,
+  type CoAgentRuntimeStore,
+  type CoAgentWorker,
+  type CoAgentWorkerOutcome,
+} from "./runtime.js";
 
 export {
   createCoAgentClient,

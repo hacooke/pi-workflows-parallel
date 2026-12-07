@@ -48,9 +48,15 @@ export type CoAgentTerminalCommitRequest = {
   data?: JsonValue;
 };
 
-/** The co-agent report write surface of `WorkflowRunStore`. */
+/**
+ * The co-agent report write surface of `WorkflowRunStore`. A runner-backed
+ * store answers through the runner protocol, so a commit may be asynchronous;
+ * the orchestrator awaits it before acking.
+ */
 export type CoAgentReportStore = {
-  recordCoAgentReport(request: CoAgentTerminalCommitRequest): CoAgentReportResult;
+  recordCoAgentReport(
+    request: CoAgentTerminalCommitRequest,
+  ): CoAgentReportResult | Promise<CoAgentReportResult>;
 };
 
 /** The first accepted terminal report of one child in this drain batch. */
@@ -103,6 +109,12 @@ export type CoAgentDrainResult = {
   /** Terminal reports accepted in this batch, one per child. */
   terminals: CoAgentAcceptedReport[];
   /**
+   * Terminal reports whose data the child's validator rejected. Nothing was
+   * committed; the message is acked so it cannot redeliver, and the runner
+   * fails the node with `error`.
+   */
+  rejected: CoAgentRejectedReport[];
+  /**
    * Terminal report ids ignored because the child already had an accepted
    * report. A closed attempt is not a duplicate: it reaches `stale` with
    * `reason: "attempt-closed"`.
@@ -110,6 +122,14 @@ export type CoAgentDrainResult = {
   duplicates: string[];
   /** Set when the commits succeeded but the batch ack failed (it redelivers). */
   ackError?: string;
+};
+
+/** One terminal report whose data the validator rejected before any commit. */
+export type CoAgentRejectedReport = {
+  messageId: string;
+  childKey: string;
+  /** Validator message; the runner turns it into the node failure. */
+  error: string;
 };
 
 /** One worker this run owns, and where its reports are committed. */
@@ -120,16 +140,29 @@ export type CoAgentChildBinding = {
   /** Commit a progress update. Throwing aborts the batch without acking. */
   commitProgress: (update: CoAgentProgressUpdate) => void | Promise<void>;
   /** Commit the first accepted terminal report of this attempt. */
-  commitTerminal: (request: CoAgentTerminalCommitRequest) => CoAgentReportResult;
+  commitTerminal: (
+    request: CoAgentTerminalCommitRequest,
+  ) => CoAgentReportResult | Promise<CoAgentReportResult>;
+  /**
+   * Validate and transform a `completed` report's data **before** the terminal
+   * commit and ack. This is the ordering the workflow contract requires: a
+   * report the node validator rejects must never be durably accepted. Throwing
+   * rejects the report: nothing is committed, the message is acked so it cannot
+   * redeliver, and the rejection reaches `CoAgentDrainResult.rejected`. The
+   * returned value is what the store records as the accepted report data.
+   * Omitted for children with no validator.
+   */
+  prepareTerminal?: (data: JsonValue | undefined) => unknown | Promise<unknown>;
   /**
    * Durable read of the attempt's settled state, consulted once per drain
    * before any commit. Required: `commitProgress` has no settled result of its
    * own, so only this read can stop a resumed runner from committing progress
    * for an attempt that already reported or was closed. It must return the
    * store's `"already-reported"` / `"attempt-closed"` state, or `undefined` when
-   * the attempt can still accept writes.
+   * the attempt can still accept writes. A runner-backed store answers through
+   * the runner protocol, so the read may be asynchronous.
    */
-  settledReason: () => CoAgentSettledReason | undefined;
+  settledReason: () => CoAgentSettledReason | undefined | Promise<CoAgentSettledReason | undefined>;
 };
 
 export type CoAgentOrchestratorOptions = {
@@ -155,13 +188,15 @@ export function coAgentChildBinding(options: {
   attemptId: string;
   store: CoAgentReportStore;
   commitProgress: (update: CoAgentProgressUpdate) => void | Promise<void>;
-  settledReason: () => CoAgentSettledReason | undefined;
+  prepareTerminal?: (data: JsonValue | undefined) => unknown | Promise<unknown>;
+  settledReason: () => CoAgentSettledReason | undefined | Promise<CoAgentSettledReason | undefined>;
 }): CoAgentChildBinding {
   return {
     key: options.key,
     attemptId: options.attemptId,
     commitProgress: options.commitProgress,
     commitTerminal: (request) => options.store.recordCoAgentReport(request),
+    ...(options.prepareTerminal === undefined ? {} : { prepareTerminal: options.prepareTerminal }),
     settledReason: options.settledReason,
   };
 }
@@ -252,6 +287,7 @@ export class CoAgentOrchestrator {
       malformed: [],
       progress: [],
       terminals: [],
+      rejected: [],
       duplicates: [],
     };
     const ackIds: string[] = [];
@@ -272,7 +308,7 @@ export class CoAgentOrchestrator {
         continue;
       }
       const binding = route.binding;
-      const settled = this.settledReason(binding, checked);
+      const settled = await this.settledReason(binding, checked);
       if (settled !== undefined) {
         // The store already holds this attempt's terminal answer: a later
         // terminal is a duplicate, anything else is stale progress.
@@ -304,12 +340,30 @@ export class CoAgentOrchestrator {
         ackIds.push(message.id);
         continue;
       }
-      const commit = binding.commitTerminal({
+      // Validate before the commit: a report the node validator rejects must
+      // never become the durable accepted report. The message is still acked,
+      // so a bad report cannot redeliver forever; the runner fails the node.
+      let data: JsonValue | undefined = parsed.report.data;
+      if (binding.prepareTerminal !== undefined && parsed.report.state === "completed") {
+        try {
+          const prepared = await binding.prepareTerminal(data);
+          data = prepared === undefined ? undefined : (prepared as JsonValue);
+        } catch (error) {
+          result.rejected.push({
+            messageId: message.id,
+            childKey: binding.key,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          ackIds.push(message.id);
+          continue;
+        }
+      }
+      const commit = await binding.commitTerminal({
         attemptId: binding.attemptId,
         reportId: message.id,
         state: parsed.report.state,
         message: parsed.report.message,
-        ...(parsed.report.data === undefined ? {} : { data: parsed.report.data }),
+        ...(data === undefined ? {} : { data }),
       });
       if (commit.accepted) {
         this.settled.set(binding.key, "already-reported");
@@ -340,15 +394,15 @@ export class CoAgentOrchestrator {
    * at most once per batch. This is what makes a resumed runner reject progress
    * for an attempt whose report another runner already accepted.
    */
-  private settledReason(
+  private async settledReason(
     binding: CoAgentChildBinding,
     checked: Set<string>,
-  ): CoAgentSettledReason | undefined {
+  ): Promise<CoAgentSettledReason | undefined> {
     const known = this.settled.get(binding.key);
     if (known !== undefined) return known;
     if (checked.has(binding.key)) return undefined;
     checked.add(binding.key);
-    const reason = binding.settledReason();
+    const reason = await binding.settledReason();
     if (reason !== undefined) this.settled.set(binding.key, reason);
     return reason;
   }
