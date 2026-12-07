@@ -1,0 +1,466 @@
+/**
+ * Child-side workflow bridge tests.
+ *
+ * The tool is exercised through a fake Pi extension API, but delivery is real:
+ * a temp-dir `InboxStore` and a fake pi-co-agent backend, so the assertions are
+ * about an actual durable report landing in the parent inbox (external
+ * participant and terminal parent paths).
+ */
+
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  ackCoAgentMessages,
+  getInboxStore,
+  initCoAgentApi,
+  receiveCoAgentMessages,
+  registerBackendClass,
+  type CoAgentBackend,
+  type CoAgentHandle,
+  type CoAgentResult,
+  type CoAgentWaitResult,
+  type InboxMessage,
+  type SpawnParams,
+  type TerminalInfo,
+} from "@hacooke/pi-co-agent";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import coAgentWorkflowBridge, {
+  buildCoAgentReport,
+  WORKFLOW_STATUS_TOOL_NAME,
+} from "../src/extension/co-agent-bridge.js";
+import { canonicalJson } from "../src/state/json.js";
+import {
+  CO_AGENT_COMMS_TOOLS,
+  CO_AGENT_REPORT_DATA_MAX_BYTES,
+  CO_AGENT_REPORT_MESSAGE_MAX_BYTES,
+  CO_AGENT_REPORT_SCHEMA,
+  CO_AGENT_REPORT_STATES,
+} from "../src/workflows/types.js";
+import { MAX_UPDATE_DATA_BYTES } from "../src/workflows/updates.js";
+
+const ORCHESTRATOR_KEY = "pi-workflows-run-r1";
+const CHILD_ADDRESS = "t-self";
+const CHILD_KEY = "co-agent-child";
+const TERMINAL_PARENT_ADDRESS = "t-parent";
+
+type ToolExecute = (
+  toolCallId: string,
+  params: { state: string; message?: string; data?: unknown },
+) => Promise<{ content: { type: string; text: string }[]; isError?: boolean | undefined }>;
+
+type Delivery = { backendId: string; prompt: string };
+
+/** Mutable fake backend state, shared with the registered backend class. */
+const fake: {
+  selfAddress: string | undefined;
+  names: Map<string, string>;
+  prompts: Delivery[];
+  sendPromptError: string | undefined;
+} = {
+  selfAddress: CHILD_ADDRESS,
+  names: new Map([[CHILD_ADDRESS, CHILD_KEY]]),
+  prompts: [],
+  sendPromptError: undefined,
+};
+
+function ok<T>(value: T): CoAgentResult<T> {
+  return { ok: true, value };
+}
+
+function fail<T>(error: string): CoAgentResult<T> {
+  return { ok: false, error };
+}
+
+/** Backend that only supplies self identity and terminal lookup. */
+class FakeBackend implements CoAgentBackend {
+  readonly kind = "fake-bridge";
+
+  getSelfTerminalId(): string | undefined {
+    return fake.selfAddress;
+  }
+
+  spawn(_params: SpawnParams): Promise<CoAgentResult<CoAgentHandle>> {
+    return Promise.resolve(fail("spawn is not used by the child bridge"));
+  }
+
+  sendPrompt(handle: CoAgentHandle, prompt: string): Promise<CoAgentResult<void>> {
+    fake.prompts.push({ backendId: handle.backendId, prompt });
+    if (fake.sendPromptError !== undefined) return Promise.resolve(fail(fake.sendPromptError));
+    return Promise.resolve(ok(undefined));
+  }
+
+  read(): Promise<CoAgentResult<string>> {
+    return Promise.resolve(fail("read is not used by the child bridge"));
+  }
+
+  getIdentity(handle: CoAgentHandle): Promise<CoAgentResult<CoAgentHandle>> {
+    return Promise.resolve(ok({ backendId: handle.backendId, status: "running" }));
+  }
+
+  getTerminal(handle: CoAgentHandle): Promise<CoAgentResult<TerminalInfo>> {
+    const name = fake.names.get(handle.backendId);
+    return Promise.resolve(
+      ok({ address: handle.backendId, state: "live", ...(name === undefined ? {} : { name }) }),
+    );
+  }
+
+  waitFor(): Promise<CoAgentWaitResult> {
+    return Promise.resolve({ outcome: "timeout" });
+  }
+
+  interrupt(): Promise<CoAgentResult<void>> {
+    return Promise.resolve(ok(undefined));
+  }
+
+  kill(): Promise<CoAgentResult<void>> {
+    return Promise.resolve(ok(undefined));
+  }
+
+  listTerminals(): Promise<CoAgentResult<TerminalInfo[]>> {
+    return Promise.resolve(ok([]));
+  }
+}
+
+let stateDir: string;
+let store: Awaited<ReturnType<typeof getInboxStore>>;
+
+/** Minimal registered tool spec, as the bridge hands it to Pi. */
+type ToolSpec = {
+  name: string;
+  parameters: Record<string, unknown>;
+  execute: ToolExecute;
+};
+
+/** Register the bridge against a fake Pi API and return its tool spec. */
+function bridgeSpec(): ToolSpec {
+  let captured: ToolSpec | undefined;
+  const pi = {
+    registerTool(spec: ToolSpec) {
+      captured = spec;
+    },
+  } as unknown as ExtensionAPI;
+  coAgentWorkflowBridge(pi);
+  if (!captured) throw new Error("the bridge did not register workflow_status");
+  return captured;
+}
+
+/** Register the bridge against a fake Pi API and return its tool executor. */
+function bridgeTool(): ToolExecute {
+  const spec = bridgeSpec();
+  expect(spec.name).toBe(WORKFLOW_STATUS_TOOL_NAME);
+  return spec.execute;
+}
+
+async function writeSpawnRecord(meta: { parentKey?: string; parent?: string }): Promise<void> {
+  await store.setMeta(CHILD_KEY, { ...meta, spawnedAt: Date.now() });
+}
+
+/** Drain the orchestrator inbox (the durable parent) and ack it. */
+async function drainParent(): Promise<InboxMessage[]> {
+  const received = await receiveCoAgentMessages(ORCHESTRATOR_KEY);
+  if (!received.ok) throw new Error(received.error);
+  await ackCoAgentMessages(
+    ORCHESTRATOR_KEY,
+    received.value.map((message) => message.id),
+  );
+  return received.value;
+}
+
+beforeAll(async () => {
+  stateDir = await mkdtemp(path.join(os.tmpdir(), "piw-co-agent-bridge-"));
+  registerBackendClass("fake-bridge", FakeBackend);
+  initCoAgentApi({ backend: "fake-bridge", stateDir });
+  store = await getInboxStore();
+  await store.ensureInbox(CHILD_KEY);
+  await store.ensureInbox(ORCHESTRATOR_KEY);
+  await writeSpawnRecord({ parentKey: ORCHESTRATOR_KEY });
+});
+
+afterAll(async () => {
+  await rm(stateDir, { recursive: true, force: true });
+});
+
+beforeEach(async () => {
+  fake.selfAddress = CHILD_ADDRESS;
+  fake.prompts = [];
+  fake.sendPromptError = undefined;
+  await writeSpawnRecord({ parentKey: ORCHESTRATOR_KEY });
+  await drainParent();
+});
+
+describe("report bounds", () => {
+  it("reuses the workflow update data bound", () => {
+    expect(CO_AGENT_REPORT_DATA_MAX_BYTES).toBe(MAX_UPDATE_DATA_BYTES);
+  });
+});
+
+describe("workflow_status registration", () => {
+  it("registers the tool name the runtime allowlist lists", () => {
+    expect(WORKFLOW_STATUS_TOOL_NAME).toBe(CO_AGENT_COMMS_TOOLS[0]);
+    expect(CO_AGENT_COMMS_TOOLS).toContain(WORKFLOW_STATUS_TOOL_NAME);
+    expect(bridgeSpec().name).toBe(CO_AGENT_COMMS_TOOLS[0]);
+  });
+
+  it("exposes the state enum as a plain string enum for strict providers", () => {
+    const parameters = bridgeSpec().parameters as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    const state = parameters.properties.state ?? {};
+    expect(state.type).toBe("string");
+    expect(state.enum).toEqual([...CO_AGENT_REPORT_STATES]);
+    // A property-level anyOf of `const` strings is what strict
+    // OpenAI-compatible endpoints reject, so the schema must not use one.
+    const serialised = JSON.stringify(parameters);
+    expect(serialised).not.toContain("anyOf");
+    expect(serialised).not.toContain('"const"');
+  });
+});
+
+describe("workflow_status report validation", () => {
+  it("builds a terminal report", () => {
+    const result = buildCoAgentReport({ state: "completed", message: "all done", data: { ok: 1 } });
+    expect(result).toEqual({
+      ok: true,
+      messageType: "report",
+      report: {
+        schema: CO_AGENT_REPORT_SCHEMA,
+        state: "completed",
+        message: "all done",
+        data: { ok: 1 },
+      },
+    });
+  });
+
+  it("builds a progress report with an optional message", () => {
+    expect(buildCoAgentReport({ state: "working" })).toEqual({
+      ok: true,
+      messageType: "steer",
+      report: { schema: CO_AGENT_REPORT_SCHEMA, state: "working" },
+    });
+    expect(buildCoAgentReport({ state: "paused", message: "waiting for input" })).toEqual({
+      ok: true,
+      messageType: "steer",
+      report: { schema: CO_AGENT_REPORT_SCHEMA, state: "paused", message: "waiting for input" },
+    });
+  });
+
+  it("rejects non-object input", () => {
+    for (const input of [null, 42, ["completed"]]) {
+      expect(buildCoAgentReport(input)).toEqual({
+        ok: false,
+        error: "workflow_status needs an object with a state.",
+      });
+    }
+  });
+
+  it("rejects an unknown state", () => {
+    expect(buildCoAgentReport({ state: "running" })).toEqual({
+      ok: false,
+      error: `Unknown workflow_status state "running". Use one of: working, blocked, paused, completed, failed, cancelled, aborted.`,
+    });
+    expect(buildCoAgentReport({})).toMatchObject({ ok: false });
+  });
+
+  it("rejects a non-string message", () => {
+    expect(buildCoAgentReport({ state: "working", message: 7 })).toEqual({
+      ok: false,
+      error: "workflow_status message must be a string.",
+    });
+  });
+
+  it("rejects a terminal state without a message", () => {
+    for (const state of ["completed", "failed", "cancelled", "aborted"]) {
+      expect(buildCoAgentReport({ state })).toEqual({
+        ok: false,
+        error: `workflow_status state "${state}" needs a non-empty message describing the outcome.`,
+      });
+      expect(buildCoAgentReport({ state, message: "   " })).toMatchObject({ ok: false });
+    }
+  });
+
+  it("rejects an oversized message", () => {
+    const result = buildCoAgentReport({
+      state: "completed",
+      message: "x".repeat(CO_AGENT_REPORT_MESSAGE_MAX_BYTES + 1),
+    });
+    expect(result).toMatchObject({ ok: false });
+    if (!result.ok) expect(result.error).toContain("message is 4097 bytes");
+  });
+
+  it("rejects oversized data", () => {
+    const result = buildCoAgentReport({
+      state: "completed",
+      message: "done",
+      data: { blob: "x".repeat(CO_AGENT_REPORT_DATA_MAX_BYTES) },
+    });
+    expect(result).toMatchObject({ ok: false });
+    if (!result.ok) expect(result.error).toContain(CO_AGENT_REPORT_DATA_MAX_BYTES.toString());
+  });
+
+  it("rejects data that is not plain JSON", () => {
+    expect(
+      buildCoAgentReport({ state: "completed", message: "done", data: { total: Number.NaN } }),
+    ).toEqual({
+      ok: false,
+      error: "workflow_status data must be plain JSON (no functions, BigInt, or cycles).",
+    });
+  });
+
+  it("rejects BigInt, class instances, and cycles in data", () => {
+    class Box {
+      readonly size = 1;
+    }
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    for (const data of [
+      { total: 1n },
+      new Box(),
+      { nested: new Box() },
+      cycle,
+      { list: [cycle] },
+    ]) {
+      expect(buildCoAgentReport({ state: "completed", message: "done", data })).toEqual({
+        ok: false,
+        error: "workflow_status data must be plain JSON (no functions, BigInt, or cycles).",
+      });
+    }
+  });
+
+  it("accepts a message and data exactly at the limit", () => {
+    const message = "x".repeat(CO_AGENT_REPORT_MESSAGE_MAX_BYTES);
+    expect(Buffer.byteLength(message, "utf8")).toBe(CO_AGENT_REPORT_MESSAGE_MAX_BYTES);
+    expect(buildCoAgentReport({ state: "completed", message })).toMatchObject({ ok: true });
+
+    const emptyEnvelope = Buffer.byteLength(canonicalJson({ blob: "" }), "utf8");
+    const data = { blob: "x".repeat(CO_AGENT_REPORT_DATA_MAX_BYTES - emptyEnvelope) };
+    expect(Buffer.byteLength(canonicalJson(data), "utf8")).toBe(CO_AGENT_REPORT_DATA_MAX_BYTES);
+    expect(buildCoAgentReport({ state: "completed", message: "done", data })).toMatchObject({
+      ok: true,
+    });
+
+    expect(
+      buildCoAgentReport({ state: "completed", message: "done", data: { blob: `${data.blob}x` } }),
+    ).toMatchObject({ ok: false });
+  });
+
+  it("omits a progress message that trims to empty", () => {
+    for (const message of ["", "   ", "\n\t"]) {
+      expect(buildCoAgentReport({ state: "working", message })).toEqual({
+        ok: true,
+        messageType: "steer",
+        report: { schema: CO_AGENT_REPORT_SCHEMA, state: "working" },
+      });
+    }
+  });
+});
+
+describe("workflow_status delivery", () => {
+  it("reports a terminal completion with data to an external parent", async () => {
+    const execute = bridgeTool();
+    const result = await execute("call-1", {
+      state: "completed",
+      message: "review finished",
+      data: { findings: [{ id: 1 }] },
+    });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]?.text).toBe(
+      `Reported "completed" to ${ORCHESTRATOR_KEY} (durably via the parent inbox).`,
+    );
+    const messages = await drainParent();
+    expect(messages).toHaveLength(1);
+    const message = messages[0];
+    expect(message?.type).toBe("report");
+    expect(message?.taskId).toBe(CHILD_KEY);
+    expect(message?.from).toBe(CHILD_ADDRESS);
+    expect(message?.fromKey).toBe(CHILD_KEY);
+    expect(JSON.parse(message?.body ?? "")).toEqual({
+      schema: CO_AGENT_REPORT_SCHEMA,
+      state: "completed",
+      message: "review finished",
+      data: { findings: [{ id: 1 }] },
+    });
+  });
+
+  it("reports progress as a steer message without a message field", async () => {
+    const execute = bridgeTool();
+    const result = await execute("call-2", { state: "working" });
+    expect(result.isError).toBeUndefined();
+    const messages = await drainParent();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.type).toBe("steer");
+    expect(JSON.parse(messages[0]?.body ?? "")).toEqual({
+      schema: CO_AGENT_REPORT_SCHEMA,
+      state: "working",
+    });
+  });
+
+  it("delivers into a terminal parent when the record has no parent key", async () => {
+    await writeSpawnRecord({ parent: TERMINAL_PARENT_ADDRESS });
+    const execute = bridgeTool();
+    const result = await execute("call-3", { state: "failed", message: "could not build" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]?.text).toBe(
+      `Reported "failed" to ${TERMINAL_PARENT_ADDRESS} (directly into the parent terminal).`,
+    );
+    expect(fake.prompts).toHaveLength(1);
+    // Direct injection prepends a sender envelope; the report body follows it.
+    const prompt = fake.prompts[0]?.prompt ?? "";
+    expect(JSON.parse(prompt.slice(prompt.indexOf("{")))).toEqual({
+      schema: CO_AGENT_REPORT_SCHEMA,
+      state: "failed",
+      message: "could not build",
+    });
+  });
+
+  it("rejects malformed reports before touching the transport", async () => {
+    const execute = bridgeTool();
+    const result = await execute("call-4", { state: "completed" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("needs a non-empty message");
+    expect(await drainParent()).toHaveLength(0);
+    expect(fake.prompts).toHaveLength(0);
+  });
+
+  it("fails clearly when there is no spawn record", async () => {
+    fake.selfAddress = undefined;
+    const execute = bridgeTool();
+    const result = await execute("call-5", { state: "completed", message: "done" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("needs a co-agent spawn record");
+    expect(await drainParent()).toHaveLength(0);
+  });
+
+  it("prefers the parent key over a terminal parent address", async () => {
+    await writeSpawnRecord({ parentKey: ORCHESTRATOR_KEY, parent: TERMINAL_PARENT_ADDRESS });
+    const execute = bridgeTool();
+    const result = await execute("call-7", { state: "completed", message: "done" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]?.text).toBe(
+      `Reported "completed" to ${ORCHESTRATOR_KEY} (durably via the parent inbox).`,
+    );
+    expect(fake.prompts).toHaveLength(0);
+    expect(await drainParent()).toHaveLength(1);
+  });
+
+  it("fails clearly when the parent transport refuses the report", async () => {
+    await writeSpawnRecord({ parent: TERMINAL_PARENT_ADDRESS });
+    fake.sendPromptError = "terminal is gone";
+    const execute = bridgeTool();
+    const result = await execute("call-8", { state: "failed", message: "could not build" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe(
+      `workflow_status could not deliver the "failed" report to ${TERMINAL_PARENT_ADDRESS}: terminal is gone`,
+    );
+  });
+
+  it("fails clearly when the spawn record names no parent", async () => {
+    await writeSpawnRecord({});
+    const execute = bridgeTool();
+    const result = await execute("call-6", { state: "completed", message: "done" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("no parent");
+    expect(await drainParent()).toHaveLength(0);
+  });
+});

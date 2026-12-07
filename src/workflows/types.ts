@@ -498,6 +498,20 @@ export const CO_AGENT_REPORT_SCHEMA = "pi-workflows.co-agent-report.v1";
 /** Versioned schema id of the durable node output a co-agent node produces. */
 export const CO_AGENT_RESULT_SCHEMA = "pi-workflows.co-agent-result.v1";
 
+/**
+ * Maximum accepted co-agent report message size. This is the single source for
+ * the bound: the child report bridge and the durable store both import it, so a
+ * report the worker is allowed to send is a report the store can record.
+ */
+export const CO_AGENT_REPORT_MESSAGE_MAX_BYTES = 4 * 1024;
+
+/**
+ * Maximum canonical-JSON size of a co-agent report's `data`. Equal to
+ * `MAX_UPDATE_DATA_BYTES` in `updates.ts`, which bounds a workflow update's
+ * structured payload.
+ */
+export const CO_AGENT_REPORT_DATA_MAX_BYTES = 64 * 1024;
+
 /** Every state a worker may publish through a co-agent report. */
 export const CO_AGENT_REPORT_STATES = [
   "working",

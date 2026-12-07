@@ -43,6 +43,7 @@ import {
   type WorkflowSettingsDefinition,
   type WorkflowSettingsScopeRecord,
 } from "./settings.js";
+import { CO_AGENT_REPORT_DATA_MAX_BYTES, CO_AGENT_REPORT_MESSAGE_MAX_BYTES } from "./types.js";
 import type {
   WorkflowDefinition,
   WorkflowDefinitionSnapshot,
@@ -68,12 +69,7 @@ import type {
   WorkflowUpdateInput,
   WorkflowUpdateRecord,
 } from "./types.js";
-import {
-  MAX_CURRENT_UPDATES,
-  MAX_UPDATE_DATA_BYTES,
-  createUpdateId,
-  updateProjection,
-} from "./updates.js";
+import { MAX_CURRENT_UPDATES, createUpdateId, updateProjection } from "./updates.js";
 import { followUpWorkflowMessageContent } from "./workflow-message-content.js";
 
 export const RUN_STATE_SCHEMA = "pi-workflows.run-state.v1" as const;
@@ -194,12 +190,6 @@ export type CoAgentReportRecord = {
 export type CoAgentReportResult =
   | { accepted: true; report: CoAgentReportRecord }
   | { accepted: false; reason: "duplicate" | "closed"; report?: CoAgentReportRecord };
-
-/** Maximum accepted co-agent report message size, matching the report contract. */
-export const CO_AGENT_REPORT_MESSAGE_MAX_BYTES = 4 * 1024;
-
-/** Maximum serialized co-agent report `data` size, matching workflow updates. */
-export const CO_AGENT_REPORT_DATA_MAX_BYTES = MAX_UPDATE_DATA_BYTES;
 
 export type WorkflowRunDisplayState = {
   status: WorkflowRunState["status"];
