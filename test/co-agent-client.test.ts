@@ -29,20 +29,19 @@ afterEach(() => {
 
 describe("CoAgentClient", () => {
   it("round-trips a durable participant inbox: ensure, send, receive, ack", async () => {
-    const { client } = await harness("co-agent-inbox-roundtrip");
+    const { store, client } = await harness("co-agent-inbox-roundtrip");
     await expect(client.ensureInbox(RUN_KEY)).resolves.toEqual({
       ok: true,
       value: { key: RUN_KEY },
     });
-    const sent = await client.send({
-      toKey: RUN_KEY,
+    const sent = await store.send(RUN_KEY, {
       from: "co-agent-child-a",
       fromKey: "co-agent-child-a",
       type: "report",
       body: '{"schema":"pi-workflows.co-agent-report.v1","state":"completed","message":"ok"}',
       taskId: "co-agent-child-a",
     });
-    expect(sent).toEqual({ ok: true, value: "inbox" });
+    expect(sent.to).toBe(RUN_KEY);
 
     const received = await client.receive(RUN_KEY);
     expect(received.ok).toBe(true);
@@ -75,6 +74,7 @@ describe("CoAgentClient", () => {
       extensions: ["/tmp/co-agent-bridge.js"],
       skills: ["review-skill"],
       allowedTools: ["read", "bash"],
+      reportToolNames: ["workflow_status"],
       model: "provider/model",
       thinking: "low",
     });
@@ -94,6 +94,8 @@ describe("CoAgentClient", () => {
     expect(harnessCommand).toContain("--skill review-skill");
     expect(harnessCommand).toContain("-e /tmp/co-agent-bridge.js");
     expect(harnessCommand).toContain("--tools read,bash");
+    // HCO-77: quiet-run nudges must use the workflow tool, not generic messaging.
+    expect(call?.harness).toContain('PI_CO_AGENT_REPORT_TOOLS=["workflow_status"]');
     expect(harnessCommand).toContain("--model provider/model");
     expect(harnessCommand).toContain("--thinking low");
     expect(call?.harness.at(-2)).toBe("--");

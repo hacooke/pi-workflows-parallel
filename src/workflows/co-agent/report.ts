@@ -1,10 +1,12 @@
 import { canonicalJson, parseJson, type JsonValue } from "../../state/json.js";
-import { CO_AGENT_REPORT_DATA_MAX_BYTES, CO_AGENT_REPORT_MESSAGE_MAX_BYTES } from "../store.js";
 import {
+  CO_AGENT_REPORT_DATA_MAX_BYTES,
+  CO_AGENT_REPORT_MESSAGE_MAX_BYTES,
   CO_AGENT_REPORT_SCHEMA,
   CO_AGENT_REPORT_STATES,
   isCoAgentTerminalReportState,
   type CoAgentNonTerminalReportState,
+  type CoAgentReportMessageType,
   type CoAgentProgressReport,
   type CoAgentReportState,
   type CoAgentTerminalReport,
@@ -32,7 +34,8 @@ export type CoAgentReportRejectReason =
   | "invalid-message"
   | "message-too-large"
   | "invalid-data"
-  | "data-too-large";
+  | "data-too-large"
+  | "unsupported-text";
 
 /** A progress report whose `data` is known-valid JSON. */
 export type ParsedCoAgentProgressReport = Omit<CoAgentProgressReport, "data"> & {
@@ -131,6 +134,62 @@ export function coAgentProgressStatus(state: CoAgentNonTerminalReportState): CoA
     case "paused":
       return "waiting";
   }
+}
+
+/**
+ * Parse one inbox message body, including the generic-tool text path.
+ *
+ * A schema report is always preferred. The plan's plain-text path applies only
+ * to a `report`, which a worker sends with `message_co_agent_parent`; it becomes
+ * a terminal `completed` report whose message is the trimmed body, with `data`
+ * omitted, so a worker that never calls `workflow_status` still finishes its
+ * node. The text is bounded by `CO_AGENT_REPORT_MESSAGE_MAX_BYTES` and rejected,
+ * never truncated, when it is empty or too large.
+ *
+ * A plain-text `steer` is a question or status chat message, not a report:
+ * publishing it as `working` would flip a `blocked`/`paused` worker back to
+ * running and spend a workflow update on every chat message, so it is rejected
+ * as `unsupported-text` and the runner acks it.
+ *
+ * A body that looks like JSON but is not a valid report is rejected on the
+ * strict path: a broken schema report must not silently degrade into text.
+ */
+export function parseCoAgentReportBody(
+  messageType: CoAgentReportMessageType,
+  body: string,
+): CoAgentReportParseResult {
+  const parsed = parseCoAgentReport(body);
+  if (parsed.ok || looksStructured(body)) return parsed;
+  return messageType === "report"
+    ? textTerminalReport(body)
+    : reject(
+        "unsupported-text",
+        "Co-agent plain-text progress is not a report; send a schema steer or call workflow_status",
+      );
+}
+
+/** True when the body was meant as JSON, so a rejection must survive as one. */
+function looksStructured(body: string): boolean {
+  const head = body.trimStart()[0];
+  return head === "{" || head === "[";
+}
+
+function textTerminalReport(body: string): CoAgentReportParseResult {
+  const message = body.trim();
+  if (message.length === 0) {
+    return reject("invalid-message", "Co-agent text report is empty");
+  }
+  if (byteLength(message) > CO_AGENT_REPORT_MESSAGE_MAX_BYTES) {
+    return reject(
+      "message-too-large",
+      `Co-agent text report must be at most ${CO_AGENT_REPORT_MESSAGE_MAX_BYTES} bytes`,
+    );
+  }
+  return {
+    ok: true,
+    kind: "terminal",
+    report: { schema: CO_AGENT_REPORT_SCHEMA, state: "completed", message },
+  };
 }
 
 function isCoAgentReportState(value: string): value is CoAgentReportState {

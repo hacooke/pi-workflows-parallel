@@ -246,6 +246,7 @@ export type {
   CoAgentProgressReport,
   CoAgentRecovery,
   CoAgentReport,
+  CoAgentReportMessageType,
   CoAgentReportState,
   CoAgentTerminalReport,
   CoAgentTerminalReportState,

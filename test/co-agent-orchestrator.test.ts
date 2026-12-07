@@ -12,6 +12,7 @@ import {
   coAgentChildBinding,
   type CoAgentChildBinding,
   type CoAgentProgressUpdate,
+  type CoAgentSettledReason,
   type CoAgentTerminalCommitRequest,
 } from "../src/workflows/co-agent/orchestrator.js";
 import { ClaimLostError } from "../src/workflows/errors.js";
@@ -76,8 +77,6 @@ function stubClient(overrides: Partial<CoAgentClient>): CoAgentClient {
     ensureInbox: unexpected,
     receive: unexpected,
     ack: unexpected,
-    send: unexpected,
-    messageParent: unexpected,
     resolveStateRoot: unexpected,
     ...overrides,
   };
@@ -96,11 +95,13 @@ function recordingChild(
   options: {
     commitProgress?: (update: CoAgentProgressUpdate) => void | Promise<void>;
     commitTerminal?: (request: CoAgentTerminalCommitRequest) => CoAgentReportResult;
+    settledReason?: () => CoAgentSettledReason | undefined;
   } = {},
 ): CoAgentChildBinding {
   return {
     key,
     attemptId: `attempt-${key}`,
+    settledReason: options.settledReason ?? (() => undefined),
     commitProgress:
       options.commitProgress ??
       ((update) => {
@@ -210,7 +211,9 @@ describe("CoAgentOrchestrator", () => {
     const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
     orchestrator.registerChild(recordingChild("co-agent-child-a", recorder));
     const result = await orchestrator.drain();
-    expect(result.stale).toEqual(["m-old"]);
+    expect(result.stale).toEqual([
+      { messageId: "m-old", taskId: "co-agent-child-gone", reason: "unknown-child" },
+    ]);
     expect(result.progress).toEqual([]);
     expect(result.acked).toEqual(["m-old"]);
     expect(recorder.progress).toEqual([]);
@@ -232,7 +235,69 @@ describe("CoAgentOrchestrator", () => {
     expect(orchestrator.releaseChild("co-agent-a")).toBe(true);
     expect(orchestrator.releaseChild("co-agent-a")).toBe(false);
     const result = await orchestrator.drain();
-    expect(result.stale).toEqual(["m-1"]);
+    expect(result.stale).toEqual([{ messageId: "m-1", taskId: "co-agent-a", reason: "released" }]);
+  });
+
+  it("reopens a released child when it is registered again", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({ id: "m-1", body: progressBody("working"), taskId: "co-agent-a" }),
+        ]),
+      ack: async () => resultOk(undefined),
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+    orchestrator.releaseChild("co-agent-a");
+
+    // A retried attempt re-registers the same key: its mail is writable again.
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+    const result = await orchestrator.drain();
+    expect(result.stale).toEqual([]);
+    expect(result.progress).toEqual(["m-1"]);
+    expect(recorder.progress.map((update) => update.childKey)).toEqual(["co-agent-a"]);
+  });
+
+  it("reopens a settled child when it is registered again", async () => {
+    const recorder = newRecorder();
+    const report = inboxMessage({
+      id: "report-1",
+      type: "report",
+      body: terminalBody("completed", "first"),
+      taskId: "co-agent-a",
+    });
+    const progress = inboxMessage({
+      id: "m-2",
+      body: progressBody("working"),
+      taskId: "co-agent-a",
+    });
+    let batch = [report, progress];
+    const client = stubClient({
+      receive: async () => resultOk(batch),
+      ack: async () => resultOk(undefined),
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+    const first = await orchestrator.drain();
+    expect(first.terminals).toHaveLength(1);
+    expect(first.stale).toEqual([
+      {
+        messageId: "m-2",
+        childKey: "co-agent-a",
+        taskId: "co-agent-a",
+        reason: "already-reported",
+      },
+    ]);
+
+    // Registration is what declares a child writable: the cached settled state
+    // belongs to the previous binding and must not suppress the new attempt.
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+    batch = [progress];
+    const second = await orchestrator.drain();
+    expect(second.stale).toEqual([]);
+    expect(second.progress).toEqual(["m-2"]);
+    expect(recorder.progress.map((update) => update.idempotencyKey)).toEqual(["m-2"]);
   });
 
   it("acks control receipts silently and never commits them", async () => {
@@ -261,7 +326,8 @@ describe("CoAgentOrchestrator", () => {
     const client = stubClient({
       receive: async () =>
         resultOk([
-          inboxMessage({ id: "m-1", body: "not json", taskId: "co-agent-a" }),
+          // JSON-looking, so neither may fall back to the plain-text path.
+          inboxMessage({ id: "m-1", body: "{not json", taskId: "co-agent-a" }),
           inboxMessage({ id: "m-2", body: progressBody("done"), taskId: "co-agent-a" }),
         ]),
       ack: async () => resultOk(undefined),
@@ -360,8 +426,11 @@ describe("CoAgentOrchestrator", () => {
       report: { state: "completed", message: "done", data: { files: 2 } },
     });
     expect(result.duplicates).toEqual(["report-2"]);
+    expect(result.stale).toEqual([]);
     expect(result.acked).toEqual(["report-1", "report-2"]);
-    expect(recorder.terminals.map((request) => request.reportId)).toEqual(["report-1", "report-2"]);
+    // The gate settles the child on the first accepted terminal, so the second
+    // terminal is never written: the store would reject it anyway.
+    expect(recorder.terminals.map((request) => request.reportId)).toEqual(["report-1"]);
     expect(recorder.terminals[0]).toMatchObject({
       attemptId: "attempt-co-agent-a",
       state: "completed",
@@ -411,21 +480,285 @@ describe("CoAgentOrchestrator", () => {
     expect(recorder.progress.map((update) => update.idempotencyKey)).toEqual(["m-1"]);
   });
 
-  it("reports an ack failure without throwing away the commit", async () => {
+  it("does not ack when the terminal commit fails with a lost claim", async () => {
+    const acked: string[][] = [];
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({
+            id: "report-1",
+            type: "report",
+            body: terminalBody("completed", "done"),
+            taskId: "co-agent-a",
+          }),
+        ]),
+      ack: async (_key, ids) => {
+        acked.push(ids);
+        return resultOk(undefined);
+      },
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(
+      recordingChild("co-agent-a", newRecorder(), {
+        commitTerminal: () => {
+          throw new ClaimLostError(RUN_ID, "ownerChanged");
+        },
+      }),
+    );
+    await expect(orchestrator.drain()).rejects.toBeInstanceOf(ClaimLostError);
+    expect(acked).toEqual([]);
+  });
+
+  it("acks progress that arrives after an accepted terminal in the same batch", async () => {
     const recorder = newRecorder();
     const client = stubClient({
       receive: async () =>
         resultOk([
-          inboxMessage({ id: "m-1", body: progressBody("blocked"), taskId: "co-agent-a" }),
+          inboxMessage({
+            id: "report-1",
+            type: "report",
+            body: terminalBody("completed", "done"),
+            taskId: "co-agent-a",
+          }),
+          inboxMessage({ id: "m-2", body: progressBody("working"), taskId: "co-agent-a" }),
         ]),
-      ack: async () => resultErr("ack failed"),
+      ack: async (_key, ids) => {
+        recorder.acked.push(ids);
+        return resultOk(undefined);
+      },
     });
     const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
     orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+
     const result = await orchestrator.drain();
-    expect(result.ackError).toBe("ack failed");
-    expect(result.acked).toEqual([]);
-    expect(recorder.progress.map((update) => update.status)).toEqual(["blocked"]);
+    expect(result.terminals.map((accepted) => accepted.messageId)).toEqual(["report-1"]);
+    expect(result.progress).toEqual([]);
+    expect(result.stale).toEqual([
+      {
+        messageId: "m-2",
+        childKey: "co-agent-a",
+        taskId: "co-agent-a",
+        reason: "already-reported",
+      },
+    ]);
+    expect(result.acked).toEqual(["report-1", "m-2"]);
+    expect(recorder.progress).toEqual([]);
+  });
+
+  it("acks progress for a child that reported before this runner started", async () => {
+    // The earlier runner accepted the report and its ack failed, so the lease
+    // expired. A restarted runner has no in-memory history: the durable settled
+    // read is what stops the redelivered progress from being committed.
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({ id: "m-1", body: progressBody("working"), taskId: "co-agent-a" }),
+        ]),
+      ack: async (_key, ids) => {
+        recorder.acked.push(ids);
+        return resultOk(undefined);
+      },
+    });
+    let storeReads = 0;
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(
+      recordingChild("co-agent-a", recorder, {
+        settledReason: () => {
+          storeReads += 1;
+          return "already-reported";
+        },
+      }),
+    );
+
+    const result = await orchestrator.drain();
+    expect(result.progress).toEqual([]);
+    expect(result.stale).toEqual([
+      {
+        messageId: "m-1",
+        childKey: "co-agent-a",
+        taskId: "co-agent-a",
+        reason: "already-reported",
+      },
+    ]);
+    expect(result.acked).toEqual(["m-1"]);
+    expect(recorder.progress).toEqual([]);
+    expect(storeReads).toBe(1);
+
+    // The settled check is cached for the process, not re-read per message.
+    await orchestrator.drain();
+    expect(storeReads).toBe(1);
+  });
+
+  it("acks messages for a closed attempt as stale, never as duplicates", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({
+            id: "report-1",
+            type: "report",
+            body: terminalBody("completed", "late"),
+            taskId: "co-agent-a",
+          }),
+          inboxMessage({ id: "m-2", body: progressBody("working"), taskId: "co-agent-a" }),
+          inboxMessage({
+            id: "report-3",
+            type: "report",
+            body: terminalBody("failed", "later still"),
+            taskId: "co-agent-a",
+          }),
+        ]),
+      ack: async (_key, ids) => {
+        recorder.acked.push(ids);
+        return resultOk(undefined);
+      },
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(
+      recordingChild("co-agent-a", recorder, {
+        commitTerminal: () => ({ accepted: false, reason: "closed" }),
+      }),
+    );
+
+    const result = await orchestrator.drain();
+    expect(result.terminals).toEqual([]);
+    expect(result.duplicates).toEqual([]);
+    expect(result.progress).toEqual([]);
+    expect(result.stale).toEqual([
+      {
+        messageId: "report-1",
+        childKey: "co-agent-a",
+        taskId: "co-agent-a",
+        reason: "attempt-closed",
+      },
+      { messageId: "m-2", childKey: "co-agent-a", taskId: "co-agent-a", reason: "attempt-closed" },
+      {
+        messageId: "report-3",
+        childKey: "co-agent-a",
+        taskId: "co-agent-a",
+        reason: "attempt-closed",
+      },
+    ]);
+    expect(result.acked).toEqual(["report-1", "m-2", "report-3"]);
+    expect(recorder.progress).toEqual([]);
+  });
+
+  it("keeps the strict parser for message kinds that carry no report", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({ id: "m-1", type: "task", body: "plain task text", taskId: "co-agent-a" }),
+        ]),
+      ack: async () => resultOk(undefined),
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+
+    const result = await orchestrator.drain();
+    expect(result.malformed).toEqual([{ messageId: "m-1", reason: "malformed-json" }]);
+    expect(result.progress).toEqual([]);
+    expect(result.terminals).toEqual([]);
+  });
+
+  it("acks a plain-text steer without publishing progress", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({
+            id: "m-1",
+            type: "steer",
+            body: "which branch should I use?",
+            taskId: "co-agent-a",
+          }),
+        ]),
+      ack: async (_key, ids) => {
+        recorder.acked.push(ids);
+        return resultOk(undefined);
+      },
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+
+    const result = await orchestrator.drain();
+    expect(result.malformed).toEqual([{ messageId: "m-1", reason: "unsupported-text" }]);
+    expect(result.progress).toEqual([]);
+    expect(result.terminals).toEqual([]);
+    expect(result.acked).toEqual(["m-1"]);
+    expect(recorder.progress).toEqual([]);
+  });
+
+  it("accepts a plain-text report from the generic parent tool", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({
+            id: "report-1",
+            type: "report",
+            body: "  Reviewed the change; nothing to fix.  ",
+            taskId: "co-agent-a",
+          }),
+        ]),
+      ack: async () => resultOk(undefined),
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+
+    const result = await orchestrator.drain();
+    expect(result.malformed).toEqual([]);
+    expect(result.terminals).toHaveLength(1);
+    expect(result.terminals[0]?.report).toEqual({
+      schema: CO_AGENT_REPORT_SCHEMA,
+      state: "completed",
+      message: "Reviewed the change; nothing to fix.",
+    });
+    expect(recorder.terminals[0]).toMatchObject({
+      state: "completed",
+      message: "Reviewed the change; nothing to fix.",
+    });
+    expect(recorder.terminals[0]?.data).toBeUndefined();
+  });
+
+  it("rejects an empty plain-text report but acks it", async () => {
+    const recorder = newRecorder();
+    const client = stubClient({
+      receive: async () =>
+        resultOk([
+          inboxMessage({ id: "report-1", type: "report", body: "   ", taskId: "co-agent-a" }),
+        ]),
+      ack: async (_key, ids) => {
+        recorder.acked.push(ids);
+        return resultOk(undefined);
+      },
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+
+    const result = await orchestrator.drain();
+    expect(result.malformed).toEqual([{ messageId: "report-1", reason: "invalid-message" }]);
+    expect(result.terminals).toEqual([]);
+    expect(result.acked).toEqual(["report-1"]);
+    expect(recorder.terminals).toEqual([]);
+  });
+
+  it("adopts the inbox key the client returns", async () => {
+    const keys: string[] = [];
+    const client = stubClient({
+      ensureInbox: async () => resultOk({ key: "pi-workflows-run-run-1-sanitised" }),
+      receive: async (key) => {
+        keys.push(key);
+        return resultOk([]);
+      },
+      ack: async () => resultOk(undefined),
+    });
+    const orchestrator = new CoAgentOrchestrator({ client, runId: RUN_ID });
+    await expect(orchestrator.ensureInbox()).resolves.toBe("pi-workflows-run-run-1-sanitised");
+    expect(orchestrator.key).toBe("pi-workflows-run-run-1-sanitised");
+    await orchestrator.drain();
+    expect(keys).toEqual(["pi-workflows-run-run-1-sanitised"]);
   });
 
   it("builds a child binding over the store's report write", () => {
@@ -440,7 +773,9 @@ describe("CoAgentOrchestrator", () => {
         },
       },
       commitProgress: () => undefined,
+      settledReason: () => undefined,
     });
+    expect(binding.settledReason?.()).toBeUndefined();
     const commit = binding.commitTerminal({
       attemptId: "attempt-a",
       reportId: "report-1",
@@ -471,16 +806,14 @@ describe("CoAgentOrchestrator", () => {
     runA.registerChild(recordingChild("co-agent-child-a", recorderA));
     runB.registerChild(recordingChild("co-agent-child-b", recorderB));
 
-    await client.send({
-      toKey: runA.key,
+    await store.send(runA.key, {
       from: "co-agent-child-a",
       fromKey: "co-agent-child-a",
       type: "steer",
       body: progressBody("working", "a is working"),
       taskId: "co-agent-child-a",
     });
-    await client.send({
-      toKey: runB.key,
+    await store.send(runB.key, {
       from: "co-agent-child-b",
       fromKey: "co-agent-child-b",
       type: "report",

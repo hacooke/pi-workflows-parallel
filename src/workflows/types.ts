@@ -543,6 +543,14 @@ export const CO_AGENT_NON_TERMINAL_REPORT_STATES = ["working", "blocked", "pause
 
 export type CoAgentNonTerminalReportState = (typeof CO_AGENT_NON_TERMINAL_REPORT_STATES)[number];
 
+/**
+ * Inbox message kind a co-agent report state travels as. Single source for the
+ * report parser and the child bridge: terminal states travel as `report`,
+ * non-terminal states as `steer`. Only a `report` body may be plain text; a
+ * plain `steer` is generic chat, not a report.
+ */
+export type CoAgentReportMessageType = "report" | "steer";
+
 /** True when `state` finishes the node instead of publishing progress. */
 export function isCoAgentTerminalReportState(
   state: CoAgentReportState,

@@ -29,13 +29,11 @@ import {
   CO_AGENT_REPORT_STATES,
   isCoAgentTerminalReportState,
   type CoAgentReport,
+  type CoAgentReportMessageType,
 } from "../workflows/types.js";
 
 /** Model-facing tool name. Also listed in `CO_AGENT_COMMS_TOOLS`. */
 export const WORKFLOW_STATUS_TOOL_NAME = CO_AGENT_COMMS_TOOLS[0];
-
-/** Message kind a report state travels as over the durable inbox. */
-export type CoAgentReportMessageType = "steer" | "report";
 
 /**
  * Validation outcome. The bridge owns the source-side checks so a malformed

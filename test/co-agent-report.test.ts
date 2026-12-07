@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { coAgentProgressStatus, parseCoAgentReport } from "../src/workflows/co-agent/report.js";
+import {
+  coAgentProgressStatus,
+  parseCoAgentReport,
+  parseCoAgentReportBody,
+} from "../src/workflows/co-agent/report.js";
 import {
   CO_AGENT_REPORT_DATA_MAX_BYTES,
   CO_AGENT_REPORT_MESSAGE_MAX_BYTES,
-} from "../src/workflows/store.js";
-import {
   CO_AGENT_REPORT_SCHEMA,
   type CoAgentNonTerminalReportState,
 } from "../src/workflows/types.js";
@@ -127,6 +129,17 @@ describe("parseCoAgentReport", () => {
     ).toMatchObject({ ok: false, reason: "message-too-large" });
   });
 
+  it("bounds the message in UTF-8 bytes, not characters", () => {
+    // 2 000 emoji are 2 000 characters but 8 000 bytes: a String.length check
+    // would accept them, and the store would then reject the report.
+    expect(
+      parseCoAgentReport(reportBody({ state: "completed", message: "😀".repeat(2_000) })),
+    ).toMatchObject({ ok: false, reason: "message-too-large" });
+    expect(
+      parseCoAgentReport(reportBody({ state: "completed", message: "😀".repeat(1_000) })).ok,
+    ).toBe(true);
+  });
+
   it("bounds data JSON at 64 KiB", () => {
     // canonical JSON of `{ payload: "<n chars>" }` is n + 14 bytes.
     const exact = "a".repeat(CO_AGENT_REPORT_DATA_MAX_BYTES - 14);
@@ -148,6 +161,96 @@ describe("parseCoAgentReport", () => {
     // JSON cannot store: the realistic invalid-data path for an inbox body.
     const value = `{"schema":"${CO_AGENT_REPORT_SCHEMA}","state":"working","data":{"big":1e400}}`;
     expect(parseCoAgentReport(value)).toMatchObject({ ok: false, reason: "invalid-data" });
+  });
+});
+
+describe("parseCoAgentReportBody", () => {
+  it("accepts a plain-text report as a completed terminal report", () => {
+    expect(parseCoAgentReportBody("report", "  All checks passed; see notes.\n")).toEqual({
+      ok: true,
+      kind: "terminal",
+      report: {
+        schema: CO_AGENT_REPORT_SCHEMA,
+        state: "completed",
+        message: "All checks passed; see notes.",
+      },
+    });
+  });
+
+  it("rejects a plain-text steer instead of publishing working progress", () => {
+    // Generic chat is not a report: mapping it to `working` would flip a
+    // blocked/paused worker back to running and cost an update per message.
+    expect(parseCoAgentReportBody("steer", " still reading files ")).toMatchObject({
+      ok: false,
+      reason: "unsupported-text",
+    });
+    expect(parseCoAgentReportBody("steer", "   \n")).toMatchObject({
+      ok: false,
+      reason: "unsupported-text",
+    });
+  });
+
+  it("still accepts a schema steer as progress", () => {
+    expect(
+      parseCoAgentReportBody("steer", reportBody({ state: "blocked", message: "need input" })),
+    ).toEqual({
+      ok: true,
+      kind: "progress",
+      report: { schema: CO_AGENT_REPORT_SCHEMA, state: "blocked", message: "need input" },
+    });
+  });
+
+  it("prefers the schema report over the text fallback", () => {
+    const parsed = parseCoAgentReportBody(
+      "report",
+      reportBody({ state: "failed", message: "broken", data: { code: 1 } }),
+    );
+    expect(parsed).toMatchObject({
+      ok: true,
+      kind: "terminal",
+      report: { state: "failed", message: "broken", data: { code: 1 } },
+    });
+  });
+
+  it("rejects an empty plain-text report", () => {
+    expect(parseCoAgentReportBody("report", "   \n\t ")).toMatchObject({
+      ok: false,
+      reason: "invalid-message",
+    });
+  });
+
+  it("rejects an oversized plain-text body instead of truncating it", () => {
+    const text = "a".repeat(CO_AGENT_REPORT_MESSAGE_MAX_BYTES + 1);
+    expect(parseCoAgentReportBody("report", text)).toMatchObject({
+      ok: false,
+      reason: "message-too-large",
+    });
+    // A plain-text steer never reaches the size check: it is not a report.
+    expect(parseCoAgentReportBody("steer", text)).toMatchObject({
+      ok: false,
+      reason: "unsupported-text",
+    });
+    // The bound is bytes: 2 000 emoji are 8 000 UTF-8 bytes.
+    expect(parseCoAgentReportBody("report", "😀".repeat(2_000))).toMatchObject({
+      ok: false,
+      reason: "message-too-large",
+    });
+  });
+
+  it("rejects a JSON-looking body instead of degrading it to text", () => {
+    // A truncated schema report is a broken report, not a final text report.
+    const truncated = `{"schema":"${CO_AGENT_REPORT_SCHEMA}","state":"completed","messag`;
+    expect(parseCoAgentReportBody("report", truncated)).toMatchObject({
+      ok: false,
+      reason: "malformed-json",
+    });
+    expect(
+      parseCoAgentReportBody("report", reportBody({ state: "completed", extra: true })),
+    ).toMatchObject({ ok: false, reason: "unknown-field" });
+    expect(parseCoAgentReportBody("steer", "[1,2]")).toMatchObject({
+      ok: false,
+      reason: "not-an-object",
+    });
   });
 });
 

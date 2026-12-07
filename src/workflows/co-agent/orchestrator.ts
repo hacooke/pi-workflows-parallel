@@ -7,7 +7,9 @@ import { coAgentOrchestratorKey } from "./naming.js";
 import {
   coAgentProgressStatus,
   parseCoAgentReport,
+  parseCoAgentReportBody,
   type CoAgentProgressStatus,
+  type CoAgentReportParseResult,
   type CoAgentReportRejectReason,
   type ParsedCoAgentProgressReport,
   type ParsedCoAgentTerminalReport,
@@ -59,21 +61,52 @@ export type CoAgentAcceptedReport = {
   record: CoAgentReportRecord;
 };
 
+/** Why a message was acknowledged without committing anything. */
+export type CoAgentStaleReason =
+  | "unknown-child"
+  | "released"
+  | "attempt-closed"
+  | "already-reported";
+
+/** A child state that must reject every later write. */
+export type CoAgentSettledReason = Extract<
+  CoAgentStaleReason,
+  "attempt-closed" | "already-reported"
+>;
+
+/**
+ * One acknowledged and ignored message. The ids alone are not enough for the
+ * runner to emit the plan's diagnostic event, so the child and the reason
+ * travel with it.
+ */
+export type CoAgentStaleMessage = {
+  messageId: string;
+  /** Child the run no longer owns, when the sender is known at all. */
+  childKey?: string;
+  taskId?: string;
+  fromKey?: string;
+  reason: CoAgentStaleReason;
+};
+
 /** Everything one drain produced; diagnostic data only, never a result path. */
 export type CoAgentDrainResult = {
   /** Messages leased by this drain. */
   received: number;
   /** Message ids acknowledged after their effect committed. */
   acked: string[];
-  /** Message ids from a child this run no longer owns (acked and ignored). */
-  stale: string[];
+  /** Messages acked and ignored because the child is gone or already settled. */
+  stale: CoAgentStaleMessage[];
   /** Message ids whose body was not a valid report (acked and ignored). */
   malformed: Array<{ messageId: string; reason: CoAgentReportRejectReason }>;
   /** Progress message ids committed, or already committed earlier in-process. */
   progress: string[];
   /** Terminal reports accepted in this batch, one per child. */
   terminals: CoAgentAcceptedReport[];
-  /** Message ids ignored because the attempt already has an accepted report. */
+  /**
+   * Terminal report ids ignored because the child already had an accepted
+   * report. A closed attempt is not a duplicate: it reaches `stale` with
+   * `reason: "attempt-closed"`.
+   */
   duplicates: string[];
   /** Set when the commits succeeded but the batch ack failed (it redelivers). */
   ackError?: string;
@@ -88,6 +121,15 @@ export type CoAgentChildBinding = {
   commitProgress: (update: CoAgentProgressUpdate) => void | Promise<void>;
   /** Commit the first accepted terminal report of this attempt. */
   commitTerminal: (request: CoAgentTerminalCommitRequest) => CoAgentReportResult;
+  /**
+   * Durable read of the attempt's settled state, consulted once per drain
+   * before any commit. Required: `commitProgress` has no settled result of its
+   * own, so only this read can stop a resumed runner from committing progress
+   * for an attempt that already reported or was closed. It must return the
+   * store's `"already-reported"` / `"attempt-closed"` state, or `undefined` when
+   * the attempt can still accept writes.
+   */
+  settledReason: () => CoAgentSettledReason | undefined;
 };
 
 export type CoAgentOrchestratorOptions = {
@@ -113,35 +155,61 @@ export function coAgentChildBinding(options: {
   attemptId: string;
   store: CoAgentReportStore;
   commitProgress: (update: CoAgentProgressUpdate) => void | Promise<void>;
+  settledReason: () => CoAgentSettledReason | undefined;
 }): CoAgentChildBinding {
   return {
     key: options.key,
     attemptId: options.attemptId,
     commitProgress: options.commitProgress,
     commitTerminal: (request) => options.store.recordCoAgentReport(request),
+    settledReason: options.settledReason,
   };
 }
 
 /** Per-run inbox orchestration for the co-agent node runtime. */
 export class CoAgentOrchestrator {
-  /** Durable participant key shared by every worker of this run. */
-  readonly key: string;
   private readonly client: CoAgentClient;
   private readonly children = new Map<string, CoAgentChildBinding>();
+  private readonly released = new Set<string>();
+  /**
+   * Children whose attempt can no longer accept a write. Once a terminal report
+   * is accepted (or the store reports the attempt closed) every later message
+   * from that child is acked stale instead of committed, in this batch and for
+   * the rest of the process.
+   */
+  private readonly settled = new Map<string, CoAgentSettledReason>();
+  /**
+   * Write-saving cache, not the duplicate guarantee: the store is idempotent by
+   * message id, so a redelivery after a lost ack is a no-op either way.
+   */
   private readonly handledProgress = new Set<string>();
+  private keyValue: string;
 
   constructor(options: CoAgentOrchestratorOptions) {
     this.client = options.client;
-    this.key = coAgentOrchestratorKey(options.runId);
+    this.keyValue = coAgentOrchestratorKey(options.runId);
   }
 
-  /** Register a worker whose reports this run consumes. */
+  /** Durable participant key shared by every worker of this run. */
+  get key(): string {
+    return this.keyValue;
+  }
+
+  /**
+   * Register a worker whose reports this run consumes. Registration declares
+   * the child writable again, so it clears the settled and released caches: a
+   * re-registered key (a retried attempt, or a child re-adopted after resume)
+   * must not keep rejecting its writes through the previous binding's state.
+   */
   registerChild(binding: CoAgentChildBinding): void {
+    this.settled.delete(binding.key);
+    this.released.delete(binding.key);
     this.children.set(binding.key, binding);
   }
 
   /** Stop consuming a worker's reports; its mail becomes stale and is acked. */
   releaseChild(key: string): boolean {
+    this.released.add(key);
     return this.children.delete(key);
   }
 
@@ -160,11 +228,15 @@ export class CoAgentOrchestrator {
    * never race the mailbox creation.
    */
   async ensureInbox(): Promise<string> {
-    const result = await this.client.ensureInbox(this.key);
+    const requested = this.keyValue;
+    const result = await this.client.ensureInbox(requested);
     if (!result.ok) {
-      throw new CoAgentInboxError(this.key, `ensure inbox failed: ${result.error}`);
+      throw new CoAgentInboxError(requested, `ensure inbox failed: ${result.error}`);
     }
-    return result.value.key;
+    // pi-co-agent owns inbox-key sanitisation, so its key is authoritative:
+    // adopting it keeps receive/ack on the real mailbox if the rules change.
+    this.keyValue = result.value.key;
+    return this.keyValue;
   }
 
   /**
@@ -183,21 +255,36 @@ export class CoAgentOrchestrator {
       duplicates: [],
     };
     const ackIds: string[] = [];
+    /** Children whose durable settled check already ran in this batch. */
+    const checked = new Set<string>();
     for (const message of received) {
       if (message.type === "control") {
         // Read receipts are transport noise: ack silently, never a report.
         ackIds.push(message.id);
         continue;
       }
-      const binding = this.route(message);
-      if (binding === undefined) {
-        // A closed or superseded attempt: record the diagnostic, then ack so
-        // the inbox cannot grow forever.
-        result.stale.push(message.id);
+      const route = this.route(message);
+      if (!("binding" in route)) {
+        // A closed, released, or superseded attempt: record the diagnostic,
+        // then ack so the inbox cannot grow forever.
+        result.stale.push(staleMessage(message, route.reason));
         ackIds.push(message.id);
         continue;
       }
-      const parsed = parseCoAgentReport(message.body);
+      const binding = route.binding;
+      const settled = this.settledReason(binding, checked);
+      if (settled !== undefined) {
+        // The store already holds this attempt's terminal answer: a later
+        // terminal is a duplicate, anything else is stale progress.
+        if (settled === "already-reported" && message.type === "report") {
+          result.duplicates.push(message.id);
+        } else {
+          result.stale.push(staleMessage(message, settled, binding.key));
+        }
+        ackIds.push(message.id);
+        continue;
+      }
+      const parsed = parseBody(message);
       if (!parsed.ok) {
         result.malformed.push({ messageId: message.id, reason: parsed.reason });
         ackIds.push(message.id);
@@ -225,14 +312,19 @@ export class CoAgentOrchestrator {
         ...(parsed.report.data === undefined ? {} : { data: parsed.report.data }),
       });
       if (commit.accepted) {
+        this.settled.set(binding.key, "already-reported");
         result.terminals.push({
           messageId: message.id,
           childKey: binding.key,
           report: parsed.report,
           record: commit.report,
         });
-      } else {
+      } else if (commit.reason === "duplicate") {
+        this.settled.set(binding.key, "already-reported");
         result.duplicates.push(message.id);
+      } else {
+        this.settled.set(binding.key, "attempt-closed");
+        result.stale.push(staleMessage(message, "attempt-closed", binding.key));
       }
       ackIds.push(message.id);
     }
@@ -243,6 +335,24 @@ export class CoAgentOrchestrator {
     return result;
   }
 
+  /**
+   * Durable settled state of a child, cached in memory for the process and read
+   * at most once per batch. This is what makes a resumed runner reject progress
+   * for an attempt whose report another runner already accepted.
+   */
+  private settledReason(
+    binding: CoAgentChildBinding,
+    checked: Set<string>,
+  ): CoAgentSettledReason | undefined {
+    const known = this.settled.get(binding.key);
+    if (known !== undefined) return known;
+    if (checked.has(binding.key)) return undefined;
+    checked.add(binding.key);
+    const reason = binding.settledReason();
+    if (reason !== undefined) this.settled.set(binding.key, reason);
+    return reason;
+  }
+
   private async receive(): Promise<InboxMessage[]> {
     const result = await this.client.receive(this.key);
     if (!result.ok) {
@@ -251,9 +361,42 @@ export class CoAgentOrchestrator {
     return result.value;
   }
 
-  /** Route by task id first (the child's own key), then by the sender key. */
-  private route(message: InboxMessage): CoAgentChildBinding | undefined {
+  /**
+   * Route by task id first (the child's own key), then by the sender key. A
+   * miss is reported as the reason the message is stale.
+   */
+  private route(
+    message: InboxMessage,
+  ): { binding: CoAgentChildBinding } | { reason: "unknown-child" | "released" } {
     const candidate = message.taskId ?? message.fromKey;
-    return candidate === undefined ? undefined : this.children.get(candidate);
+    const binding = candidate === undefined ? undefined : this.children.get(candidate);
+    if (binding !== undefined) return { binding };
+    return {
+      reason:
+        candidate !== undefined && this.released.has(candidate) ? "released" : "unknown-child",
+    };
   }
+}
+
+/** Parse one message body. Plain-text fallback is for `report` only; a
+ * `steer` must be a schema report and otherwise rejects as unsupported-text. */
+function parseBody(message: InboxMessage): CoAgentReportParseResult {
+  if (message.type === "report" || message.type === "steer") {
+    return parseCoAgentReportBody(message.type, message.body);
+  }
+  return parseCoAgentReport(message.body);
+}
+
+function staleMessage(
+  message: InboxMessage,
+  reason: CoAgentStaleReason,
+  childKey?: string,
+): CoAgentStaleMessage {
+  return {
+    messageId: message.id,
+    ...(childKey === undefined ? {} : { childKey }),
+    ...(message.taskId === undefined ? {} : { taskId: message.taskId }),
+    ...(message.fromKey === undefined ? {} : { fromKey: message.fromKey }),
+    reason,
+  };
 }

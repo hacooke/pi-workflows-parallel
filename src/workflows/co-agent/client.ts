@@ -7,11 +7,9 @@ import {
   interruptCoAgent,
   listCoAgentChildren,
   listCoAgentTerminals,
-  messageCoAgentParent,
   messageCoAgentTask,
   receiveCoAgentMessages,
   resolveCoAgentStateRoot,
-  sendCoAgentMessage,
   spawnCoAgentTask,
   waitForCoAgent,
   type AgentMeta,
@@ -22,10 +20,8 @@ import {
   type CoAgentResult,
   type InboxMessage,
   type ListScope,
-  type MessageCoAgentParentParams,
   type MessageCoAgentParams,
   type MessageDelivery,
-  type SendCoAgentMessageParams,
   type SpawnCoAgentParams,
   type TerminalInfo,
   type WaitSnapshot,
@@ -39,6 +35,10 @@ import {
  * through this interface. Tests supply a fake backend and an `InboxStore` on a
  * temp directory through `ApiOpts`, so the whole transport is exercisable
  * without a real terminal.
+ *
+ * Release note: `package.json` pins `@hacooke/pi-co-agent` to the local
+ * `file:../pi-co-agent` checkout only because 0.2.0 is unpublished. Switch that
+ * spec to the published `^0.2.0` at release; never publish the file link.
  */
 
 /** Options for one blocking wait slice. */
@@ -71,8 +71,6 @@ export interface CoAgentClient {
   ensureInbox(key: string, meta?: AgentMeta): Promise<CoAgentResult<{ key: string }>>;
   receive(key: string): Promise<CoAgentResult<InboxMessage[]>>;
   ack(key: string, messageIds: string[]): Promise<CoAgentResult<void>>;
-  send(params: SendCoAgentMessageParams): Promise<CoAgentResult<MessageDelivery>>;
-  messageParent(params: MessageCoAgentParentParams): Promise<CoAgentResult<MessageDelivery>>;
   /** Inbox state root the store actually uses; forwarded to spawned children. */
   resolveStateRoot(): Promise<string>;
 }
@@ -150,8 +148,6 @@ export function createCoAgentClient(options: CoAgentClientOptions = {}): CoAgent
     ensureInbox: (key, meta) => ensureCoAgentInbox(key, meta, ready()),
     receive: (key) => receiveCoAgentMessages(key, ready()),
     ack: (key, messageIds) => ackCoAgentMessages(key, messageIds, ready()),
-    send: (params) => sendCoAgentMessage(params, ready()),
-    messageParent: (params) => messageCoAgentParent(params, ready()),
     resolveStateRoot: () => {
       const apiOptions = ready();
       return resolveCoAgentStateRoot(apiOptions);

@@ -37,6 +37,7 @@ export {
   CO_AGENT_REPORT_FIELDS,
   coAgentProgressStatus,
   parseCoAgentReport,
+  parseCoAgentReportBody,
   type CoAgentProgressStatus,
   type CoAgentReportParseResult,
   type CoAgentReportRejectReason,
@@ -53,5 +54,8 @@ export {
   type CoAgentOrchestratorOptions,
   type CoAgentProgressUpdate,
   type CoAgentReportStore,
+  type CoAgentSettledReason,
+  type CoAgentStaleMessage,
+  type CoAgentStaleReason,
   type CoAgentTerminalCommitRequest,
 } from "./orchestrator.js";
