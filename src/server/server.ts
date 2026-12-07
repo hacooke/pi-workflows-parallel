@@ -3768,9 +3768,13 @@ export class WorkflowServer {
       databasePath: this.databasePath,
       ...(this.options.env === undefined ? {} : { env: this.options.env }),
     });
+    // Validate the scheduled input against the definition before a run is
+    // created. The run payload carries the same input, so skipping this would
+    // only surface a bad shape later inside the supervised runner.
     const resolved = await resolver.resolveWorkflow({
       cwd: active.projectPath,
       workflowRef: request.workflow,
+      ...(request.input === undefined ? {} : { input: request.input as JsonValue }),
     });
     const scoped = new WorkflowRunQueueStore(this.databasePath, {
       state: this.state,

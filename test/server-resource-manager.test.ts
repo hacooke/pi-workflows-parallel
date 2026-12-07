@@ -94,6 +94,38 @@ export default defineWorkflow({
   );
 }
 
+async function writeInputValidatingWorkflows(projectPath: string): Promise<void> {
+  const directory = path.join(projectPath, ".pi", "workflows");
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(
+    path.join(directory, "needs-input.workflow.ts"),
+    `import { compute, defineWorkflow } from ${JSON.stringify(path.resolve("src/workflows/index.ts"))};
+export default defineWorkflow({
+  name: "needs-input",
+  startAt: "work",
+  input: (value: unknown) => {
+    const input = value as { purpose?: unknown } | null;
+    if (input === null || typeof input !== "object" || typeof input.purpose !== "string" || input.purpose.length === 0) {
+      throw new Error("needs-input purpose must be a non-empty string");
+    }
+    return input;
+  },
+  nodes: { work: compute({ run: () => ({ ok: true }) }) },
+  edges: [],
+});\n`,
+  );
+  await fs.writeFile(
+    path.join(directory, "metadata-only.workflow.ts"),
+    `import { compute, defineWorkflow } from ${JSON.stringify(path.resolve("src/workflows/index.ts"))};
+export default defineWorkflow({
+  name: "metadata-only",
+  startAt: "work",
+  nodes: { work: compute({ run: () => ({ ok: true }) }) },
+  edges: [],
+});\n`,
+  );
+}
+
 describe("resource manager execution", () => {
   it("routes managed resource commands through the workflow server", async () => {
     const projectPath = await makeTempDir("server-resource-manager-admin-project");
@@ -198,6 +230,137 @@ export default defineResourceManager({
       await server.stop();
     }
   }, 30_000);
+
+  it("rejects invalid resource manager workflow input before creating the run", async () => {
+    const projectPath = await makeTempDir("server-resource-manager-input-project");
+    const databasePath = path.join(
+      await makeTempDir("server-resource-manager-input-state"),
+      "state.sqlite",
+    );
+    await writeInputValidatingWorkflows(projectPath);
+    const directory = path.join(projectPath, ".pi", "resource-managers");
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(
+      path.join(directory, "input-check.resource-manager.ts"),
+      `import { defineResourceManager } from ${JSON.stringify(path.resolve("src/resource-managers/index.ts"))};
+export default defineResourceManager({
+  name: "input-check",
+  initialStatus: () => ({
+    invalidError: null,
+    validState: null,
+    metadataState: null,
+  }),
+  async reconcile(ctx) {
+    let invalidError = null;
+    try {
+      await ctx.workflows.ensure({
+        requestKey: "invalid",
+        workflow: "needs-input",
+        input: { source: "body" },
+      });
+    } catch (error) {
+      invalidError = error instanceof Error ? error.message : String(error);
+    }
+    const valid = await ctx.workflows.ensure({
+      requestKey: "valid",
+      workflow: "needs-input",
+      input: { purpose: "resource manager check" },
+    });
+    const metadata = await ctx.workflows.ensure({
+      requestKey: "metadata",
+      workflow: "metadata-only",
+      input: { note: "metadata resolve" },
+    });
+    const resourceManagerStatus = {
+      invalidError,
+      validState: valid.state,
+      metadataState: metadata.state,
+    };
+    if (valid.state !== "succeeded" || metadata.state !== "succeeded") {
+      return ctx.requeueAfter(10, { resourceManagerStatus });
+    }
+    return ctx.settled({ resourceManagerStatus });
+  },
+});\n`,
+    );
+    const store = new SqliteResourceManagerStore(databasePath, { projectPath });
+    store.putResource({
+      resourceManager: "input-check",
+      key: "one",
+      spec: {},
+      initialStatus: { invalidError: null, validState: null, metadataState: null },
+    });
+    store.enqueue({ resourceManager: "input-check", key: "one" });
+    store.close();
+
+    const server = new WorkflowServer({ databasePath, claimPollMs: 10, maxRunners: 2 });
+    await server.start();
+    try {
+      await waitUntil(() => {
+        const reader = new SqliteResourceManagerStore(databasePath, {
+          projectPath,
+          readOnly: true,
+        });
+        try {
+          const resource = reader.getResource<
+            unknown,
+            { invalidError: string | null; validState: string | null; metadataState: string | null }
+          >({ resourceManager: "input-check", key: "one" });
+          const status = resource?.status.resourceManagerStatus;
+          return status?.validState === "succeeded" && status.metadataState === "succeeded";
+        } finally {
+          reader.close();
+        }
+      }, 75_000);
+      const reader = new SqliteResourceManagerStore(databasePath, {
+        projectPath,
+        readOnly: true,
+      });
+      try {
+        const resource = reader.getResource<
+          unknown,
+          { invalidError: string | null; validState: string | null; metadataState: string | null }
+        >({ resourceManager: "input-check", key: "one" });
+        const status = resource?.status.resourceManagerStatus;
+        // The definition's input parser error must surface at resolve time, not
+        // inside the supervised runner after a run row already exists.
+        expect(status?.invalidError).toContain("needs-input purpose must be a non-empty string");
+        const uid = resource?.metadata.uid ?? "";
+        const records = reader.listWorkflows(uid);
+        const invalid = records.find((record) => record.requestKey === "invalid");
+        const valid = records.find((record) => record.requestKey === "valid");
+        const metadata = records.find((record) => record.requestKey === "metadata");
+        if (invalid === undefined || valid === undefined || metadata === undefined) {
+          throw new Error("resource manager workflow records missing");
+        }
+        const queue = new WorkflowRunQueueStore(databasePath, {
+          state: reader.state,
+          projectPath,
+        });
+        expect(invalid.runId).toBeDefined();
+        expect(queue.getWorkflowRun(invalid.runId ?? "")).toBeUndefined();
+        expect(queue.getWorkflowRun(valid.runId ?? "")).toMatchObject({
+          workflowName: "needs-input",
+          status: "done",
+        });
+        expect(queue.getWorkflowRun(metadata.runId ?? "")).toMatchObject({
+          workflowName: "metadata-only",
+          status: "done",
+        });
+        expect(queue.listWorkflowRuns()).toHaveLength(2);
+      } finally {
+        reader.close();
+      }
+      // A direct metadata-only resolve still skips definition input validation,
+      // even for a workflow that declares an input parser.
+      const client = new WorkflowClient({ databasePath });
+      await expect(
+        client.resolveWorkflow({ cwd: projectPath, workflowRef: "needs-input" }),
+      ).resolves.toMatchObject({ workflowName: "needs-input" });
+    } finally {
+      await server.stop();
+    }
+  }, 90_000);
 
   it("runs resource manager code in a supervised child and commits through the server", async () => {
     const projectPath = await makeTempDir("server-resource-manager-project");
