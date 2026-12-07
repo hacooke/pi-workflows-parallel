@@ -19,7 +19,8 @@ export type CanvasStyle =
   | "agent"
   | "compute"
   | "action"
-  | "checkpoint";
+  | "checkpoint"
+  | "co-agent";
 
 type CanvasChar = { char: string; style: CanvasStyle };
 
@@ -60,6 +61,7 @@ const STYLE_PRIORITY: CanvasStyle[] = [
   "compute",
   "action",
   "checkpoint",
+  "co-agent",
   "taken",
   "active",
 ];

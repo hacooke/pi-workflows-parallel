@@ -356,6 +356,9 @@ export class WorkflowEngine {
       state.currentAttemptId !== undefined &&
       state.currentNodeStartedAt !== undefined &&
       (interruptedNode?.nodeType === "checkpoint" ||
+        // A co-agent attempt owns a durable worker identity and report, so a
+        // resumed run keeps its exact attempt id instead of relaunching.
+        interruptedNode?.nodeType === "co-agent" ||
         (interruptedNode?.nodeType === "agent" &&
           (assistantMessageConfig(interruptedNode) !== undefined ||
             options.resumeInteractionAttemptId === state.currentAttemptId)))
@@ -1192,6 +1195,13 @@ export class WorkflowEngine {
         delete state.finishedAt;
         throw new RunParkedError();
       }
+      case "co-agent":
+        // The co-agent contract validates and renders, but spawn, reporting,
+        // and retention belong to the co-agent runtime. Fail clearly instead
+        // of running the node as if it were another kind.
+        throw new Error(
+          `Workflow node ${nodeId} is a co-agent node and its runtime is not available yet`,
+        );
     }
   }
 

@@ -93,6 +93,7 @@ function nodeTypeStyle(nodeType: string): CanvasStyle {
       return nodeType === "notify" ? "action" : nodeType;
     case "action":
     case "checkpoint":
+    case "co-agent":
       return nodeType;
     default:
       return "dim";
@@ -156,6 +157,8 @@ function paint(text: string, style: CanvasStyle): string {
       return ansi.blue(text);
     case "checkpoint":
       return ansi.magenta(text);
+    case "co-agent":
+      return ansi.blue(text);
     case "branch":
       return ansi.cyan(text);
     case "dim":

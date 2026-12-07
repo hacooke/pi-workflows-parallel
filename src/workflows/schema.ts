@@ -1,7 +1,10 @@
+import path from "node:path";
+import { PI_THINKING_LEVELS } from "./types.js";
 import type {
   AgentNodeDefinition,
   ActionNodeDefinition,
   CheckpointNodeDefinition,
+  CoAgentNodeDefinition,
   ComputeNodeDefinition,
   FunctionActionNodeDefinition,
   NotifyNodeDefinition,
@@ -40,6 +43,60 @@ function assertOptionalFunction(value: unknown, description: string): void {
   }
 }
 
+function isJsonPrimitive(value: unknown): boolean {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  );
+}
+
+/**
+ * Reject authored options that cannot be cloned. Composition deep-copies them
+ * with `structuredClone`, so a function, a non-plain object, or a cycle must
+ * fail here as a workflow validation error instead of a late clone error.
+ */
+function assertJsonClonable(value: unknown, description: string): void {
+  const ancestors = new Set<object>();
+  const visit = (current: unknown, at: string): void => {
+    if (isJsonPrimitive(current)) return;
+    if (typeof current !== "object" || current === null) {
+      fail(`${at} must be a JSON value`);
+    }
+    if (ancestors.has(current)) fail(`${at} must not contain cycles`);
+    if (!Array.isArray(current) && Object.getPrototypeOf(current) !== Object.prototype) {
+      fail(`${at} must be a plain JSON value`);
+    }
+    ancestors.add(current);
+    for (const [key, nested] of Object.entries(current)) {
+      visit(nested, `${at}.${key}`);
+    }
+    ancestors.delete(current);
+  };
+  visit(value, description);
+}
+
+/**
+ * Shared exact tool allowlist check. Untrusted tool names are rejected here so
+ * the runtime never has to widen or repair an allowlist at launch time.
+ */
+function assertAllowedTools(allowedTools: unknown, nodeId: string): void {
+  if (
+    allowedTools !== undefined &&
+    (!Array.isArray(allowedTools) ||
+      allowedTools.some(
+        (name) =>
+          typeof name !== "string" ||
+          !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(name) ||
+          name === "workflow",
+      ) ||
+      new Set(allowedTools).size !== allowedTools.length)
+  ) {
+    fail(`node ${nodeId} allowedTools must contain unique exact tool names other than workflow`);
+  }
+}
+
 function assertCommonNodeFields(node: WorkflowNodeDefinition, nodeId: string): void {
   if (
     node.timeoutMs !== undefined &&
@@ -58,19 +115,7 @@ export function assertValidAgentNode(node: AgentNodeDefinition, nodeId = "agent"
   if (typeof node.prompt !== "function") {
     fail(`node ${nodeId} requires a prompt function`);
   }
-  if (
-    node.allowedTools !== undefined &&
-    (!Array.isArray(node.allowedTools) ||
-      node.allowedTools.some(
-        (name) =>
-          typeof name !== "string" ||
-          !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(name) ||
-          name === "workflow",
-      ) ||
-      new Set(node.allowedTools).size !== node.allowedTools.length)
-  ) {
-    fail(`node ${nodeId} allowedTools must contain unique exact tool names other than workflow`);
-  }
+  assertAllowedTools(node.allowedTools, nodeId);
   if (node.expectedOutput !== undefined && typeof node.expectedOutput !== "string") {
     const output = node.expectedOutput as { kind?: unknown; maxChars?: unknown };
     if (output === null || typeof output !== "object" || output.kind !== "assistant-message") {
@@ -221,6 +266,125 @@ export function assertValidCheckpointNode(
   assertCommonNodeFields(node, nodeId);
 }
 
+/**
+ * Upper bound for `maxReportReminders`. Reminders are a bounded recovery
+ * nudge, not a retry loop; past two turns the model is not going to submit and
+ * the node must fail with a clear blocker instead.
+ */
+export const MAX_CO_AGENT_REPORT_REMINDERS = 2;
+
+/** Default reminder count when `onMissingReport` is `remind`. */
+export const DEFAULT_CO_AGENT_REPORT_REMINDERS = 2;
+
+const THINKING_LEVELS: ReadonlySet<string> = new Set(PI_THINKING_LEVELS);
+
+const CO_AGENT_WORKER_RETENTION: ReadonlySet<string> = new Set([
+  "always",
+  "never",
+  "on-success",
+  "on-failure",
+]);
+
+const CO_AGENT_RECOVERY: ReadonlySet<string> = new Set(["manual", "idempotent"]);
+
+const CO_AGENT_MISSING_REPORT: ReadonlySet<string> = new Set(["remind", "fail"]);
+
+/**
+ * Fields the co-agent contract replaced. They are rejected instead of ignored,
+ * because a silently unused authority or retention field hides a real
+ * behaviour change from the workflow author.
+ */
+const REMOVED_CO_AGENT_FIELDS: ReadonlyArray<readonly [field: string, replacement: string]> = [
+  ["skillPath", "use skills"],
+  ["resultSchema", "use validate"],
+  ["paneRetention", "use workerRetention"],
+  ["blockedRecovery", "use onMissingReport and maxReportReminders"],
+];
+
+/**
+ * Validates the co-agent node contract only. Spawn, transport, reporting, and
+ * retention are runtime concerns and are not enforced here.
+ */
+export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId = "co-agent"): void {
+  for (const [field, replacement] of REMOVED_CO_AGENT_FIELDS) {
+    if (field in node) {
+      fail(`node ${nodeId} ${field} is not supported anymore; ${replacement}`);
+    }
+  }
+  if (typeof node.role !== "string" || node.role.trim().length === 0) {
+    fail(`node ${nodeId} requires a non-empty role string`);
+  }
+  if (node.skills !== undefined) {
+    if (
+      !Array.isArray(node.skills) ||
+      node.skills.some((skill) => typeof skill !== "string" || skill.trim().length === 0)
+    ) {
+      fail(`node ${nodeId} skills must be non-empty skill names`);
+    }
+    if (new Set(node.skills).size !== node.skills.length) {
+      fail(`node ${nodeId} skills must be unique`);
+    }
+  }
+  if (typeof node.prompt !== "function") {
+    fail(`node ${nodeId} requires a prompt function`);
+  }
+  if (typeof node.projectCwd !== "string" || node.projectCwd.trim().length === 0) {
+    fail(`node ${nodeId} requires a non-empty projectCwd string`);
+  }
+  if (!path.isAbsolute(node.projectCwd)) {
+    fail(`node ${nodeId} projectCwd must be an absolute path`);
+  }
+  if (node.projectCwd.split(path.sep).includes("..") || node.projectCwd.split("/").includes("..")) {
+    fail(`node ${nodeId} projectCwd must not contain a '..' segment`);
+  }
+  assertAllowedTools(node.allowedTools, nodeId);
+  if (
+    node.model !== undefined &&
+    (typeof node.model !== "string" || node.model.trim().length === 0)
+  ) {
+    fail(`node ${nodeId} model must be a non-empty provider/model identity`);
+  }
+  if (node.thinking !== undefined && !THINKING_LEVELS.has(node.thinking)) {
+    fail(`node ${nodeId} thinking must be one of ${[...THINKING_LEVELS].join(", ")}`);
+  }
+  assertOptionalFunction(node.validate, `node ${nodeId} validate`);
+  if (node.onMissingReport !== undefined && !CO_AGENT_MISSING_REPORT.has(node.onMissingReport)) {
+    fail(`node ${nodeId} onMissingReport must be remind or fail`);
+  }
+  if (node.maxReportReminders !== undefined && node.onMissingReport === "fail") {
+    fail(`node ${nodeId} maxReportReminders cannot be set when onMissingReport is fail`);
+  }
+  if (node.maxReportReminders !== undefined) {
+    if (
+      typeof node.maxReportReminders !== "number" ||
+      !Number.isInteger(node.maxReportReminders) ||
+      node.maxReportReminders < 0 ||
+      node.maxReportReminders > MAX_CO_AGENT_REPORT_REMINDERS
+    ) {
+      fail(
+        `node ${nodeId} maxReportReminders must be an integer between 0 and ${MAX_CO_AGENT_REPORT_REMINDERS}`,
+      );
+    }
+  }
+  if (node.workerRetention !== undefined && !CO_AGENT_WORKER_RETENTION.has(node.workerRetention)) {
+    fail(
+      `node ${nodeId} workerRetention must be one of ${[...CO_AGENT_WORKER_RETENTION].join(", ")}`,
+    );
+  }
+  if (node.recovery !== undefined && !CO_AGENT_RECOVERY.has(node.recovery)) {
+    fail(`node ${nodeId} recovery must be manual or idempotent`);
+  }
+  if (node.backendOptions !== undefined) {
+    assertRecord(node.backendOptions, `node ${nodeId} backendOptions`);
+    const blank = Object.keys(node.backendOptions).find((key) => key.trim().length === 0);
+    if (blank !== undefined) {
+      fail(`node ${nodeId} backendOptions keys must be non-empty`);
+    }
+    assertJsonClonable(node.backendOptions, `node ${nodeId} backendOptions`);
+  }
+  assertCommonNodeFields(node, nodeId);
+}
+
 function assertValidNode(node: WorkflowNodeDefinition, nodeId: string): void {
   switch (node.nodeType) {
     case "agent":
@@ -237,6 +401,9 @@ function assertValidNode(node: WorkflowNodeDefinition, nodeId: string): void {
       return;
     case "checkpoint":
       assertValidCheckpointNode(node, nodeId);
+      return;
+    case "co-agent":
+      assertValidCoAgentNode(node, nodeId);
       return;
     default:
       fail(

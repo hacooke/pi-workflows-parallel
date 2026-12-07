@@ -1,0 +1,307 @@
+import { describe, expect, it } from "vitest";
+import { stripAnsi } from "../src/render/ansi.js";
+import { renderGraphLines } from "../src/render/graph-render.js";
+import { compileWorkflowDefinition } from "../src/workflows/composition.js";
+import { coAgent, compute, defineWorkflow, includeWorkflow } from "../src/workflows/definition.js";
+import { WorkflowEngine } from "../src/workflows/engine.js";
+import {
+  RUN_STATE_SCHEMA,
+  createDefinitionSnapshot,
+  WorkflowRunStore,
+} from "../src/workflows/store.js";
+import { executionTransition } from "../src/workflows/transitions.js";
+import type {
+  CoAgentNodeDefinition,
+  CoAgentNodeResult,
+  CoAgentReport,
+  WorkflowDefinitionSnapshot,
+  WorkflowRunState,
+} from "../src/workflows/types.js";
+import {
+  CO_AGENT_NON_TERMINAL_REPORT_STATES,
+  CO_AGENT_REPORT_SCHEMA,
+  CO_AGENT_REPORT_STATES,
+  CO_AGENT_RESULT_SCHEMA,
+  CO_AGENT_TERMINAL_REPORT_STATES,
+  isCoAgentTerminalReportState,
+} from "../src/workflows/types.js";
+import { makeStateDatabasePath, ScriptedExecutor } from "./helpers.js";
+
+function childWithCoAgent() {
+  return defineWorkflow({
+    name: "co-agent-child",
+    startAt: "review",
+    exits: { done: { from: "review", validate: (value: unknown) => value } },
+    nodes: {
+      review: coAgent({
+        role: "reviewer",
+        skills: ["reviewer"],
+        prompt: ({ input }) => `Review ${JSON.stringify(input)}`,
+        projectCwd: "/repo",
+        allowedTools: ["read", "bash"],
+        model: "openai/gpt-5",
+        thinking: "high",
+        timeoutMs: 120_000,
+        validate: (data) => data,
+        onMissingReport: "remind",
+        maxReportReminders: 2,
+        workerRetention: "on-failure",
+        recovery: "idempotent",
+        backendOptions: { worker: { bare: true } },
+      }),
+    },
+    edges: [],
+  });
+}
+
+function parentOf(child: ReturnType<typeof childWithCoAgent>) {
+  return defineWorkflow({
+    name: "co-agent-parent",
+    startAt: "start",
+    nodes: { start: compute({ run: () => ({ task: "review" }) }) },
+    includes: { child: includeWorkflow(child) },
+    edges: [{ from: "start", to: "child" }],
+  });
+}
+
+describe("co-agent node composition", () => {
+  it("carries the whole contract through an include mount", () => {
+    const child = childWithCoAgent();
+    const compiled = compileWorkflowDefinition(parentOf(child));
+    const mounted = compiled.nodes["child/review"] as CoAgentNodeDefinition;
+    expect(mounted.nodeType).toBe("co-agent");
+    expect(mounted.role).toBe("reviewer");
+    expect(mounted.skills).toEqual(["reviewer"]);
+    expect(mounted.projectCwd).toBe("/repo");
+    expect(mounted.allowedTools).toEqual(["read", "bash"]);
+    expect(mounted.model).toBe("openai/gpt-5");
+    expect(mounted.thinking).toBe("high");
+    expect(mounted.timeoutMs).toBe(120_000);
+    expect(mounted.onMissingReport).toBe("remind");
+    expect(mounted.maxReportReminders).toBe(2);
+    expect(mounted.workerRetention).toBe("on-failure");
+    expect(mounted.recovery).toBe("idempotent");
+    expect(mounted.backendOptions).toEqual({ worker: { bare: true } });
+    expect(mounted.prompt).toBeTypeOf("function");
+    expect(mounted.validate).toBeTypeOf("function");
+  });
+
+  it("copies mutable contract values instead of aliasing the child", () => {
+    const child = childWithCoAgent();
+    const compiled = compileWorkflowDefinition(parentOf(child));
+    const authored = child.nodes.review as CoAgentNodeDefinition;
+    authored.allowedTools?.push("write");
+    authored.skills?.push("extra");
+    if (authored.backendOptions) authored.backendOptions.other = { socket: "x" };
+    const nested = authored.backendOptions?.worker as { bare: boolean; extra?: string };
+    nested.extra = "nested";
+    const mounted = compiled.nodes["child/review"] as CoAgentNodeDefinition;
+    expect(mounted.allowedTools).toEqual(["read", "bash"]);
+    expect(mounted.skills).toEqual(["reviewer"]);
+    expect(mounted.backendOptions).toEqual({ worker: { bare: true } });
+  });
+
+  it("projects the co-agent contract into the definition snapshot", () => {
+    const compiled = compileWorkflowDefinition(parentOf(childWithCoAgent()));
+    const snapshot = createDefinitionSnapshot(compiled);
+    expect(snapshot.nodes["child/review"]).toEqual({
+      nodeType: "co-agent",
+      mountPath: ["child"],
+      localNodeId: "review",
+      timeoutMs: 120_000,
+      role: "reviewer",
+      projectCwd: "/repo",
+      skills: ["reviewer"],
+      allowedTools: ["read", "bash"],
+      model: "openai/gpt-5",
+      thinking: "high",
+      workerRetention: "on-failure",
+      recovery: "idempotent",
+      onMissingReport: "remind",
+      maxReportReminders: 2,
+    });
+  });
+
+  it("reports a clear compose error for non-clonable backendOptions", () => {
+    const child = childWithCoAgent();
+    // Bypass `coAgent()` validation the way a hand-edited definition can.
+    (child.nodes.review as CoAgentNodeDefinition).backendOptions = {
+      worker: () => undefined,
+    };
+    expect(() => compileWorkflowDefinition(parentOf(child))).toThrow(
+      /Cannot compose co-agent backendOptions/,
+    );
+  });
+
+  it("keeps spawn-only and resolver values out of the snapshot", () => {
+    const workflow = defineWorkflow({
+      name: "co-agent-snapshot-minimal",
+      startAt: "review",
+      nodes: {
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "review",
+          projectCwd: "/repo",
+          timeoutMs: () => 1_000,
+          backendOptions: { worker: { bare: true } },
+        }),
+      },
+      edges: [],
+    });
+    const snapshot = createDefinitionSnapshot(workflow);
+    expect(snapshot.nodes.review).toEqual({
+      nodeType: "co-agent",
+      role: "reviewer",
+      projectCwd: "/repo",
+    });
+  });
+});
+
+describe("co-agent durable contract", () => {
+  it("exports the report and result schema ids and states", () => {
+    expect(CO_AGENT_REPORT_SCHEMA).toBe("pi-workflows.co-agent-report.v1");
+    expect(CO_AGENT_RESULT_SCHEMA).toBe("pi-workflows.co-agent-result.v1");
+    expect(
+      [...CO_AGENT_TERMINAL_REPORT_STATES, ...CO_AGENT_NON_TERMINAL_REPORT_STATES].sort(),
+    ).toEqual([...CO_AGENT_REPORT_STATES].sort());
+    for (const state of CO_AGENT_TERMINAL_REPORT_STATES) {
+      expect(isCoAgentTerminalReportState(state)).toBe(true);
+    }
+    for (const state of CO_AGENT_NON_TERMINAL_REPORT_STATES) {
+      expect(isCoAgentTerminalReportState(state)).toBe(false);
+    }
+    const progress: CoAgentReport = { schema: CO_AGENT_REPORT_SCHEMA, state: "working" };
+    const terminal: CoAgentReport = {
+      schema: CO_AGENT_REPORT_SCHEMA,
+      state: "completed",
+      message: "done",
+      data: { ok: true },
+    };
+    const result: CoAgentNodeResult = {
+      schema: CO_AGENT_RESULT_SCHEMA,
+      state: "completed",
+      message: "done",
+      worker: { backendId: "herdr", terminalName: "co-agent-1" },
+    };
+    expect(progress.message).toBeUndefined();
+    expect(terminal.message).toBe("done");
+    expect(result.worker.terminalName).toBe("co-agent-1");
+  });
+});
+
+describe("co-agent node rendering", () => {
+  it("renders the co-agent badge and glyph", () => {
+    const snapshot: WorkflowDefinitionSnapshot = {
+      schema: "pi-workflows.definition-snapshot.v1",
+      name: "co-agent-view",
+      startAt: "review",
+      nodes: { review: { nodeType: "co-agent" } },
+      edges: [],
+    };
+    const text = renderGraphLines(
+      {
+        state: {
+          schema: "pi-workflows.run-state.v1",
+          traceSeq: 1,
+          runId: "run-co-agent",
+          workflowName: snapshot.name,
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          status: "running",
+          input: {},
+          outputs: {},
+          results: {},
+          steps: [],
+        },
+        snapshot,
+      },
+      -1,
+      new Date(),
+      { nodeStyle: "box" },
+    )
+      .map(stripAnsi)
+      .join("\n");
+    expect(text).toContain("◉ co-agent");
+    expect(text).toContain("· queued");
+  });
+});
+
+describe("co-agent node execution", () => {
+  it("fails clearly until the co-agent runtime is available", async () => {
+    const store = new WorkflowRunStore(await makeStateDatabasePath("co-agent-runtime"));
+    try {
+      const engine = new WorkflowEngine({ store, executor: new ScriptedExecutor() });
+      const workflow = defineWorkflow({
+        name: "co-agent-runtime",
+        startAt: "review",
+        nodes: {
+          review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: "/repo" }),
+        },
+        edges: [],
+      });
+      const { state } = await engine.run(workflow, {});
+      expect(state.status).toBe("failed");
+      expect(state.error).toMatch(/co-agent node and its runtime is not available yet/);
+      expect(state.steps[0]?.nodeType).toBe("co-agent");
+      expect(state.steps[0]?.outcome).toBe("failed");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("keeps a parked co-agent attempt id on resume", async () => {
+    const store = new WorkflowRunStore(await makeStateDatabasePath("co-agent-resume"));
+    try {
+      const workflow = defineWorkflow({
+        name: "co-agent-resume",
+        startAt: "review",
+        nodes: {
+          review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: "/repo" }),
+        },
+        edges: [],
+      });
+      const runId = "run-co-agent-resume";
+      const now = new Date().toISOString();
+      const state: WorkflowRunState = {
+        schema: RUN_STATE_SCHEMA,
+        traceSeq: 0,
+        runId,
+        workflowName: workflow.name,
+        startedAt: now,
+        updatedAt: now,
+        status: "running",
+        input: {},
+        outputs: {},
+        results: {},
+        steps: [],
+        updates: [],
+      };
+      await store.initializeRun(workflow, state);
+      state.currentNode = "review";
+      state.currentAttemptId = "attempt-co-agent";
+      state.currentNodeStartedAt = now;
+      await store.commitTransition(
+        runId,
+        executionTransition(state, {
+          scope: "node",
+          type: "node_started",
+          nodeId: "review",
+          attemptId: "attempt-co-agent",
+          payload: { nodeType: "co-agent" },
+        }),
+      );
+      const result = await new WorkflowEngine({
+        store,
+        executor: new ScriptedExecutor(),
+      }).resumeRun(workflow, runId);
+      expect(result.state.status).toBe("failed");
+      const events = store.readRun(runId, { includeTrace: true })?.traceEvents ?? [];
+      expect(events.find((event) => event.type === "run_resumed")?.payload).toMatchObject({
+        resumeAt: "review",
+        resumedAttemptId: "attempt-co-agent",
+      });
+    } finally {
+      store.close();
+    }
+  });
+});

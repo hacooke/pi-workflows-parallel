@@ -2,6 +2,7 @@ import {
   assertValidAgentNode,
   assertValidActionNode,
   assertValidCheckpointNode,
+  assertValidCoAgentNode,
   assertValidComputeNode,
   assertValidNotifyNode,
   assertValidShellActionNode,
@@ -15,6 +16,7 @@ import type {
   SubmittedAgentNodeDefinition,
   ActionNodeDefinition,
   CheckpointNodeDefinition,
+  CoAgentNodeDefinition,
   ComputeNodeDefinition,
   FunctionActionNodeDefinition,
   NotifyNodeDefinition,
@@ -231,6 +233,17 @@ export function agent(definition: Omit<AgentNodeDefinition, "nodeType">): AgentN
     ...definition,
   } as AgentNodeDefinition;
   assertValidAgentNode(node);
+  return node;
+}
+
+export function coAgent(
+  definition: Omit<CoAgentNodeDefinition, "nodeType">,
+): CoAgentNodeDefinition {
+  const node: CoAgentNodeDefinition = {
+    nodeType: "co-agent",
+    ...definition,
+  };
+  assertValidCoAgentNode(node);
   return node;
 }
 

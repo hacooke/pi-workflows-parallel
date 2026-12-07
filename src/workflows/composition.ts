@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import type {
   ActionNodeDefinition,
   CheckpointNodeDefinition,
+  CoAgentNodeDefinition,
   ComputeNodeDefinition,
   FunctionActionNodeDefinition,
   NotifyNodeDefinition,
@@ -491,6 +492,37 @@ function wrapNode(
           : {}),
       };
     }
+    case "co-agent": {
+      const coAgentCommon = {
+        ...common,
+        ...(node.allowedTools === undefined ? {} : { allowedTools: [...node.allowedTools] }),
+      };
+      return {
+        ...coAgentCommon,
+        nodeType: "co-agent",
+        role: node.role,
+        projectCwd: node.projectCwd,
+        prompt: (context: WorkflowNodeContext) => node.prompt(project(context)),
+        ...(node.skills === undefined ? {} : { skills: [...node.skills] }),
+        ...(node.model === undefined ? {} : { model: node.model }),
+        ...(node.thinking === undefined ? {} : { thinking: node.thinking }),
+        ...(node.validate !== undefined
+          ? {
+              validate: (data: unknown, context: WorkflowNodeContext) =>
+                node.validate?.(data, project(context)),
+            }
+          : {}),
+        ...(node.onMissingReport === undefined ? {} : { onMissingReport: node.onMissingReport }),
+        ...(node.maxReportReminders === undefined
+          ? {}
+          : { maxReportReminders: node.maxReportReminders }),
+        ...(node.workerRetention === undefined ? {} : { workerRetention: node.workerRetention }),
+        ...(node.recovery === undefined ? {} : { recovery: node.recovery }),
+        ...(node.backendOptions === undefined
+          ? {}
+          : { backendOptions: cloneCoAgentBackendOptions(node.backendOptions) }),
+      } as CoAgentNodeDefinition;
+    }
     case "compute":
       return {
         ...common,
@@ -585,6 +617,20 @@ function wrapNode(
             projectActionContext(context, scopePath, scopes, entries, exits),
           ),
       } as ActionNodeDefinition;
+  }
+}
+
+/**
+ * Deep-copy authored spawn options so a composed node never aliases the child
+ * definition. `assertValidCoAgentNode` already rejects non-JSON values; this
+ * guard keeps a hand-built definition that skips validation from failing with
+ * an opaque clone error at composition time.
+ */
+function cloneCoAgentBackendOptions(options: Record<string, unknown>): Record<string, unknown> {
+  try {
+    return structuredClone(options);
+  } catch {
+    throw new Error("Cannot compose co-agent backendOptions: values must be plain JSON data");
   }
 }
 

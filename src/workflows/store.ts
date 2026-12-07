@@ -5149,6 +5149,20 @@ function snapshotNode(
     common.settingsRoute = true;
   }
   if (node.nodeType === "notify") common.summary = node.kind ?? "progress";
+  if (node.nodeType === "co-agent") {
+    common.role = node.role;
+    common.projectCwd = node.projectCwd;
+    if (node.skills !== undefined) common.skills = [...node.skills];
+    if (node.allowedTools !== undefined) common.allowedTools = [...node.allowedTools];
+    if (node.model !== undefined) common.model = node.model;
+    if (node.thinking !== undefined) common.thinking = node.thinking;
+    if (node.workerRetention !== undefined) common.workerRetention = node.workerRetention;
+    if (node.recovery !== undefined) common.recovery = node.recovery;
+    if (node.onMissingReport !== undefined) common.onMissingReport = node.onMissingReport;
+    if (node.maxReportReminders !== undefined) {
+      common.maxReportReminders = node.maxReportReminders;
+    }
+  }
   if (node.nodeType === "checkpoint" && node.summary !== undefined) common.summary = node.summary;
   if (node.nodeType === "checkpoint" && node.humanDecision !== undefined) {
     common.humanDecision = {

@@ -161,6 +161,7 @@ describe("nodeTypeGlyph", () => {
       shell: nodeTypeGlyph("action", "shell"),
       function: nodeTypeGlyph("action", "function"),
       checkpoint: nodeTypeGlyph("checkpoint"),
+      coAgent: nodeTypeGlyph("co-agent"),
     };
     expect(symbols).toEqual({
       agent: "●",
@@ -169,6 +170,7 @@ describe("nodeTypeGlyph", () => {
       shell: "$",
       function: "*",
       checkpoint: "◆",
+      coAgent: "◉",
     });
     expect(Object.values(symbols).every((symbol) => visibleWidth(symbol) === 1)).toBe(true);
   });

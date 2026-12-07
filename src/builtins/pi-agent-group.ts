@@ -19,6 +19,7 @@ import {
   type ResolvedResource,
 } from "@earendil-works/pi-coding-agent";
 import { PROMPT_CEILING_CHARS } from "../workflows/prompt-evidence.js";
+import type { AgentThinkingLevel } from "../workflows/types.js";
 
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const MAX_AGENTS = 8;
@@ -45,7 +46,7 @@ const RESERVED_EXTENSION_NAMES = new Set([
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 export type PiAgentTool = "read" | "grep" | "find" | "ls";
-export type PiAgentThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type PiAgentThinkingLevel = AgentThinkingLevel;
 
 export type PiAgentRequest = {
   id: string;
