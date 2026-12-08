@@ -7,6 +7,14 @@ export {
 } from "./database.js";
 export { canonicalJson, parseJson, type JsonPrimitive, type JsonValue } from "./json.js";
 export {
+  CO_AGENT_ATTEMPT_LAUNCH_STATUSES,
+  CO_AGENT_ATTEMPT_REPORT_STATES,
+  isCoAgentAttemptLaunchStatus,
+  isCoAgentAttemptReportState,
+  type CoAgentAttemptLaunchStatus,
+  type CoAgentAttemptReportState,
+} from "./co-agent.js";
+export {
   StateMutationStore,
   StaleResourceError,
   resourceIdFor,

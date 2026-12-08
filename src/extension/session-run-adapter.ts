@@ -1,4 +1,5 @@
 import type {
+  CoAgentNodeView,
   WorkflowDisplayStatus,
   WorkflowSessionNodeRow,
   WorkflowSessionRunView,
@@ -16,6 +17,8 @@ export type WidgetRunInput = {
   state: WorkflowRunState;
   snapshot: WorkflowDefinitionSnapshot;
   updates: WorkflowUpdateRecord[];
+  /** Durable co-agent worker projection per node, when the node is a co-agent. */
+  coAgents: Record<string, CoAgentNodeView>;
 };
 
 /**
@@ -39,9 +42,11 @@ export function widgetRunInput(run: WorkflowSessionRunView): WidgetRunInput {
   let humanDecision: WorkflowRunState["humanDecision"];
   let finalOutput: unknown;
   let currentSettingsChangeNumber: number | undefined;
+  const coAgents: Record<string, CoAgentNodeView> = {};
 
   for (const row of run.nodes) {
     nodes[row.nodeId] = nodeSnapshot(row);
+    if (row.coAgent !== null) coAgents[row.nodeId] = row.coAgent;
     if (row.state === "waiting") waitingOn = row.nodeId;
     const isCurrent = row.nodeId === activeNode;
     if (row.state === "ok" || row.state === "failed") {
@@ -104,6 +109,7 @@ export function widgetRunInput(run: WorkflowSessionRunView): WidgetRunInput {
       edges: [],
     },
     updates: state.updates ?? [],
+    coAgents,
   };
 }
 

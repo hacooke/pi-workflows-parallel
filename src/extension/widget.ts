@@ -1,6 +1,6 @@
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import type { WorkflowDisplayStatus } from "../client/view.js";
+import type { CoAgentNodeView, WorkflowDisplayStatus } from "../client/view.js";
 import { formatDuration } from "../render/format.js";
 import { nodeTypeGlyph } from "../render/node-type.js";
 import {
@@ -97,6 +97,7 @@ export function buildWidgetView(
   displayReason?: string | null,
   controls?: readonly string[],
   scrollHint?: string,
+  coAgents?: Record<string, CoAgentNodeView>,
 ): WidgetView {
   const availableWidth = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : width;
   if (availableWidth === 0) return { lines: [], scroll: 0, maxScroll: 0 };
@@ -130,7 +131,7 @@ export function buildWidgetView(
   const progress = progressLines(state, now, updateHistory).slice(0, 4);
   const baseBudget = PI_MAX_WIDGET_LINES - 1 - footer.length - progress.length;
   const nodes = displayNodeIds(snapshot).map((nodeId) =>
-    compactNodeLine(state, snapshot, nodeId, now, paused, status, theme),
+    compactNodeLine(state, snapshot, nodeId, now, paused, status, theme, coAgents?.[nodeId]),
   );
   const combineHintWithWindow =
     hint !== undefined && nodes.length > 0 && nodes.length + 1 > baseBudget;
@@ -281,6 +282,7 @@ function compactNodeLine(
   paused: boolean,
   displayStatus: WorkflowDisplayStatus,
   theme?: WidgetTheme,
+  coAgent?: CoAgentNodeView,
 ): string {
   const node = snapshot.nodes[nodeId];
   const runningNode = displayedRunningNode(state, displayStatus);
@@ -289,7 +291,7 @@ function compactNodeLine(
   const glyph = nodeGlyph(state, nodeId, displayStatus);
   const typeGlyph = node ? nodeTypeGlyph(node.nodeType, node.actionExecution) : "?";
   const name = sanitizeText(nodeId);
-  const segments = nodeRuntimeSegments(state, snapshot, nodeId, now, isCurrent);
+  const segments = nodeRuntimeSegments(state, snapshot, nodeId, now, isCurrent, coAgent);
 
   if (isCurrent || isWaiting) {
     const tone = paused || isWaiting ? "warning" : "accent";
@@ -323,9 +325,11 @@ function nodeRuntimeSegments(
   nodeId: string,
   now: Date,
   isCurrent: boolean,
+  coAgent?: CoAgentNodeView,
 ): string[] {
   const segments: string[] = [];
   const node = snapshot.nodes[nodeId];
+  if (coAgent !== undefined) segments.push(...coAgentSegments(coAgent));
   if (
     node?.nodeType === "agent" &&
     typeof node.expectedOutput === "object" &&
@@ -415,6 +419,55 @@ function nodeRuntimeSegments(
   if (Number.isFinite(result.durationMs)) {
     segments.push(formatDuration(result.durationMs));
   }
+  return segments;
+}
+
+/**
+ * Launch statuses worth printing next to the worker state.
+ *
+ * `launched` is left out: a plain launched worker already reads `running`.
+ * `closed` and `ambiguous` are left out because the worker state already reads
+ * those durable values; printing them too would duplicate the segment.
+ * `launching` (pending, no confirmed worker) and `adopted` (running, but a
+ * worker kept across restart) are the only launch facts the state cannot carry.
+ */
+const EXTRA_LAUNCH_STATUSES: ReadonlySet<CoAgentNodeView["launchStatus"]> = new Set([
+  "launching",
+  "adopted",
+]);
+
+/**
+ * One co-agent node's durable worker facts. Everything shown here comes from the
+ * attempt row or its latest progress update, so a retained, adopted, or failed
+ * worker reads the same in the widget as in the session view. `agentStatus` and
+ * `turn` are deferred renderers: no publisher writes them yet, so they stay
+ * `null` in production.
+ */
+function coAgentSegments(coAgent: CoAgentNodeView): string[] {
+  const segments: string[] = [];
+  if (coAgent.role !== null) segments.push(sanitizeText(coAgent.role));
+  segments.push(coAgent.workerState);
+  if (coAgent.agentStatus !== null) segments.push(`agent ${sanitizeText(coAgent.agentStatus)}`);
+  if (coAgent.turn !== null) segments.push(`turn ${coAgent.turn}`);
+  if (coAgent.launchStatus !== null && EXTRA_LAUNCH_STATUSES.has(coAgent.launchStatus)) {
+    segments.push(coAgent.launchStatus);
+  }
+  if (coAgent.terminalName !== null) segments.push(sanitizeText(coAgent.terminalName));
+  if (coAgent.report !== null) {
+    // A missing payload still shows the durable report state, exactly like a
+    // missing attempt error degrades to no text.
+    segments.push(
+      coAgent.report.message === null
+        ? coAgent.report.state
+        : `${coAgent.report.state}: ${truncate(sanitizeText(coAgent.report.message), MAX_NODE_ERROR_CHARS)}`,
+    );
+  }
+  if (coAgent.reminders !== null) {
+    segments.push(
+      coAgent.reminders.count === 1 ? "1 reminder" : `${coAgent.reminders.count} reminders`,
+    );
+  }
+  if (coAgent.retained) segments.push("retained");
   return segments;
 }
 

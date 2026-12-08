@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
 import {
+  coAgentNodeView,
+  coAgentProgressFacts,
+  type CoAgentAttemptFacts,
+  type CoAgentProgressFacts,
+} from "../client/co-agent-view.js";
+import {
   RUN_VIEW_SCHEMA,
   SESSION_MESSAGE_SCHEMA,
   SESSION_RUN_VIEW_SCHEMA,
@@ -17,6 +23,12 @@ import {
   type WorkflowSessionRunView,
   type WorkflowSessionView,
 } from "../client/view.js";
+import {
+  isCoAgentAttemptLaunchStatus,
+  isCoAgentAttemptReportState,
+  type CoAgentAttemptLaunchStatus,
+  type CoAgentAttemptReportState,
+} from "../state/co-agent.js";
 import type { StateDatabase } from "../state/database.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
 import {
@@ -850,10 +862,12 @@ export class ServerViewStore {
       byNode.set(attempt.nodeId, facts);
     }
     const records = nodeRecords(snapshot);
+    const coAgents = this.sessionCoAgentFacts(runId);
     const failure = failureNodeId;
     const rows: WorkflowSessionNodeRow[] = [];
     for (const [nodeId, node] of Object.entries(records)) {
       const facts = byNode.get(nodeId);
+      const coAgentFacts = coAgents.get(nodeId);
       const detail =
         nodeId === state.currentNode || nodeId === state.waitingOn || nodeId === failure;
       rows.push({
@@ -885,10 +899,112 @@ export class ServerViewStore {
             ? boundNodeText(node.summary)
             : null,
         assistantResponse: isAssistantResponseNode(node),
+        coAgent:
+          node.nodeType === "co-agent"
+            ? coAgentNodeView({
+                ...(typeof node.role === "string" ? { role: boundSessionText(node.role) } : {}),
+                ...(coAgentFacts === undefined ? {} : { attempt: coAgentFacts.attempt }),
+                ...(coAgentFacts?.progress === undefined
+                  ? {}
+                  : { progress: coAgentFacts.progress }),
+                settled: state.results[nodeId] !== undefined,
+              })
+            : null,
         outcome: state.results[nodeId]?.outcome ?? null,
       });
     }
     return rows;
+  }
+
+  /**
+   * Latest durable co-agent facts per node: the newest attempt row, closed ones
+   * included, plus the newest progress update that row published. The rows are
+   * the only source, so the widget never shows a state the runtime did not
+   * record.
+   */
+  private sessionCoAgentFacts(
+    runId: string,
+  ): Map<string, { attempt: CoAgentAttemptFacts; progress?: CoAgentProgressFacts }> {
+    const attempts = this.state.connection
+      .prepare(
+        `SELECT ca.attempt_id AS attemptId, ca.node_id AS nodeId,
+                ca.terminal_name AS terminalName, ca.launch_status AS launchStatus,
+                ca.report_state AS reportState, ca.report_payload_hash AS reportPayloadHash,
+                ca.reported_at AS reportedAt, ca.reminder_count AS reminderCount,
+                ca.last_reminder_at AS lastReminderAt
+         FROM co_agent_attempts ca
+         JOIN node_attempts na ON na.attempt_id = ca.attempt_id
+         WHERE ca.run_id = ?
+         ORDER BY na.attempt_number, na.created_at, ca.attempt_id`,
+      )
+      .all(runId)
+      .filter(isCoAgentAttemptRow);
+    if (attempts.length === 0) return new Map();
+    const progress = this.sessionCoAgentProgress(attempts.map((row) => row.attemptId));
+    const facts = new Map<
+      string,
+      { attempt: CoAgentAttemptFacts; progress?: CoAgentProgressFacts }
+    >();
+    for (const row of attempts) {
+      const attempt: CoAgentAttemptFacts = {
+        terminalName: boundSessionText(row.terminalName),
+        launchStatus: row.launchStatus,
+        reminderCount: row.reminderCount,
+        ...(row.lastReminderAt === null ? {} : { lastReminderAt: row.lastReminderAt }),
+        ...(row.reportState === null || row.reportedAt === null
+          ? {}
+          : {
+              report: {
+                state: row.reportState,
+                message: this.readCoAgentReportMessage(row.reportPayloadHash),
+                reportedAt: row.reportedAt,
+              },
+            }),
+      };
+      const latest = progress.get(row.attemptId);
+      facts.set(row.nodeId, {
+        attempt,
+        ...(latest === undefined ? {} : { progress: latest }),
+      });
+    }
+    return facts;
+  }
+
+  /** Newest `progress` payload per attempt id, read from the durable update rows. */
+  private sessionCoAgentProgress(attemptIds: readonly string[]): Map<string, CoAgentProgressFacts> {
+    const progress = new Map<string, CoAgentProgressFacts>();
+    const statement = this.state.connection.prepare(
+      `SELECT data_hash AS dataHash FROM workflow_updates
+       WHERE attempt_id = ? AND update_type = 'progress'
+       ORDER BY run_revision DESC LIMIT 1`,
+    );
+    for (const attemptId of attemptIds) {
+      const row = statement.get(attemptId);
+      if (!isObjectRecord(row) || !Buffer.isBuffer(row.dataHash)) continue;
+      const facts = coAgentProgressFacts(this.state.readJson(row.dataHash));
+      if (facts !== undefined) progress.set(attemptId, facts);
+    }
+    return progress;
+  }
+
+  /**
+   * The stored report body; the attempt row keeps the identity, the blob the
+   * text. A missing, foreign, or unparsable payload degrades to `null` like
+   * `readAttemptError`, so one corrupt row cannot hide the whole session view;
+   * the row keeps its durable report state and the widget still shows it.
+   */
+  private readCoAgentReportMessage(hash: Buffer | null): string | null {
+    if (hash === null) return null;
+    const blob = this.state.readBlob(hash);
+    if (blob === undefined || blob.mediaType !== "application/json") return null;
+    let payload: unknown;
+    try {
+      payload = JSON.parse(blob.content.toString("utf8")) as unknown;
+    } catch {
+      return null;
+    }
+    if (!isObjectRecord(payload) || typeof payload.message !== "string") return null;
+    return boundSessionText(payload.message);
   }
 
   private readAttemptError(hash: Buffer | null): string | null {
@@ -1064,6 +1180,7 @@ export class ServerViewStore {
       "nodeType",
       "timeoutMs",
       "statusDetail",
+      "role",
       "actionExecution",
       "settingsRoute",
       "effect",
@@ -1640,6 +1757,8 @@ type NodeRecord = {
   summary?: unknown;
   humanDecision?: unknown;
   expectedOutput?: unknown;
+  /** Co-agent role; the viewer labels the worker with it. */
+  role?: unknown;
 };
 
 type NodeAttemptFacts = {
@@ -1672,6 +1791,33 @@ function isNodeAttemptRow(value: unknown): value is NodeAttemptRow {
     (value.finishedAt === null || typeof value.finishedAt === "number") &&
     (value.settingsChangeNumber === null || typeof value.settingsChangeNumber === "number") &&
     (value.errorHash === null || Buffer.isBuffer(value.errorHash))
+  );
+}
+
+type CoAgentAttemptRow = {
+  attemptId: string;
+  nodeId: string;
+  terminalName: string;
+  launchStatus: CoAgentAttemptLaunchStatus;
+  reportState: CoAgentAttemptReportState | null;
+  reportPayloadHash: Buffer | null;
+  reportedAt: number | null;
+  reminderCount: number;
+  lastReminderAt: number | null;
+};
+
+function isCoAgentAttemptRow(value: unknown): value is CoAgentAttemptRow {
+  if (!isJsonObject(value)) return false;
+  return (
+    typeof value.attemptId === "string" &&
+    typeof value.nodeId === "string" &&
+    typeof value.terminalName === "string" &&
+    isCoAgentAttemptLaunchStatus(value.launchStatus) &&
+    (value.reportState === null || isCoAgentAttemptReportState(value.reportState)) &&
+    (value.reportPayloadHash === null || Buffer.isBuffer(value.reportPayloadHash)) &&
+    (value.reportedAt === null || typeof value.reportedAt === "number") &&
+    typeof value.reminderCount === "number" &&
+    (value.lastReminderAt === null || typeof value.lastReminderAt === "number")
   );
 }
 

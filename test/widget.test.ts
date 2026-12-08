@@ -1,5 +1,6 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
+import type { CoAgentNodeView } from "../src/client/view.js";
 import {
   buildWidgetLines,
   buildWidgetView,
@@ -13,6 +14,7 @@ import {
   agent,
   assistantMessage,
   checkpoint,
+  coAgent,
   compute,
   defineWorkflow,
   idempotentEffect,
@@ -992,5 +994,132 @@ describe("buildWidgetLines", () => {
     );
     expect(failed.join("|")).not.toContain("\n");
     expect(stripAnsi(failed.at(-1) ?? "")).toMatch(/error: boom x+…$/);
+  });
+});
+
+describe("co-agent widget rows", () => {
+  const coAgentSnapshot = createDefinitionSnapshot(
+    defineWorkflow({
+      name: "co-agent-widget",
+      startAt: "review",
+      nodes: {
+        review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: "/repo" }),
+        report: compute({ run: () => 1 }),
+      },
+      edges: [{ from: "review", to: "report" }],
+    }),
+  );
+
+  function coAgentView(overrides: Partial<CoAgentNodeView> = {}): CoAgentNodeView {
+    return {
+      role: "reviewer",
+      terminalName: "co-agent-ab12",
+      workerState: "running",
+      agentStatus: null,
+      turn: null,
+      report: null,
+      reminders: null,
+      launchStatus: "launched",
+      retained: false,
+      ...overrides,
+    };
+  }
+
+  /** The stripped widget line for one node, so assertions discriminate per field. */
+  function nodeLine(
+    state: WorkflowRunState,
+    coAgent: CoAgentNodeView,
+    nodeId = "review",
+    width = 200,
+  ): string {
+    const lines = buildWidgetView(
+      state,
+      coAgentSnapshot,
+      new Date("2026-01-01T00:00:05.000Z"),
+      null,
+      false,
+      width,
+      undefined,
+      undefined,
+      undefined,
+      "running",
+      null,
+      [],
+      undefined,
+      { [nodeId]: coAgent },
+    ).lines.map(stripAnsi);
+    const found = lines.find((line) => line.includes(` ${nodeId}`));
+    if (found === undefined) throw new Error(`node line missing: ${nodeId}`);
+    return found.trim();
+  }
+
+  it("shows the role, worker state, agent status, turn, and terminal name", () => {
+    const line = nodeLine(
+      makeState({ workflowName: "co-agent-widget", currentNode: "review" }),
+      coAgentView({ agentStatus: "working", turn: 2 }),
+    );
+    // `agent working` and `turn 2` render forward-ready fields: no durable
+    // publisher writes them yet, so this only covers the display path.
+    expect(line).toBe("◐ ◉ review · reviewer · running · agent working · turn 2 · co-agent-ab12");
+  });
+
+  it("does not repeat the launch status of a plain launched worker", () => {
+    const line = nodeLine(
+      makeState({ workflowName: "co-agent-widget", currentNode: "review" }),
+      coAgentView(),
+    );
+    expect(line).toBe("◐ ◉ review · reviewer · running · co-agent-ab12");
+    expect(line).not.toContain("launched");
+  });
+
+  it("shows a blocked worker, an adopted launch, and the worker's reminders", () => {
+    const line = nodeLine(
+      makeState({ workflowName: "co-agent-widget", currentNode: "review" }),
+      coAgentView({
+        workerState: "blocked",
+        launchStatus: "adopted",
+        reminders: { count: 2, lastAt: "2026-01-01T00:00:04.000Z" },
+      }),
+    );
+    expect(line).toBe("◐ ◉ review · reviewer · blocked · adopted · co-agent-ab12 · 2 reminders");
+  });
+
+  it("shows a closed attempt as closed even next to its launch status", () => {
+    const line = nodeLine(
+      makeState({ workflowName: "co-agent-widget", currentNode: "review" }),
+      coAgentView({ workerState: "closed", launchStatus: "closed" }),
+    );
+    expect(line).toBe("◐ ◉ review · reviewer · closed · co-agent-ab12");
+  });
+
+  it("shows the accepted report of a settled, retained worker", () => {
+    const state = makeState({
+      workflowName: "co-agent-widget",
+      currentNode: "report",
+      results: { review: makeResult("review", "ok") },
+    });
+    const line = nodeLine(
+      state,
+      coAgentView({
+        workerState: "completed",
+        report: {
+          state: "completed",
+          message: "diff reviewed",
+          at: "2026-01-01T00:00:04.000Z",
+        },
+        retained: true,
+      }),
+    );
+    expect(line).toBe(
+      "✓ ◉ review · reviewer · completed · co-agent-ab12 · completed: diff reviewed · retained · 1.0s",
+    );
+  });
+
+  it("shows the durable report state when the stored message is unreadable", () => {
+    const line = nodeLine(
+      makeState({ workflowName: "co-agent-widget", currentNode: "review" }),
+      coAgentView({ workerState: "failed", report: { state: "failed", message: null, at: "" } }),
+    );
+    expect(line).toBe("◐ ◉ review · reviewer · failed · co-agent-ab12 · failed");
   });
 });

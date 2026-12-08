@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   SESSION_RUN_VIEW_SCHEMA,
+  type CoAgentNodeView,
   type WorkflowSessionNodeRow,
   type WorkflowSessionRunView,
 } from "../src/client/view.js";
@@ -19,6 +20,7 @@ function nodeRow(overrides: Partial<WorkflowSessionNodeRow> & { nodeId: string }
     error: null,
     humanDecision: null,
     summary: null,
+    coAgent: null,
     assistantResponse: false,
     outcome: null,
     ...overrides,
@@ -183,6 +185,47 @@ describe("widget run input adapter", () => {
     ]);
     expect(input.snapshot).toMatchObject({ name: "adapter", startAt: "start" });
     expect(Object.keys(input.snapshot.nodes)).toEqual(["start", "work"]);
+  });
+
+  it("carries the durable co-agent projection without copying its role", () => {
+    // `agentStatus` and `turn` are forward-ready: no durable publisher writes
+    // them yet, so this fixture only covers the adapter copy, not a live widget.
+    const coAgent: CoAgentNodeView = {
+      role: "reviewer",
+      terminalName: "co-agent-ab12",
+      workerState: "blocked",
+      agentStatus: "working",
+      turn: 2,
+      report: null,
+      reminders: { count: 1, lastAt: "2026-09-12T10:02:00.000Z" },
+      launchStatus: "adopted",
+      retained: false,
+    };
+    const input = widgetRunInput(
+      sessionRun({
+        nodes: [
+          nodeRow({
+            nodeId: "start",
+            nodeType: "co-agent",
+            state: "ok",
+            attempts: 1,
+            outcome: "ok",
+          }),
+          nodeRow({
+            nodeId: "work",
+            nodeType: "co-agent",
+            state: "running",
+            attempts: 1,
+            coAgent,
+          }),
+        ],
+      }),
+    );
+    expect(Object.keys(input.coAgents)).toEqual(["work"]);
+    expect(input.coAgents.work).toEqual(coAgent);
+    // The role stays in the projection; the definition snapshot is not a second
+    // source for it.
+    expect(input.snapshot.nodes.work?.role).toBeUndefined();
   });
 
   it("maps display states onto run states", () => {

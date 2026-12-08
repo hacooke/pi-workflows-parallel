@@ -1,5 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeAttemptTime, closeRunTime } from "../state/attempt-time.js";
+import {
+  isCoAgentAttemptLaunchStatus,
+  isCoAgentAttemptReportState,
+  type CoAgentAttemptLaunchStatus,
+  type CoAgentAttemptReportState,
+} from "../state/co-agent.js";
 import { StateDatabase, workflowStatePath } from "../state/database.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
 import {
@@ -148,10 +154,11 @@ export type RunWriteAuthority = {
   leaseMs?: number;
 };
 
-export type CoAgentLaunchStatus = "launching" | "launched" | "adopted" | "closed" | "ambiguous";
+/** Launch status of one attempt row; the vocabulary is shared with the state layer. */
+export type CoAgentLaunchStatus = CoAgentAttemptLaunchStatus;
 
 /** Terminal report states a worker may submit. */
-export type CoAgentReportState = "completed" | "failed" | "aborted" | "cancelled";
+export type CoAgentReportState = CoAgentAttemptReportState;
 
 /** Durable transport identity for one co-agent node attempt. */
 export type CoAgentAttemptRecord = {
@@ -5279,7 +5286,7 @@ function isCoAgentAttemptRow(value: unknown): value is CoAgentAttemptRow {
     typeof value.terminalName === "string" &&
     (typeof value.inboxKey === "string" || value.inboxKey === null) &&
     typeof value.orchestratorKey === "string" &&
-    isCoAgentLaunchStatus(value.launchStatus) &&
+    isCoAgentAttemptLaunchStatus(value.launchStatus) &&
     (typeof value.error === "string" || value.error === null) &&
     (typeof value.reportId === "string" || value.reportId === null) &&
     (typeof value.reportState === "string" || value.reportState === null) &&
@@ -5294,16 +5301,6 @@ function isCoAgentAttemptRow(value: unknown): value is CoAgentAttemptRow {
 
 function isNodeAttemptIdentityRow(value: unknown): value is NodeAttemptIdentityRow {
   return isRecord(value) && typeof value.runId === "string" && typeof value.nodeId === "string";
-}
-
-function isCoAgentLaunchStatus(value: unknown): value is CoAgentLaunchStatus {
-  return (
-    value === "launching" ||
-    value === "launched" ||
-    value === "adopted" ||
-    value === "closed" ||
-    value === "ambiguous"
-  );
 }
 
 function assertCoAgentText(value: string, field: string): void {
@@ -5348,14 +5345,14 @@ function hasControlCharacters(value: string): boolean {
 }
 
 function assertCoAgentReportState(value: unknown): asserts value is CoAgentReportState {
-  coAgentReportStateOf(value);
+  if (!isCoAgentAttemptReportState(value)) {
+    throw new Error("Co-agent report state is invalid");
+  }
 }
 
 function coAgentReportStateOf(value: unknown): CoAgentReportState {
-  if (value === "completed" || value === "failed" || value === "aborted" || value === "cancelled") {
-    return value;
-  }
-  throw new Error("Co-agent report state is invalid");
+  assertCoAgentReportState(value);
+  return value;
 }
 
 function emptySegment(): SessionCaptureSegment {

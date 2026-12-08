@@ -393,6 +393,40 @@ describe("renderGraphLines", () => {
     expect(text).toContain("✗ implement [agent]");
   });
 
+  it("paints the co-agent node with its own canvas style", () => {
+    const saved = {
+      force: process.env.FORCE_COLOR,
+      noColor: process.env.NO_COLOR,
+      workflowNoColor: process.env.PI_WORKFLOWS_NO_COLOR,
+    };
+    try {
+      delete process.env.NO_COLOR;
+      delete process.env.PI_WORKFLOWS_NO_COLOR;
+      process.env.FORCE_COLOR = "1";
+      const snapshot: WorkflowDefinitionSnapshot = {
+        schema: "pi-workflows.definition-snapshot.v1",
+        name: "co-agent-style",
+        startAt: "review",
+        nodes: { review: { nodeType: "co-agent" } },
+        edges: [],
+      };
+      const text = renderGraphLines(makeBundle(snapshot, []), -1, new Date(), {
+        nodeStyle: "box",
+      }).join("\n");
+      // The co-agent style is its own canvas style, distinct from the other node
+      // kinds: blue, like compute, but selected by node type.
+      expect(text).toContain("\u001b[34m◉\u001b[0m");
+      expect(text).toContain("\u001b[34mco-agent\u001b[0m");
+    } finally {
+      if (saved.force === undefined) delete process.env.FORCE_COLOR;
+      else process.env.FORCE_COLOR = saved.force;
+      if (saved.noColor === undefined) delete process.env.NO_COLOR;
+      else process.env.NO_COLOR = saved.noColor;
+      if (saved.workflowNoColor === undefined) delete process.env.PI_WORKFLOWS_NO_COLOR;
+      else process.env.PI_WORKFLOWS_NO_COLOR = saved.workflowNoColor;
+    }
+  });
+
   it("returns no lines without a definition snapshot", () => {
     const bundle = makeBundle(LOOP_SNAPSHOT, loopSteps);
     const withoutSnapshot = { ...bundle, snapshot: null };

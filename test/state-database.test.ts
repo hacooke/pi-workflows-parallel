@@ -2,6 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  CO_AGENT_ATTEMPT_LAUNCH_STATUSES,
+  CO_AGENT_ATTEMPT_REPORT_STATES,
+} from "../src/state/co-agent.js";
 import { StateDatabase, workflowStatePath } from "../src/state/database.js";
 import { StateMutationStore, StaleResourceError } from "../src/state/mutation.js";
 import { STATE_APPLICATION_ID, STATE_SCHEMA_VERSION } from "../src/state/schema.js";
@@ -41,6 +45,57 @@ describe("StateDatabase", () => {
         .get(),
     ).toEqual({ count: 49 });
     state.integrityCheck();
+  });
+
+  it("pins co-agent attempt vocabulary to the schema CHECK constraints", async () => {
+    const state = open(path.join(await makeTempDir("state-co-agent-checks"), "state.sqlite"));
+    state.connection.pragma("foreign_keys = OFF");
+    const insertLaunch = state.connection.prepare(
+      `INSERT INTO co_agent_attempts
+         (attempt_id, run_id, node_id, terminal_name, orchestrator_key, launch_status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const status of CO_AGENT_ATTEMPT_LAUNCH_STATUSES) {
+      insertLaunch.run(`a-${status}`, `r-${status}`, "node", "terminal", "orchestrator", status, 0);
+    }
+    expect(() =>
+      insertLaunch.run("a-bad", "r-bad", "node", "terminal", "orchestrator", "bogus", 0),
+    ).toThrow(/CHECK constraint failed/);
+
+    const insertReport = state.connection.prepare(
+      `INSERT INTO co_agent_attempts
+         (attempt_id, run_id, node_id, terminal_name, orchestrator_key, launch_status,
+          report_id, report_state, report_payload_hash, reported_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'launching', ?, ?, ?, ?, ?)`,
+    );
+    for (const reportState of CO_AGENT_ATTEMPT_REPORT_STATES) {
+      insertReport.run(
+        `a-report-${reportState}`,
+        `r-report-${reportState}`,
+        "node",
+        "terminal",
+        "orchestrator",
+        `report-${reportState}`,
+        reportState,
+        Buffer.alloc(32),
+        0,
+        0,
+      );
+    }
+    expect(() =>
+      insertReport.run(
+        "a-bad-report",
+        "r-bad-report",
+        "node",
+        "terminal",
+        "orchestrator",
+        "report-bad",
+        "bogus",
+        Buffer.alloc(32),
+        0,
+        0,
+      ),
+    ).toThrow(/CHECK constraint failed/);
   });
 
   it("stores canonical JSON and text by content hash", async () => {

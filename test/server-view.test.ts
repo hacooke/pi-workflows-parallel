@@ -20,7 +20,13 @@ import {
 import { StateDatabase } from "../src/state/database.js";
 import { canonicalJson } from "../src/state/json.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
-import { action, compute, defineWorkflow, idempotentEffect } from "../src/workflows/definition.js";
+import {
+  action,
+  coAgent,
+  compute,
+  defineWorkflow,
+  idempotentEffect,
+} from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { choice, defineHumanChoices, humanDecision } from "../src/workflows/human-decision.js";
 import { WorkflowRunQueueStore } from "../src/workflows/queue.js";
@@ -2635,6 +2641,287 @@ describe("current session state", () => {
     expect(Buffer.byteLength(run.workflowName, "utf8")).toBeLessThanOrEqual(4 * 1024);
     state.close();
   });
+
+  it("projects durable co-agent worker state into the session rows", async () => {
+    const projectPath = await makeTempDir("co-agent-view-project");
+    const databasePath = path.join(await makeTempDir("co-agent-view-state"), "state.sqlite");
+    const state = new StateDatabase({ filePath: databasePath });
+    const queue = new WorkflowRunQueueStore(databasePath, { state, projectPath });
+    const serverState = new ServerStateStore(databasePath, { state });
+    const worker = () =>
+      coAgent({
+        role: "reviewer",
+        prompt: () => "Review",
+        projectCwd: projectPath,
+      });
+    // Node ids sort in the order the session window walks them: the running node
+    // comes first so one page holds every row this test asserts on.
+    const workflow = compileWorkflowDefinition(
+      defineWorkflow({
+        name: "co-agent-view",
+        startAt: "a-work",
+        nodes: {
+          "a-work": worker(),
+          "b-adopted": worker(),
+          "c-failed": worker(),
+          "d-closed": worker(),
+          "e-retried": worker(),
+          "f-corrupt": worker(),
+          "g-pending": worker(),
+          "h-collect": compute({ run: () => 1 }),
+        },
+        edges: [
+          { from: "a-work", to: "b-adopted" },
+          { from: "b-adopted", to: "c-failed" },
+          { from: "c-failed", to: "d-closed" },
+          { from: "d-closed", to: "e-retried" },
+          { from: "e-retried", to: "f-corrupt" },
+          { from: "f-corrupt", to: "g-pending" },
+          { from: "g-pending", to: "h-collect" },
+        ],
+      }),
+    );
+    const snapshot = createDefinitionSnapshot(workflow);
+    const definitionDigest = createHash("sha256").update(canonicalJson(snapshot)).digest("hex");
+    const runId = "run-co-agent-view";
+    const sessionId = "session-co-agent-view";
+    claimTestRun(queue, {
+      runId,
+      workflowName: workflow.name,
+      workflowSourceRef: "builtin:co-agent-view",
+      workflowSource: {
+        root: { kind: "builtin", id: "co-agent-view", revision: "test" },
+        mounted: [],
+      },
+      definitionDigest,
+      definitionSnapshot: snapshot,
+      input: { task: "review" },
+      runnerId: "co-agent-view",
+      claimToken: "claim-co-agent-view",
+      leaseMs: 60_000,
+      originSessionId: sessionId,
+    });
+    const now = Date.parse("2026-01-01T00:05:00.000Z");
+    const attemptRow = state.connection.prepare(
+      `INSERT INTO node_attempts(attempt_id, run_id, node_id, attempt_number, node_type, status,
+         started_at, finished_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'co-agent', ?, ?, ?, ?, ?)`,
+    );
+    // Only one attempt row may stay active per run, so every other row is closed.
+    const nodeAttempts: [string, string, number, string, number | null][] = [
+      ["attempt-work", "a-work", 1, "running", null],
+      ["attempt-adopted", "b-adopted", 1, "completed", now],
+      ["attempt-failed", "c-failed", 1, "failed", now],
+      ["attempt-closed", "d-closed", 1, "completed", now],
+      ["attempt-retried-1", "e-retried", 1, "completed", now],
+      ["attempt-retried-2", "e-retried", 2, "completed", now],
+      ["attempt-corrupt", "f-corrupt", 1, "failed", now],
+    ];
+    for (const [attemptId, nodeId, number, status, finishedAt] of nodeAttempts) {
+      attemptRow.run(attemptId, runId, nodeId, number, status, now, finishedAt, now, now);
+    }
+    // The adopted node recorded a step, so the run reports a result for it: the
+    // server derives `retained` from that result, not from the fixture.
+    state.connection
+      .prepare(`INSERT INTO run_steps(run_id, step_index, attempt_id) VALUES (?, 0, ?)`)
+      .run(runId, "attempt-adopted");
+
+    const failedPayload = state.putJson(
+      { reportId: "report-failed", state: "failed", message: "tests failed" },
+      now,
+    );
+    // A report blob the projection cannot read a message from: the row keeps its
+    // durable report state instead of the whole session view failing.
+    const corruptPayload = state.putJson({ reportId: "report-corrupt", state: "failed" }, now);
+    const coAgentRow = state.connection.prepare(
+      `INSERT INTO co_agent_attempts(
+         attempt_id, run_id, node_id, backend_id, terminal_name, inbox_key, orchestrator_key,
+         launch_status, error, report_id, report_state, report_payload_hash, reported_at,
+         reminder_count, last_reminder_at, spawned_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pi-workflows-run-run-co-agent-view', ?, NULL, ?, ?, ?, ?, ?, ?,
+         ?, ?)`,
+    );
+    const coAgentAttempts: {
+      attemptId: string;
+      nodeId: string;
+      launchStatus: string;
+      report?: { id: string; state: string; payload: Buffer };
+      reminders?: number;
+    }[] = [
+      { attemptId: "attempt-work", nodeId: "a-work", launchStatus: "launched" },
+      { attemptId: "attempt-adopted", nodeId: "b-adopted", launchStatus: "adopted" },
+      {
+        attemptId: "attempt-failed",
+        nodeId: "c-failed",
+        launchStatus: "launched",
+        report: { id: "report-failed", state: "failed", payload: failedPayload },
+        reminders: 2,
+      },
+      { attemptId: "attempt-closed", nodeId: "d-closed", launchStatus: "closed" },
+      { attemptId: "attempt-retried-1", nodeId: "e-retried", launchStatus: "closed" },
+      { attemptId: "attempt-retried-2", nodeId: "e-retried", launchStatus: "launched" },
+      {
+        attemptId: "attempt-corrupt",
+        nodeId: "f-corrupt",
+        launchStatus: "launched",
+        report: { id: "report-corrupt", state: "failed", payload: corruptPayload },
+      },
+    ];
+    for (const attempt of coAgentAttempts) {
+      coAgentRow.run(
+        attempt.attemptId,
+        runId,
+        attempt.nodeId,
+        `be-${attempt.attemptId}`,
+        `co-agent-${attempt.attemptId}`,
+        `co-agent-${attempt.attemptId}`,
+        attempt.launchStatus,
+        attempt.report?.id ?? null,
+        attempt.report?.state ?? null,
+        attempt.report?.payload ?? null,
+        attempt.report === undefined ? null : now,
+        attempt.reminders ?? 0,
+        attempt.reminders === undefined ? null : now,
+        now,
+        now,
+      );
+    }
+
+    // Two progress rows for one attempt: the newer revision has to win.
+    const blockedProgress = state.putJson(
+      {
+        schema: "pi-workflows.progress.v1",
+        status: "blocked",
+        phase: "blocked",
+        label: "reviewer",
+      },
+      now,
+    );
+    const waitingProgress = state.putJson(
+      {
+        schema: "pi-workflows.progress.v1",
+        status: "waiting",
+        phase: "paused",
+        label: "reviewer",
+      },
+      now,
+    );
+    state.connection
+      .prepare(
+        `INSERT INTO workflow_updates(
+           update_id, attempt_id, update_seq, run_revision, update_type, update_key,
+           data_hash, recorded_at) VALUES
+         ('update-work-1', 'attempt-work', 1, 1, 'progress', 'co-agent:a-work', ?, ?),
+         ('update-work-2', 'attempt-work', 2, 2, 'progress', 'co-agent:a-work', ?, ?)`,
+      )
+      .run(blockedProgress, now, waitingProgress, now);
+
+    const runs = new WorkflowRunStore(databasePath, {
+      state,
+      authorityProvider: () => queue.workflowRunAuthority(runId, "claim-co-agent-view"),
+    });
+    const views = new ServerViewStore(
+      state,
+      queue,
+      serverState,
+      runs,
+      () => false,
+      () => false,
+    );
+    const run = views.session(sessionId, null).run;
+    if (run === null) throw new Error("session run missing");
+    const row = (nodeId: string) => {
+      const found = run.nodes.find((node) => node.nodeId === nodeId);
+      if (found === undefined) {
+        throw new Error(
+          `node row missing: ${nodeId} have ${run.nodes.map((node) => node.nodeId).join(",")}`,
+        );
+      }
+      return found;
+    };
+
+    // A live worker: the newest progress row decides the state, not the first one.
+    expect(row("a-work").coAgent).toEqual({
+      role: "reviewer",
+      terminalName: "co-agent-attempt-work",
+      workerState: "waiting",
+      agentStatus: null,
+      turn: null,
+      report: null,
+      reminders: null,
+      launchStatus: "launched",
+      retained: false,
+    });
+    // An adopted worker that settled with its attempt row open: the server derives
+    // `retained` from the recorded result, and the adoption fact stays on the row.
+    expect(row("b-adopted").state).toBe("ok");
+    expect(row("b-adopted").coAgent).toEqual({
+      role: "reviewer",
+      terminalName: "co-agent-attempt-adopted",
+      workerState: "running",
+      agentStatus: null,
+      turn: null,
+      report: null,
+      reminders: null,
+      launchStatus: "adopted",
+      retained: true,
+    });
+    // The accepted failed report and its bounded reminders travel together.
+    expect(row("c-failed").coAgent).toEqual({
+      role: "reviewer",
+      terminalName: "co-agent-attempt-failed",
+      workerState: "failed",
+      agentStatus: null,
+      turn: null,
+      report: { state: "failed", message: "tests failed", at: "2026-01-01T00:05:00.000Z" },
+      reminders: { count: 2, lastAt: "2026-01-01T00:05:00.000Z" },
+      launchStatus: "launched",
+      retained: false,
+    });
+    // A closed attempt without a report shows its launch outcome, not a guess.
+    expect(row("d-closed").coAgent).toMatchObject({
+      workerState: "closed",
+      launchStatus: "closed",
+    });
+    // The newest attempt row for a node wins over an older closed one.
+    expect(row("e-retried").coAgent).toMatchObject({
+      terminalName: "co-agent-attempt-retried-2",
+      workerState: "running",
+      launchStatus: "launched",
+    });
+    // An unreadable report payload degrades to a null message, not a failed view.
+    expect(row("f-corrupt").coAgent).toMatchObject({
+      workerState: "failed",
+      launchStatus: "launched",
+      report: { state: "failed", message: null, at: "2026-01-01T00:05:00.000Z" },
+    });
+    // A co-agent node with no attempt row renders pending.
+    expect(row("g-pending").coAgent).toEqual({
+      role: "reviewer",
+      terminalName: null,
+      workerState: "pending",
+      agentStatus: null,
+      turn: null,
+      report: null,
+      reminders: null,
+      launchStatus: null,
+      retained: false,
+    });
+    // A node that is not a co-agent carries no projection at all.
+    expect(row("h-collect").coAgent).toBeNull();
+
+    // The widget rebuilds the same facts. The authored role travels only in the
+    // co-agent projection, not in the definition snapshot the widget receives.
+    const input = widgetRunInput(run);
+    expect(input.coAgents["a-work"]?.workerState).toBe("waiting");
+    expect(input.coAgents["h-collect"]).toBeUndefined();
+    expect(input.snapshot.nodes["a-work"]?.role).toBeUndefined();
+    // The detailed run view keeps the same role so its labels match the widget.
+    expect(views.run(runId)?.workflow).toMatchObject({
+      nodes: { "a-work": { nodeType: "co-agent", role: "reviewer" } },
+    });
+    state.close();
+  }, 60_000);
 
   it("reports a node whose leftover unfinished attempt was superseded", async () => {
     const projectPath = await makeTempDir("superseded-project");

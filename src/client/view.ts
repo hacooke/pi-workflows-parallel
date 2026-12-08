@@ -4,6 +4,19 @@ import type {
   WorkflowMessageStatus,
   WorkflowTurn,
 } from "../state/workflow-messages.js";
+import type { CoAgentNodeView } from "./co-agent-view.js";
+
+export type {
+  CoAgentAttemptFacts,
+  CoAgentLaunchStatus,
+  CoAgentNodeView,
+  CoAgentNodeViewInput,
+  CoAgentProgressFacts,
+  CoAgentReportFacts,
+  CoAgentReportState,
+  CoAgentWorkerState,
+} from "./co-agent-view.js";
+export { coAgentNodeView, coAgentProgressFacts } from "./co-agent-view.js";
 
 export const RUN_VIEW_SCHEMA = "pi-workflows.run-view.v1" as const;
 export const SESSION_VIEW_SCHEMA = "pi-workflows.session-view.v1" as const;
@@ -174,6 +187,11 @@ export type WorkflowSessionNodeRow = {
   } | null;
   /** Present for a waiting node without a human decision. */
   summary: string | null;
+  /**
+   * Durable worker projection for a co-agent node, including a pending one that
+   * has no attempt row yet. `null` for every other node type.
+   */
+  coAgent: CoAgentNodeView | null;
   assistantResponse: boolean;
   /** Durable node outcome, when the run recorded one. */
   outcome: "ok" | "timed_out" | "failed" | "cancelled" | null;

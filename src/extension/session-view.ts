@@ -197,6 +197,7 @@ export class SessionWorkflowView {
         this.staleReason ?? run.display.reason,
         run.display.controls,
         this.scrollHint,
+        input.coAgents,
       );
       this.shownScroll = view.scroll;
       this.maxScroll = view.maxScroll;
