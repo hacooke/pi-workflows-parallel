@@ -1,0 +1,635 @@
+#!/usr/bin/env node
+
+/**
+ * Focused live end-to-end run for the co-agent node.
+ *
+ * This is the manual real-transport validation for HCO-72. It drives the real
+ * workflow engine, the real durable SQLite attempt store, the real
+ * `pi-co-agent` client, the real configured backend (herdr by default), and a
+ * real spawned Pi child with a real model. Nothing is faked: only the prompt is
+ * constrained so the child's behaviour is predictable.
+ *
+ * Covered, one phase each:
+ * 1. spawn + working progress + validated terminal report on `completed`;
+ * 2. a worker that stays idle without a report: one bounded reminder, then a
+ *    clear missing-report failure;
+ * 3. cancellation mid-turn: interrupt + close, the attempt row closes, and the
+ *    terminal is gone;
+ * 4. runner park (the runner stops without a terminal event) and resume: the
+ *    run stays resumable, and the resumed run completes through a fresh worker.
+ *
+ * Non-destructive by construction: every worker runs in a temp directory, every
+ * prompt is read-only, and every terminal this script spawns is closed before
+ * it exits. The co-agent inbox state root is a temp directory, so no user
+ * co-agent state is touched.
+ *
+ * Usage:
+ *   npm run test:e2e:live:co-agent -- --model google/gemini-3.6-flash
+ *   node scripts/live-e2e-co-agent.mjs --model PROVIDER/MODEL [--keep]
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TEMP_PREFIX = "pi-workflows-co-agent-live-";
+const NODE_TIMEOUT_MS = 10 * 60_000;
+const DIAGNOSTIC_CHARS = 8_000;
+
+export function parseArgs(argv) {
+  const options = { keep: false, model: undefined, help: false, sharedPi: false };
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === "--keep") options.keep = true;
+    else if (argument === "--shared-pi") options.sharedPi = true;
+    else if (argument === "--help" || argument === "-h") options.help = true;
+    else if (argument === "--model") {
+      const value = argv[index + 1];
+      if (value === undefined || value.startsWith("--")) {
+        throw new Error("--model requires an exact provider/model value");
+      }
+      if (!/^[^/\s]+\/[^\s]+$/.test(value)) {
+        throw new Error(`--model must be an exact provider/model id, received ${value}`);
+      }
+      options.model = value;
+      index += 1;
+    } else {
+      throw new Error(`Unknown option: ${argument}`);
+    }
+  }
+  if (!options.help && options.model === undefined) {
+    throw new Error("A real-model run requires --model provider/model");
+  }
+  return options;
+}
+
+function usage() {
+  return `Usage:
+  npm run test:e2e:live:co-agent -- --model google/gemini-3.6-flash
+
+Options:
+  --model PROVIDER/MODEL  Exact Pi provider and model id for the spawned worker.
+  --keep                  Keep the guarded temporary root for diagnosis.
+  --shared-pi             Let the child inherit the terminal backend's real Pi
+                          profile. Needed when provider auth lives there (for
+                          example an OAuth or gateway provider). The default is
+                          an isolated profile under the temporary root.
+  --help                  Show this text.
+
+This script spawns real co-agent terminals through the configured pi-co-agent
+backend. Every prompt is read-only and every terminal it creates is closed.
+Requires an authenticated Pi child (for example GEMINI_API_KEY in the terminal
+backend's environment) and a live herdr core.`;
+}
+
+function stage(message) {
+  process.stdout.write(`[live-co-agent] ${message}\n`);
+}
+
+function tail(text, length = DIAGNOSTIC_CHARS) {
+  return text.length <= length ? text : text.slice(-length);
+}
+
+export function assertTempRoot(root, temporaryDirectory = os.tmpdir()) {
+  const resolvedRoot = path.resolve(root);
+  if (
+    path.dirname(resolvedRoot) !== path.resolve(temporaryDirectory) ||
+    !path.basename(resolvedRoot).startsWith(TEMP_PREFIX)
+  ) {
+    throw new Error(`Refusing unsafe co-agent live E2E path: ${resolvedRoot}`);
+  }
+  return resolvedRoot;
+}
+
+async function removeTempRoot(root) {
+  const safeRoot = assertTempRoot(root);
+  const stat = await fs.lstat(safeRoot);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error(`Refusing non-directory co-agent live E2E cleanup path: ${safeRoot}`);
+  }
+  await fs.rm(safeRoot, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+}
+
+/**
+ * The spawned child inherits the terminal daemon's environment, so the user's
+ * global Pi config, packages, and default model would leak into the run. The
+ * runtime's `piBinary` seam lets the live harness point the child at a wrapper
+ * instead: it sets an isolated `PI_CODING_AGENT_DIR`, so the child loads only
+ * the extensions passed on its command line and uses the exact `--model` from
+ * the run. Nothing outside the temporary root is written.
+ */
+async function isolatedPiWrapper(root) {
+  const profile = path.join(root, "pi-profile");
+  await fs.mkdir(profile, { recursive: true });
+  const wrapper = path.join(root, "co-agent-live-pi");
+  const script = [
+    "#!/bin/sh",
+    "# Isolated Pi profile for the co-agent live E2E.",
+    `PI_CODING_AGENT_DIR='${profile.replaceAll("'", "'\\''")}'`,
+    "export PI_CODING_AGENT_DIR",
+    'exec pi "$@"',
+    "",
+  ].join("\n");
+  await fs.writeFile(wrapper, script, { mode: 0o755 });
+  return wrapper;
+}
+
+async function runPhase(name, operation) {
+  stage(`${name}: start`);
+  const started = Date.now();
+  const details = await operation();
+  stage(`${name}: PASS (${Math.round((Date.now() - started) / 1000)}s)`);
+  return details;
+}
+
+function reportPrompt() {
+  return [
+    "You are a co-agent worker in a temporary directory. This is a transport test: do not read, edit, or create any file and run no mutating command.",
+    "",
+    'Step 1: call the workflow_status tool with state "working" and message "starting".',
+    'Step 2: call the workflow_status tool with state "completed", message "live report ok", and data {"checked":["spawn","progress","report"]}.',
+    "",
+    "Then stop. Do not call any other tool.",
+  ].join("\n");
+}
+
+function missingReportPrompt() {
+  return [
+    "You are a co-agent worker in a temporary directory. This is a transport test.",
+    "",
+    "Do not call the workflow_status tool at all, and do not call it even if you are reminded or nudged later.",
+    "Reply with exactly: DONE. Then stop.",
+  ].join("\n");
+}
+
+function longTaskPrompt() {
+  return [
+    "You are a co-agent worker in a temporary directory. This is a transport test: do not read, edit, or create any file.",
+    "",
+    'Call the workflow_status tool with state "working" and message "started".',
+    "Then run the bash command: sleep 120",
+    'After it finishes, call the workflow_status tool with state "completed" and message "long task done".',
+  ].join("\n");
+}
+
+function resumePrompt() {
+  return [
+    "You are a co-agent worker in a temporary directory. This is a transport test: do not read, edit, or create any file.",
+    "",
+    'Call the workflow_status tool with state "working" and message "resuming".',
+    "Then run the bash command: sleep 20",
+    'After it finishes, call the workflow_status tool with state "completed", message "resumed ok", and data {"resumed":true}.',
+  ].join("\n");
+}
+
+/**
+ * Validate the accepted report data before it becomes the node result. This is
+ * the live proof that `validate` runs before the report commit.
+ */
+function validateReportData(data) {
+  assert.ok(data !== null && typeof data === "object", "the report must carry structured data");
+  assert.deepEqual(
+    data.checked,
+    ["spawn", "progress", "report"],
+    `unexpected report data: ${JSON.stringify(data)}`,
+  );
+  return data;
+}
+
+/** The live harness runs only co-agent and compute nodes. */
+function unimplementedExecutor() {
+  return {
+    preservesActiveTimeBudget: false,
+    async runAgentStep() {
+      throw new Error("this live harness only runs co-agent and compute nodes");
+    },
+  };
+}
+
+function workflowDefinitions(modules, options) {
+  const { coAgent, compute, defineWorkflow } = modules;
+  const base = { projectCwd: options.cwd, model: options.model, thinking: "low" };
+  return {
+    report: defineWorkflow({
+      contractId: "pi-workflows.live-co-agent-report.v1",
+      name: "live-co-agent-report",
+      startAt: "work",
+      maxSteps: 2,
+      nodes: {
+        work: coAgent({
+          role: "live transport worker",
+          prompt: reportPrompt,
+          allowedTools: ["read"],
+          validate: validateReportData,
+          workerRetention: "never",
+          timeoutMs: NODE_TIMEOUT_MS,
+          ...base,
+        }),
+        finish: compute({ run: ({ outputs }) => outputs.work }),
+      },
+      edges: [{ from: "work", to: "finish" }],
+    }),
+    reminder: defineWorkflow({
+      contractId: "pi-workflows.live-co-agent-reminder.v1",
+      name: "live-co-agent-reminder",
+      startAt: "work",
+      maxSteps: 1,
+      nodes: {
+        work: coAgent({
+          role: "live worker without a report",
+          prompt: missingReportPrompt,
+          allowedTools: ["read"],
+          onMissingReport: "remind",
+          // One reminder in the live run: the automated suite covers the
+          // default two-then-fail budget without spending extra model turns.
+          maxReportReminders: 1,
+          workerRetention: "never",
+          timeoutMs: NODE_TIMEOUT_MS,
+          ...base,
+        }),
+      },
+      edges: [],
+    }),
+    cancel: defineWorkflow({
+      contractId: "pi-workflows.live-co-agent-cancel.v1",
+      name: "live-co-agent-cancel",
+      startAt: "work",
+      maxSteps: 1,
+      nodes: {
+        work: coAgent({
+          role: "live cancellable worker",
+          prompt: longTaskPrompt,
+          allowedTools: ["read", "bash"],
+          workerRetention: "never",
+          timeoutMs: NODE_TIMEOUT_MS,
+          ...base,
+        }),
+      },
+      edges: [],
+    }),
+    resume: defineWorkflow({
+      contractId: "pi-workflows.live-co-agent-resume.v1",
+      name: "live-co-agent-resume",
+      startAt: "work",
+      maxSteps: 1,
+      nodes: {
+        work: coAgent({
+          role: "live resumable worker",
+          prompt: resumePrompt,
+          allowedTools: ["read", "bash"],
+          workerRetention: "never",
+          timeoutMs: NODE_TIMEOUT_MS,
+          ...base,
+        }),
+      },
+      edges: [],
+    }),
+  };
+}
+
+/**
+ * The built layout is what ships and what the installed package runs, so the
+ * live run imports `dist`. A missing build is a clear error.
+ */
+async function importLiveModules() {
+  const entry = path.join(REPO_ROOT, "dist", "workflows", "index.js");
+  try {
+    await fs.access(entry);
+  } catch {
+    throw new Error(`Built runtime is missing at ${entry}; run npm run build first`);
+  }
+  const workflows = await import(pathToFileURL(entry).href);
+  const clientModule = await import(
+    pathToFileURL(path.join(REPO_ROOT, "dist", "workflows", "co-agent", "client.js")).href
+  );
+  return {
+    WorkflowEngine: workflows.WorkflowEngine,
+    WorkflowRunStore: workflows.WorkflowRunStore,
+    coAgent: workflows.coAgent,
+    compute: workflows.compute,
+    defineWorkflow: workflows.defineWorkflow,
+    createCoAgentClient: clientModule.createCoAgentClient,
+  };
+}
+
+/**
+ * Poll the durable trace until the run recorded a launched worker, then run
+ * `action` and stop polling. The runtime commits its own transitions, so a
+ * trace poll is the only honest signal that the worker exists.
+ */
+function watchForLaunch(store, runId, action) {
+  const timer = setInterval(() => {
+    if (workersFromTrace(store, runId).length === 0) return;
+    clearInterval(timer);
+    action();
+  }, 250);
+  return timer;
+}
+
+/** Backend ids the run's call requests and launches recorded. */
+function workersFromTrace(store, runId) {
+  const events = store.readRun(runId, { includeTrace: true })?.traceEvents ?? [];
+  return events
+    .filter((event) => event.type === "co_agent_launched")
+    .map((event) => event.payload?.backendId)
+    .filter((backendId) => typeof backendId === "string");
+}
+
+function traceTypes(store, runId) {
+  return (store.readRun(runId, { includeTrace: true })?.traceEvents ?? []).map(
+    (event) => event.type,
+  );
+}
+
+/**
+ * Assert every worker this phase spawned is no longer live. A finished or
+ * already-removed terminal is fine; a live one is a leaked worker.
+ */
+async function assertNoLiveWorkers(client, phaseName, backendIds) {
+  for (const backendId of backendIds) {
+    const info = await client.getTerminal(backendId);
+    if (!info.ok) continue;
+    assert.notEqual(
+      info.value.state,
+      "live",
+      `${phaseName}: terminal ${backendId} (${info.value.name ?? "unnamed"}) is still live`,
+    );
+  }
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const options = parseArgs(argv);
+  if (options.help) {
+    process.stdout.write(`${usage()}\n`);
+    return;
+  }
+
+  const root = assertTempRoot(await fs.mkdtemp(path.join(os.tmpdir(), TEMP_PREFIX)));
+  const workspace = path.join(root, "workspace");
+  await fs.mkdir(workspace, { recursive: true });
+  // Isolate the co-agent inbox and attempt state: no user state is written.
+  process.env.PI_CO_AGENT_STATE_DIR = path.join(root, "co-agent-state");
+  process.env.PI_CO_AGENT_BACKEND ??= "herdr";
+
+  const modules = await importLiveModules();
+  const { WorkflowEngine, WorkflowRunStore, createCoAgentClient } = modules;
+  const client = createCoAgentClient();
+  const backend = client.resolveBackend();
+  const stateRoot = await client.resolveStateRoot();
+  const workflows = workflowDefinitions(modules, { ...options, cwd: workspace });
+  // Default: an isolated child profile, so the live run cannot depend on the
+  // user's global Pi config. `--shared-pi` is for providers whose auth lives in
+  // that profile (OAuth or a local gateway), where isolation has no auth at all.
+  const piBinary = options.sharedPi ? undefined : await isolatedPiWrapper(root);
+  stage(
+    `backend=${backend} stateRoot=${stateRoot} model=${options.model} pi=${piBinary ?? "shared"}`,
+  );
+  if (backend !== "herdr") stage(`warning: backend ${backend} is not the reference herdr backend`);
+
+  /**
+   * Backend ids the durable trace recorded, so cleanup and assertions never
+   * guess. The co-agent runtime commits its own transitions, which bypass the
+   * engine's `onEvent` hook, so the stored trace is the source of truth.
+   */
+  const spawned = new Set();
+  const workersOf = (store, runId) => {
+    const ids = workersFromTrace(store, runId);
+    for (const id of ids) spawned.add(id);
+    return ids;
+  };
+  const engineOptions = (store, extra = {}) => ({
+    executor: unimplementedExecutor(),
+    maxSteps: 2,
+    store,
+    coAgent: {
+      client,
+      waitSliceMs: 5_000,
+      ...(piBinary === undefined ? {} : { piBinary }),
+    },
+    ...(extra.onEvent === undefined ? {} : { onEvent: extra.onEvent }),
+  });
+
+  const stories = [];
+  try {
+    // ---------------------------------------------------------------- phase 1
+    stories.push(
+      await runPhase("spawn + working progress + validated report", async () => {
+        const runId = "co-agent-live-report";
+        const store = new WorkflowRunStore(path.join(root, "report.db"));
+        const events = [];
+        const engine = new WorkflowEngine(
+          engineOptions(store, { onEvent: (event) => events.push(event) }),
+        );
+
+        const result = await engine.run(workflows.report, { task: "live-report" }, { runId });
+        const output = result.state.outputs.work;
+        const types = traceTypes(store, runId);
+        const progressUpdates = (result.state.updates ?? []).filter(
+          (update) => update.type === "progress",
+        );
+        const progressEvents = events.filter(
+          (event) => event.type === "update_published" && event.payload?.type === "progress",
+        );
+
+        assert.equal(
+          result.state.status,
+          "completed",
+          `report phase status was ${result.state.status}: ${tail(JSON.stringify(result.state.steps))}`,
+        );
+        assert.equal(result.state.steps.at(-1)?.outcome, "ok");
+        assert.equal(
+          output?.state,
+          "completed",
+          `unexpected worker report: ${JSON.stringify(output)}`,
+        );
+        assert.equal(
+          output?.message,
+          "live report ok",
+          "the accepted report message did not round-trip",
+        );
+        assert.deepEqual(output?.data, { checked: ["spawn", "progress", "report"] });
+        assert.ok(
+          types.includes("co_agent_launch_requested"),
+          "no durable launch intent was recorded",
+        );
+        assert.ok(types.includes("co_agent_report"), "no durable report was recorded");
+        assert.ok(
+          types.includes("co_agent_closed"),
+          "the worker was not closed after the accepted report",
+        );
+        assert.ok(progressUpdates.length >= 1, "no progress update was projected");
+        assert.ok(progressEvents.length >= 1, "no progress update trace event was observed");
+        assert.equal(
+          store.findCoAgentAttempt(runId, "work"),
+          undefined,
+          "the attempt row stayed open",
+        );
+        const workers = workersOf(store, runId);
+        assert.ok(workers.length >= 1, "no worker was recorded in the durable trace");
+        await assertNoLiveWorkers(client, "report", workers);
+        return { phase: "report", runId, worker: output?.worker, progress: progressUpdates.length };
+      }),
+    );
+
+    // ---------------------------------------------------------------- phase 2
+    stories.push(
+      await runPhase("idle without report: bounded reminder then failure", async () => {
+        const runId = "co-agent-live-reminder";
+        const store = new WorkflowRunStore(path.join(root, "reminder.db"));
+        const engine = new WorkflowEngine(engineOptions(store));
+
+        const result = await engine.run(workflows.reminder, {}, { runId });
+        const step = result.state.steps.at(-1);
+        const types = traceTypes(store, runId);
+        const reminders = types.filter((type) => type === "co_agent_report_reminder").length;
+
+        assert.equal(
+          result.state.status,
+          "failed",
+          `expected a failed run, got ${result.state.status}`,
+        );
+        assert.match(
+          String(step?.error),
+          /stopped without a final report/,
+          `missing-report failure text was not used: ${String(step?.error)}`,
+        );
+        assert.match(
+          String(step?.error),
+          /1 reminder sent/,
+          "the bounded reminder count is not reported",
+        );
+        assert.equal(reminders, 1, `expected one durable reminder trace event, saw ${reminders}`);
+        assert.equal(
+          store.findCoAgentAttempt(runId, "work"),
+          undefined,
+          "the attempt row stayed open",
+        );
+        await assertNoLiveWorkers(client, "reminder", workersOf(store, runId));
+        return { phase: "reminder", runId, reminders };
+      }),
+    );
+
+    // ---------------------------------------------------------------- phase 3
+    stories.push(
+      await runPhase("cancellation cleanup", async () => {
+        const runId = "co-agent-live-cancel";
+        const store = new WorkflowRunStore(path.join(root, "cancel.db"));
+        let cancelTimer;
+        let engine;
+        engine = new WorkflowEngine(
+          engineOptions(store, {
+            onEvent: (event) => {
+              if (event.type === "node_started") {
+                // Cancel once the live worker exists and has started its turn.
+                cancelTimer = watchForLaunch(store, runId, () => engine.cancel());
+              }
+            },
+          }),
+        );
+
+        const result = await engine.run(workflows.cancel, {}, { runId });
+        clearTimeout(cancelTimer);
+        const types = traceTypes(store, runId);
+
+        assert.equal(
+          result.state.status,
+          "cancelled",
+          `expected a cancelled run, got ${result.state.status}`,
+        );
+        assert.ok(types.includes("co_agent_closed"), "the cancelled worker was not closed durably");
+        assert.equal(
+          store.findCoAgentAttempt(runId, "work"),
+          undefined,
+          "the attempt row stayed open",
+        );
+        await assertNoLiveWorkers(client, "cancel", workersOf(store, runId));
+        return { phase: "cancel", runId };
+      }),
+    );
+
+    // ---------------------------------------------------------------- phase 4
+    stories.push(
+      await runPhase("runner park then resume", async () => {
+        const runId = "co-agent-live-resume";
+        const store = new WorkflowRunStore(path.join(root, "resume.db"));
+        let parkTimer;
+        let parked;
+        parked = new WorkflowEngine(
+          engineOptions(runId, {
+            store,
+            onEvent: (event) => {
+              if (event.type === "co_agent_launched") {
+                // Park once the worker is live and past its first tool call.
+                parkTimer = setTimeout(() => parked.park(), 4_000);
+              }
+            },
+          }),
+        );
+
+        const interrupted = await parked.run(workflows.resume, {}, { runId });
+        clearTimeout(parkTimer);
+        assert.equal(
+          interrupted.state.status,
+          "running",
+          `a parked run must stay resumable, got ${interrupted.state.status}`,
+        );
+        assert.equal(
+          store.findCoAgentAttempt(runId, "work"),
+          undefined,
+          "park did not close the interrupted attempt",
+        );
+        await assertNoLiveWorkers(client, "park", workersOf(store, runId));
+
+        const resumed = new WorkflowEngine(engineOptions(store));
+        const result = await resumed.resumeRun(workflows.resume, runId);
+        const launches = traceTypes(store, runId).filter(
+          (type) => type === "co_agent_launch_requested",
+        ).length;
+
+        assert.equal(
+          result.state.status,
+          "completed",
+          `resumed run status was ${result.state.status}`,
+        );
+        assert.equal(launches, 2, `expected one launch per attempt, saw ${launches}`);
+        assert.deepEqual(result.state.outputs.work?.data, { resumed: true });
+        await assertNoLiveWorkers(client, "resume", workersOf(store, runId));
+        store.close();
+        return { phase: "resume", runId, launches };
+      }),
+    );
+
+    stage(`ALL PHASES PASSED model=${options.model} backend=${backend}`);
+    for (const story of stories) stage(`  ${story.phase}: ${JSON.stringify(story)}`);
+  } finally {
+    // Best effort: never leave a terminal this run spawned behind.
+    for (const backendId of spawned) {
+      try {
+        const closed = await client.close(backendId);
+        if (!closed.ok)
+          stage(`cleanup: terminal ${backendId} could not be closed: ${closed.error}`);
+      } catch (error) {
+        stage(`cleanup: terminal ${backendId} close threw: ${String(error)}`);
+      }
+    }
+    if (options.keep) stage(`kept ${root}`);
+    else {
+      try {
+        await removeTempRoot(root);
+      } catch (error) {
+        stage(`cleanup: temp root ${root} was not removed: ${String(error)}`);
+      }
+    }
+  }
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
+    process.stderr.write(`[live-co-agent] FAILED: ${message}\n`);
+    process.exitCode = 1;
+  });
+}
