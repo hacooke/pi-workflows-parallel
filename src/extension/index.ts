@@ -5,11 +5,12 @@ import { BUILTIN_WORKFLOW_METADATA } from "../builtins/metadata.js";
 import { verifyTelegramTokenFile, writeDecisionChannelProfile } from "../channels/config.js";
 import { WorkflowClient } from "../client/client.js";
 import type { ClientResponse } from "../client/protocol.js";
-import type {
-  ClientInteractiveRequest,
-  WorkflowRunQueueView,
-  WorkflowSessionMessage,
-  WorkflowSessionView,
+import {
+  isWorkflowSessionView,
+  type ClientInteractiveRequest,
+  type WorkflowRunQueueView,
+  type WorkflowSessionMessage,
+  type WorkflowSessionView,
 } from "../client/view.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
 import type { WorkflowMessageContent } from "../state/workflow-messages.js";
@@ -1575,21 +1576,6 @@ function subscriptionFailure(payload: unknown): { reasonCode: string | null; mes
     reasonCode: typeof reasonCode === "string" ? reasonCode : null,
     message: message === undefined ? `${reason}.` : `${reason}: ${message.slice(0, 300)}`,
   };
-}
-
-function isWorkflowSessionView(value: unknown): value is WorkflowSessionView {
-  return (
-    isRecord(value) &&
-    value.schema === "pi-workflows.session-view.v1" &&
-    typeof value.sessionId === "string" &&
-    (value.interaction === null || isRecord(value.interaction)) &&
-    (value.workflowMessage === null || isRecord(value.workflowMessage)) &&
-    (value.openWorkflowTurn === null || isRecord(value.openWorkflowTurn)) &&
-    (value.run === null || isRecord(value.run)) &&
-    (value.coordinatorEpoch === null || typeof value.coordinatorEpoch === "string") &&
-    typeof value.coordinatorActive === "boolean" &&
-    typeof value.branchReportRequired === "boolean"
-  );
 }
 
 function parseInteractiveRequest(value: unknown): ClientInteractiveRequest | undefined {

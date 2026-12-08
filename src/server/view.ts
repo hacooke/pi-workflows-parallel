@@ -10,6 +10,7 @@ import {
   SESSION_MESSAGE_SCHEMA,
   SESSION_RUN_VIEW_SCHEMA,
   SESSION_VIEW_SCHEMA,
+  sessionCurrentRunId,
   type ClientInteractiveRequest,
   type WorkflowDisplay,
   type WorkflowDisplayStatus,
@@ -409,6 +410,7 @@ export class ServerViewStore {
       const retainedRunId =
         activeQueue === undefined ? this.retainedTerminalRunIdForView(sessionId) : undefined;
       const runId = activeQueue?.runId ?? retainedRunId;
+      const runFacts = this.sessionRunFacts(sessionId);
       // Selection is one metadata read. The key must name the exact message,
       // because a status or entry change can land in the same millisecond as the
       // write that made it current, and then the aggregate facts stay equal. The
@@ -418,6 +420,9 @@ export class ServerViewStore {
       const version = [
         runId ?? "-",
         runId === undefined ? "-" : this.runVersion(runId),
+        [runFacts.activeRunCount, runFacts.pendingRunCount, runFacts.activeRunIds[0] ?? "-"].join(
+          ":",
+        ),
         this.pendingSessionRevision(sessionId),
         this.sessionMessageRevision(sessionId),
         selected === undefined
@@ -439,11 +444,33 @@ export class ServerViewStore {
       const message =
         selected === undefined ? undefined : this.workflowMessages.materialize(selected);
       const openTurn = this.workflowMessages.openTurnsForSession(sessionId)[0];
+      const interaction = this.currentInteraction(sessionId);
+      const run = runId === undefined ? null : this.sessionRun(runId, nodeCursor);
+      // One frame carries one run for now: the run that owns the session
+      // reservation, or else the retained terminal run. That is also the run at
+      // the head of the documented precedence while a session holds one run, and
+      // the counts below already report how many other active runs it holds once
+      // the queue allows more than one. Widening `runs` to every active run, and
+      // resolving the precedence across them, is the multi-run projection change.
+      const runs = run === null ? [] : [run];
       const view: WorkflowSessionView = {
         schema: SESSION_VIEW_SCHEMA,
         sessionId,
-        run: runId === undefined ? null : this.sessionRun(runId, nodeCursor),
-        interaction: this.currentInteraction(sessionId),
+        runs,
+        currentRunId: sessionCurrentRunId(
+          {
+            openTurnRunId: openTurn?.runId ?? null,
+            workflowMessageRunId: message?.runId ?? null,
+            interactionRunId: interaction?.runId ?? null,
+            activeRunIds: runFacts.activeRunIds,
+            retainedRunId: retainedRunId ?? null,
+          },
+          runs.map((entry) => entry.runId),
+        ),
+        activeRunCount: runFacts.activeRunCount,
+        pendingRunCount: runFacts.pendingRunCount,
+        run,
+        interaction,
         workflowMessage:
           message === undefined
             ? null
@@ -456,6 +483,38 @@ export class ServerViewStore {
       rememberCacheEntry(this.sessionCache, sessionId, { version, view });
       return view;
     });
+  }
+
+  /**
+   * Indexed facts about the session's active runs: their ids newest first, how
+   * many there are, and how many have not started their first attempt yet. The
+   * counts reach the session view as facts of their own, so one frame that
+   * carries a single run still reports how many other runs the session holds.
+   */
+  private sessionRunFacts(sessionId: string): {
+    activeRunIds: string[];
+    activeRunCount: number;
+    pendingRunCount: number;
+  } {
+    const rows = this.state.connection
+      .prepare(
+        `SELECT b.run_id AS runId, q.status AS status
+         FROM run_queue q JOIN run_bindings b ON b.run_id = q.run_id
+         WHERE b.origin_session_id = ? AND b.execution_mode = 'interactive'
+           AND q.status NOT IN ('done', 'failed', 'cancelled')
+         ORDER BY q.created_at DESC, q.run_id DESC`,
+      )
+      .all(sessionId)
+      .filter(
+        (row): row is { runId: string; status: string } =>
+          isObjectRecord(row) && typeof row.runId === "string" && typeof row.status === "string",
+      );
+    return {
+      activeRunIds: rows.map((row) => row.runId),
+      activeRunCount: rows.length,
+      pendingRunCount: rows.filter((row) => row.status === "queued" || row.status === "starting")
+        .length,
+    };
   }
 
   /** The one workflow message Pi must inspect, add, finish, or confirm next. */

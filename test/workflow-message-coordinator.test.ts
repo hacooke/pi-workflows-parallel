@@ -104,6 +104,10 @@ function view(message: WorkflowMessage): WorkflowSessionView {
   return {
     schema: "pi-workflows.session-view.v1",
     sessionId: "session-1",
+    runs: [],
+    currentRunId: null,
+    activeRunCount: 0,
+    pendingRunCount: 0,
     run: null,
     interaction: null,
     workflowMessage: sessionMessage(message),

@@ -263,10 +263,84 @@ export type WorkflowSessionMessage = {
   deliveryCancelled: boolean;
 };
 
+/**
+ * The facts that decide which of a session's runs the session view marks
+ * current, most authoritative first:
+ *
+ * 1. the run taking the one open model turn;
+ * 2. the run of the current workflow message;
+ * 3. the run of the current interactive request;
+ * 4. the newest active run;
+ * 5. the retained terminal run, while the session view keeps one.
+ *
+ * A session holds at most one open turn, one current workflow message, and one
+ * current interactive request, so each step names one run. An idle session with
+ * no active run keeps the retained terminal run so the widget can still show the
+ * result it just delivered.
+ */
+export type SessionRunPrecedenceFacts = {
+  /** Run whose model turn is still open, when one is. */
+  openTurnRunId: string | null;
+  /** Run of the current workflow message, when one is. */
+  workflowMessageRunId: string | null;
+  /** Run of the current interactive request, when one is. */
+  interactionRunId: string | null;
+  /** Active runs of the session, newest first. */
+  activeRunIds: readonly string[];
+  /** Retained terminal run the view keeps after the session's last run ended. */
+  retainedRunId: string | null;
+};
+
+/**
+ * The run a session view marks current, chosen from the runs the frame actually
+ * carries: the precedence winner above that appears in `carriedRunIds`, else the
+ * newest carried run. A frame that carries no run has no current run.
+ */
+export function sessionCurrentRunId(
+  facts: SessionRunPrecedenceFacts,
+  carriedRunIds: readonly string[],
+): string | null {
+  if (carriedRunIds.length === 0) return null;
+  const carried = new Set(carriedRunIds);
+  const candidates = [
+    facts.openTurnRunId,
+    facts.workflowMessageRunId,
+    facts.interactionRunId,
+    ...facts.activeRunIds,
+    facts.retainedRunId,
+  ];
+  for (const candidate of candidates) {
+    if (candidate !== null && carried.has(candidate)) return candidate;
+  }
+  return carriedRunIds[0] ?? null;
+}
+
 export type WorkflowSessionView = {
   schema: typeof SESSION_VIEW_SCHEMA;
   sessionId: string;
-  /** The current session-owned run, bounded. */
+  /**
+   * Every run this frame carries, newest active run first, with the current run
+   * and the retained terminal run included. A frame that carries fewer runs than
+   * the session holds still reports the complete active count in
+   * `activeRunCount`.
+   */
+  runs: WorkflowSessionRunView[];
+  /**
+   * The run the session view marks current. It is `null` when the frame carries
+   * no run, and otherwise names exactly one entry of `runs`. The precedence is
+   * the one documented on `SessionRunPrecedenceFacts`: open turn, current
+   * workflow message, current interaction, newest active run, retained run.
+   */
+  currentRunId: string | null;
+  /** Runs of this session that are still active: queued, starting, running, or parked. */
+  activeRunCount: number;
+  /** Active runs that have not started their first attempt yet. */
+  pendingRunCount: number;
+  /**
+   * The current run view, bounded. It is the same projection as the `runs` entry
+   * `currentRunId` names, and `null` when the session holds no run. Readers that
+   * only need the run Pi acts on keep using this field.
+   */
   run: WorkflowSessionRunView | null;
   /** The one interactive request Pi must answer, when one exists. */
   interaction: ClientInteractiveRequest | null;
@@ -278,6 +352,47 @@ export type WorkflowSessionView = {
   coordinatorActive: boolean;
   branchReportRequired: boolean;
 };
+
+/**
+ * Accept one `pi-workflows.session-view.v1` frame. A frame whose current run is
+ * not one of the runs it carries, or that carries a run without naming its
+ * current one, is rejected instead of trusted: the extension resolves
+ * run-scoped commands through `currentRunId`.
+ */
+export function isWorkflowSessionView(value: unknown): value is WorkflowSessionView {
+  if (!isRecord(value)) return false;
+  if (value.schema !== SESSION_VIEW_SCHEMA || typeof value.sessionId !== "string") return false;
+  if (value.run !== null && !isRecord(value.run)) return false;
+  if (value.interaction !== null && !isRecord(value.interaction)) return false;
+  if (value.workflowMessage !== null && !isRecord(value.workflowMessage)) return false;
+  if (value.openWorkflowTurn !== null && !isRecord(value.openWorkflowTurn)) return false;
+  if (value.coordinatorEpoch !== null && typeof value.coordinatorEpoch !== "string") return false;
+  if (typeof value.coordinatorActive !== "boolean") return false;
+  if (typeof value.branchReportRequired !== "boolean") return false;
+  if (!Array.isArray(value.runs) || !value.runs.every(isSessionRunEntry)) return false;
+  if (!isCount(value.activeRunCount) || !isCount(value.pendingRunCount)) return false;
+  // A frame that carries a run always names its current run, and that name
+  // resolves to one of the run entries.
+  if (value.currentRunId === null) return value.runs.length === 0;
+  return (
+    typeof value.currentRunId === "string" &&
+    value.runs.some((run: { runId: string }) => run.runId === value.currentRunId)
+  );
+}
+
+function isSessionRunEntry(value: unknown): value is { runId: string } {
+  return (
+    isRecord(value) && typeof value.runId === "string" && value.schema === SESSION_RUN_VIEW_SCHEMA
+  );
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 export type WorkflowBranchReport = {
   targetSessionId: string;

@@ -1027,6 +1027,12 @@ describe("current session state", () => {
     expect(session.workflowMessage?.workflowMessageId).toBe(pending.workflowMessageId);
     expect(session.workflowMessage?.kind).toBe("step");
     expect(session.openWorkflowTurn).toBeNull();
+    // The run frame is one entry in `runs` while the session holds one run, and
+    // the current run is that entry.
+    expect(session.runs.map((run) => run.runId)).toEqual([session.run?.runId]);
+    expect(session.currentRunId).toBe(session.run?.runId);
+    expect(session.activeRunCount).toBe(1);
+    expect(session.pendingRunCount).toBe(0);
     expect(ids).toHaveLength(24);
     const encoded = encodeProtocolLine({
       schema: CLIENT_PROTOCOL_SCHEMA,
@@ -3375,6 +3381,13 @@ describe("current session state", () => {
       )
       .run(Date.now());
     expect(views.session("session-view").run).toBeNull();
+    // A session that holds no run carries no run view and no current run.
+    expect(views.session("session-view")).toMatchObject({
+      runs: [],
+      currentRunId: null,
+      activeRunCount: 0,
+      pendingRunCount: 0,
+    });
 
     const completeFailureReason = `worker failed after cleanup: ${"diagnostic ".repeat(40)}`;
     const errorHash = state.putText(completeFailureReason);
