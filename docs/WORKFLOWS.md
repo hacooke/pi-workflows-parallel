@@ -3,7 +3,8 @@
 This document is the authoring reference for pi-workflows definitions. It
 covers the file format, every node type, edge routing, the step contract the
 model sees, and how runs behave at runtime. For durable state, see
-[SQLITE_STATE.md](SQLITE_STATE.md).
+[SQLITE_STATE.md](SQLITE_STATE.md); for co-agent workers, see
+[CO_AGENT.md](CO_AGENT.md).
 
 ## Starting and resuming runs
 
@@ -12,10 +13,14 @@ step contract before submitting an agent result. Report worktree creation or
 implementation progress only after the corresponding recorded steps succeed.
 The status view distinguishes unconfirmed step delivery, active agent work,
 required results, and a durable pause. Waiting uses a different glyph from pause.
-A Pi session holds at most one active interactive run. A start call for a
-session whose reservation is taken fails with the identity of the active run;
-wait for that run, inspect it, or cancel it first. A headless run does not take
-the session reservation, so it can run beside an interactive run.
+A Pi session can hold several active interactive runs at once. Each start call
+creates its own run and session reservation; no per-session limit exists, and a
+start call never fails because another run of the same session is active. The
+session still takes one model turn at a time, so steps of different runs
+interleave turn by turn. See [Several runs in one Pi
+session](#several-runs-in-one-pi-session) for selection, ordering, and fairness.
+A headless run does not take part in the origin session's turns, so it can run
+beside an interactive run.
 
 Resume uses the run's original source and graph, including ordinary workflows
 without included workflows. Source and graph checks run before any durable
@@ -37,7 +42,9 @@ Files are discovered by suffix (`.workflow.ts`, `.workflow.js`, `.workflow.mts`,
 3. Workflows built into Pi Workflows
 
 Pi Workflows includes built-in `plain-summary`, `autoplan`, `autodoc`,
-`autoimplement`, `plan-approval`, `sanity-check`, and `monitor` workflows. `autoplan` is the current name for the
+`autoimplement`, `plan-approval`, `sanity-check`, `monitor`,
+`co-agent-minimal`, and the non-discoverable `co-agent-reviewed` workflows.
+`autoplan` is the current name for the
 planning workflow that was first released as `autodevise`; the old command and
 export are not retained. A project or global file named `monitor.workflow.ts`
 replaces the built-in monitor. Each built-in has a stable reference such as
@@ -56,11 +63,11 @@ identity checks for project and global workflows.
 The workflow's command name is the file stem, so `.pi/workflows/triage.workflow.ts`
 runs as `/workflow triage`. A direct path also works: `/workflow ./somewhere/x.workflow.ts`.
 Files are loaded with [jiti](https://github.com/unjs/jiti), so plain TypeScript
-works without a build step, and `import ... from "@osolmaz/pi-workflows"` resolves to
+works without a build step, and `import ... from "@hacooke/pi-workflows-parallel"` resolves to
 the engine that loaded the file.
 
 ```typescript
-import { agent, compute, defineWorkflow } from "@osolmaz/pi-workflows";
+import { agent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "example",
@@ -80,19 +87,19 @@ export default defineWorkflow({
 
 Top-level fields:
 
-| Field        | Type                      | Notes                                                                                                                                                  |
-| ------------ | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `name`       | `string`                  | Required. Used in run ids and the step contract. `answer`, `cancel`, `list`, `pause`, `resume`, and `status` are reserved for `/workflow` subcommands. |
-| `source`     | `string`                  | Optional `import.meta.url` for exact provenance when another TypeScript workflow imports this definition directly.                                     |
-| `contractId` | `string`                  | Optional stable input-and-exit contract identity. Dynamic overrides must match it.                                                                     |
-| `input`      | `function`                | Optional runtime input normalizer and validator. Its return type is the workflow input type.                                                           |
-| `title`      | `string` or function      | Optional run title, resolved once at start from `{ input, workflowName }`. Async resolution is bounded (30s) and cancellable.                          |
-| `startAt`    | `string`                  | Required. Id of the first node.                                                                                                                        |
-| `nodes`      | `Record<string, node>`    | Required, non-empty. Node ids must match `[A-Za-z_][A-Za-z0-9_-]*`.                                                                                    |
-| `includes`   | `Record<string, include>` | Optional imported or dynamically resolved child workflows.                                                                                             |
-| `exits`      | `Record<string, exit>`    | Optional named successful terminal nodes used when another workflow includes this workflow.                                                            |
-| `edges`      | `WorkflowEdge[]`          | Required. See routing below.                                                                                                                           |
-| `maxSteps`   | `number`                  | Optional loop bound, default 100. The run fails when exceeded.                                                                                         |
+| Field        | Type                      | Notes                                                                                                                                                                                                                               |
+| ------------ | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`       | `string`                  | Required. Used in run ids and the step contract. `answer`, `cancel`, `list`, `pause`, `resume`, and `status` are reserved for `/workflow` subcommands.                                                                              |
+| `source`     | `string`                  | Optional `import.meta.url` for exact provenance when another TypeScript workflow imports this definition directly.                                                                                                                  |
+| `contractId` | `string`                  | Optional stable input-and-exit contract identity. Dynamic overrides must match it.                                                                                                                                                  |
+| `input`      | `function`                | Optional runtime input normalizer and validator. Its return type is the workflow input type. It runs twice when the launch carries input (resolver prevalidation, then engine normalization), so it must be pure and deterministic. |
+| `title`      | `string` or function      | Optional run title, resolved once at start from `{ input, workflowName }`. Async resolution is bounded (30s) and cancellable.                                                                                                       |
+| `startAt`    | `string`                  | Required. Id of the first node.                                                                                                                                                                                                     |
+| `nodes`      | `Record<string, node>`    | Required, non-empty. Node ids must match `[A-Za-z_][A-Za-z0-9_-]*`.                                                                                                                                                                 |
+| `includes`   | `Record<string, include>` | Optional imported or dynamically resolved child workflows.                                                                                                                                                                          |
+| `exits`      | `Record<string, exit>`    | Optional named successful terminal nodes used when another workflow includes this workflow.                                                                                                                                         |
+| `edges`      | `WorkflowEdge[]`          | Required. See routing below.                                                                                                                                                                                                        |
+| `maxSteps`   | `number`                  | Optional loop bound, default 100. The run fails when exceeded.                                                                                                                                                                      |
 
 `defineWorkflow` validates the shape eagerly (node ids, edge shapes, function
 fields) and validates the graph (unknown targets, duplicate outgoing edges,
@@ -352,7 +359,7 @@ Use `idempotentEffect(type)` only when the operation has a stable external
 idempotency key or a read-back check that makes another attempt safe:
 
 ```typescript
-import { action, idempotentEffect } from "@osolmaz/pi-workflows";
+import { action, idempotentEffect } from "@hacooke/pi-workflows-parallel";
 
 action({
   effect: idempotentEffect("preview.deploy"),
@@ -506,6 +513,64 @@ a missing case a compile-time error:
 decisionEdge({ from: "compare", choices, cases: { y: "implement", n: "reconcile" } });
 ```
 
+### co-agent
+
+A `co-agent` node runs a separate Pi worker in its own project directory and
+completes only on a terminal report from that worker. It is not an origin
+conversation step, and process exit or an idle terminal is not success. The
+worker reports through the child `workflow_status` tool over the `pi-co-agent`
+durable inbox; the workflow runtime never runs `hc`, `herdr`, `tmux`, or another
+backend command.
+
+```typescript
+import { coAgent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
+
+export default defineWorkflow({
+  name: "fix-one-file",
+  startAt: "work",
+  nodes: {
+    work: coAgent({
+      role: "fixer",
+      prompt: ({ input }) => `Fix the reported defect: ${(input as { task: string }).task}`,
+      projectCwd: "/absolute/path/to/existing/worktree",
+      skills: ["sanity-check"],
+      allowedTools: ["read", "write", "edit", "bash"],
+      workerRetention: "on-failure",
+    }),
+    finish: compute({ run: ({ outputs }) => outputs.work }),
+  },
+  edges: [{ from: "work", to: "finish" }],
+});
+```
+
+Node timeout, cancellation, and parking wait for the worker's interrupt and
+close before the run goes terminal, under `coAgentAbortCleanupGraceMs`
+(60 seconds by default). An expired grace records `co_agent_cleanup_incomplete`
+rather than claiming a close that did not happen.
+
+The worker always receives `workflow_status`, `message_co_agent_parent`, and
+`drain_inbox` on top of `allowedTools`. `validate` checks a `completed` report's
+`data` before it becomes node output. `onMissingReport` defaults to `remind`
+with at most two reminders; `fail` stops immediately. `workerRetention`
+defaults to `never`, and `recovery` defaults to `manual`. The node never creates
+a worktree, and `projectCwd` must already exist.
+
+A parked run resumes its interrupted co-agent node as a fresh attempt once that
+attempt's row was closed without a report, and adopts the worker or replays the
+accepted report when the row still owns one.
+
+An operator can inspect retained, ambiguous, and closed attempts with
+`pi-workflows co-agent list [runId]`, and mark one row closed with
+`pi-workflows co-agent close <runId> <nodeId> [attemptId]`. The close writes
+only the durable row and then purges the finished run's participant inbox in the
+operator client when no open row is left; it never kills, interrupts, or adopts a
+worker, and it refuses a running attempt or a claimed run. There is still no
+operator adopt or retry command, no remote worker target, and no exit-based
+completion. See
+[docs/CO_AGENT.md](CO_AGENT.md) for the node fields, report schema, completion
+and reminder rules, recovery and ambiguity behaviour, retention, durable state,
+viewer projection, and the exact close limits.
+
 ## Edges and routing
 
 Each node has at most one outgoing edge. A plain edge is unconditional:
@@ -580,8 +645,8 @@ The model sees one `workflow` tool. Its `action` field supports:
 
 - `list` for discovered workflow names and sources;
 - `start` with a workflow name or path and structured input;
-- `status` for the active run or a supplied run ID;
-- `pause` and `resume` for the active session run;
+- `status` for every run of the session or a supplied run ID;
+- `pause` and `resume` for the selected or current run, or a supplied run ID;
 - `cancel` for the active run or a supplied run ID;
 - `answer` with an exact checkpoint `requestId` and input;
 - `update` with an exact agent `requestId` and a non-completing update;
@@ -612,8 +677,8 @@ The extension remembers the window the user scrolled to, so a
 subscription it has to arm again after a connection loss returns that window
 instead of the default one. `Shift+Up` and
 `Shift+Down` scroll the widget by default; see
-[Widget scroll shortcuts](#widget-scroll-shortcuts) to remap or remove them. A
-sent step message is open only while its
+[Widget scroll shortcuts](#widget-scroll-shortcuts) to remap or remove them.
+A sent step message is open only while its
 interaction is pending and its run is not paused. Because public `agent_start`
 has no message payload, any model turn that starts in that state is workflow
 work. If Escape ends that turn with Pi's public `aborted` stop reason, one
@@ -621,6 +686,44 @@ turn-end report atomically sets the run pause and cancels the interaction's
 pending step messages. A turn that starts while the run is paused does not bind
 to the workflow. The paused run does not accept updates, submissions, or
 decision answers until `resume`.
+
+### Several runs in one Pi session
+
+One Pi session can own several runs. The session view carries the runs it
+knows plus the run the server marks current, and the extension shows one run at
+a time: the current run, or the run the user selected. A session that carries
+more than one run adds the active-run count to the widget header and one compact
+selector line listing each run and its state; a single run keeps the previous
+layout. `/workflow status` lists every run of the session with its state, pause
+fact, and waiting node, and `/workflow select <run-id>` chooses the run the
+widget shows. `/workflow select` follows the current run again. `pause`,
+`resume`, `cancel`, and `status` accept a run id; without one they act on the
+selected or current run, and a command that names no run while the session
+carries several says which run it used so the user can target another one. A
+selection survives snapshot refreshes and is dropped only when the frame no
+longer carries that run, which then falls back to the run the server marks
+current. Message cards and terminal messages still arrive one at a time: the
+server names one current workflow message per session, and the extension
+delivers only that message, never one run's message for another run.
+
+The server picks the current run by fixed precedence: the run taking the one
+open model turn, then the run of the current workflow message, then the run of
+the current interactive request, then the newest active run, then the retained
+terminal run. The frame carries every active run plus any run a precedence step
+names, even after that run ended, so the current run is always one of the
+carried entries. Message order spans every run of the session: the one open
+model turn first, then the oldest eligible pending message. A terminal result,
+decision, or follow-up waits only for messages that are older or more
+authoritative, never for another run to finish. Each run keeps its own
+pause, resume, cancel, status, and message history; pausing, resuming, or
+cancelling one run never changes another run of the session.
+
+This is an in-place alpha schema change. The single-active-session unique index
+on `run_queue` is gone, replaced by a non-unique `(origin_session_id,
+created_at DESC)` index. A database written by an earlier alpha build fails
+with the standard backup-and-reset instruction and remains untouched; there is
+no migration, compatibility reader, or dual path. See
+[SQLITE_STATE.md](SQLITE_STATE.md).
 
 `status` reports the durable queue projection. A server command succeeds only
 after its transaction commits. The protocol stores request fingerprints and
@@ -845,14 +948,35 @@ workflow aborts the timer process immediately. If the owning Pi process or
 standalone server stops during the wait, normal parking rules abort the shell node
 and resume later by running that wait again from the beginning.
 
-A monitor uses the session's single active workflow slot. It does not provide
+A monitor is one interactive run among the session's runs. It does not provide
 cron syntax, calendar scheduling, OS notifications, or a background service.
+
+### Built-in co-agent examples
+
+The built-in `co-agent-minimal` workflow starts one worker on one task in the
+workflow's project directory, waits for a terminal report, and returns the
+reported state, message, and optional data. It passes no skill to the worker
+and uses the default worker tools plus the required comms tools. Start it with
+one `task` input.
+
+The built-in `co-agent-reviewed` workflow is a reference example, not an
+operator workflow. It is non-discoverable, so `workflow list` and ordinary name
+resolution skip it; start it by the exact ref `builtin:co-agent-reviewed`. It
+validates a findings array, uses `onMissingReport: "fail"`, grants only
+`read` and `bash`, and routes a failed or timed-out worker to an explicit
+failure node.
+
+Both examples require the co-agent node runtime and a configured co-agent
+backend. See [docs/CO_AGENT.md](CO_AGENT.md) for the contract and the current
+packaging and operator limits.
 
 ## Runner capacity
 
 Workflow runs and resource-manager reconciles share one workflow server scheduler. Start, restart, resume, result validation, and timeout recovery all wait for the same runner capacity. The default is four execution runners; set `PI_WORKFLOWS_MAX_RUNNERS` before starting the workflow server to change it. Waiting and paused requests keep their durable identity without occupying a runner. A submitted candidate stays durable until a runner can validate it. Cancellation does not wait for capacity.
 
-One unfinished interactive run reserves its origin Pi session, including while waiting or paused. Independent headless work does not reserve that session.
+Every interactive run holds its own origin-session reservation while it is queued, starting, running, waiting, or parked, and a session may hold several such reservations at once. Runner capacity is global to the one workflow server: starts, restarts, resumes, result validation, and timeout recovery of every session compete for the same `PI_WORKFLOWS_MAX_RUNNERS` execution slots. A queued, waiting, or paused run keeps its durable row without occupying a runner. Raise `PI_WORKFLOWS_MAX_RUNNERS` before starting the server when several runs should execute at the same time.
+
+A co-agent worker is a separate Pi process that does not share the origin conversation, model history, or tool state. It takes no origin model turn, so a co-agent-heavy run does not block the session's other runs while its worker thinks. The run's own runner still holds one execution slot while it waits for the worker report, so give the server at least one slot per concurrently working co-agent run. Several co-agent-heavy workflows can then run from one session while origin model turns stay serialized: the session delivers one workflow message and takes one model turn at a time across every run, so agent steps and terminal results of different runs interleave turn by turn instead of running in parallel.
 
 ## The step contract
 
@@ -1091,7 +1215,7 @@ production extension does not use this as a selectable embedded runtime; it
 always sends runs to the global server.
 
 ```typescript
-import { WorkflowEngine, type AgentStepExecutor } from "@osolmaz/pi-workflows";
+import { WorkflowEngine, type AgentStepExecutor } from "@hacooke/pi-workflows-parallel";
 
 const executor: AgentStepExecutor = {
   async runAgentStep(request) {

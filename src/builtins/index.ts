@@ -19,6 +19,24 @@ export {
 } from "./autoimplement.workflow.js";
 export type { AutoimplementConcurrency } from "./autoimplement-command-batches.js";
 export {
+  coAgentMinimalWorkflow,
+  parseCoAgentMinimalInput,
+  parseCoAgentMinimalResult,
+  type CoAgentMinimalInput,
+  type CoAgentMinimalResult,
+} from "./co-agent-minimal.workflow.js";
+export {
+  coAgentReviewedWorkflow,
+  parseCoAgentReviewData,
+  parseCoAgentReviewedInput,
+  parseCoAgentReviewedResult,
+  type CoAgentReviewData,
+  type CoAgentReviewFinding,
+  type CoAgentReviewSeverity,
+  type CoAgentReviewedInput,
+  type CoAgentReviewedResult,
+} from "./co-agent-reviewed.workflow.js";
+export {
   default as monitorWorkflow,
   type MonitorInput,
   type MonitorObservation,

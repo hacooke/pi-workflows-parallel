@@ -30,15 +30,21 @@ describe("packed Herdr plugin synchronization", () => {
     await fs.chmod(herdr, 0o755);
 
     const packageRoots = [
-      path.join(temp, "hoisted install with spaces", "node_modules", "@osolmaz", "pi-workflows"),
+      path.join(
+        temp,
+        "hoisted install with spaces",
+        "node_modules",
+        "@hacooke",
+        "pi-workflows-parallel",
+      ),
       path.join(
         temp,
         "workspace with spaces",
         "packages",
         "wrapper",
         "node_modules",
-        "@osolmaz",
-        "pi-workflows",
+        "@hacooke",
+        "pi-workflows-parallel",
       ),
     ];
 

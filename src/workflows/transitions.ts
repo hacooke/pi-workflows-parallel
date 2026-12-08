@@ -91,6 +91,10 @@ const recordEvents = new Set([
   "agent_session_required",
   "agent_prompt_sent",
   "interaction_resume_prepared",
+  // The engine records that a co-agent teardown outran its cleanup grace. The
+  // event changes no projection: it is the durable evidence that pairs with a
+  // missing `co_agent_closed`.
+  "co_agent_cleanup_incomplete",
 ]);
 
 /** Apply a validated transition to a projection read by the durable owner. */

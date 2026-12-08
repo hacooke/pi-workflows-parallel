@@ -1,4 +1,4 @@
-import { compute, defineWorkflow } from "@osolmaz/pi-workflows";
+import { compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "live-runtime-e2e",

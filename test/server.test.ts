@@ -16,6 +16,7 @@ import {
   type ClientRequest,
   type ClientResponse,
 } from "../src/client/protocol.js";
+import { isWorkflowSessionView, type WorkflowSessionView } from "../src/client/view.js";
 import { readServerLock, serverLockPath } from "../src/server/lock.js";
 import { ServerProcessRegistry } from "../src/server/processes.js";
 import { WorkflowServer } from "../src/server/server.js";
@@ -4197,4 +4198,140 @@ export { default } from ${JSON.stringify(path.resolve("examples/workflows/echo.w
       await server.stop();
     }
   });
+
+  it("serves and arbitrates several interactive runs of one origin session", async () => {
+    const cwd = await makeTempDir("multi-run-project");
+    const databasePath = path.join(await makeTempDir("multi-run-state"), "state.sqlite");
+    const workflowPath = await writeHeadlessAgentWorkflow(cwd);
+    const server = new WorkflowServer({ databasePath, claimPollMs: 10 });
+    const client = new WorkflowClient({ databasePath });
+    const observed = new ServerStateStore(databasePath, { readOnly: true });
+    await server.start();
+    try {
+      const sessionId = "server-test-session";
+      await startRun({ client, cwd, workflowPath, runId: "multi-a", executionMode: "interactive" });
+      await startRun({ client, cwd, workflowPath, runId: "multi-b", executionMode: "interactive" });
+      await waitUntil(() => observed.listPendingInteractions(sessionId).length === 2, 30_000);
+      const authority = await ownSession(client);
+      const readSession = async (): Promise<WorkflowSessionView> => {
+        let view: WorkflowSessionView | undefined;
+        const unsubscribe = await client.watchSession(sessionId, (event) => {
+          if (event.event !== "session_snapshot") return;
+          if (isWorkflowSessionView(event.payload)) view = event.payload;
+        });
+        try {
+          await waitUntil(() => view !== undefined, 10_000);
+        } finally {
+          await unsubscribe();
+        }
+        if (view === undefined) throw new Error("session snapshot missing");
+        return view;
+      };
+      // Both interactive runs of the session are carried, and the current run is
+      // the one whose step message the session selects next.
+      const session = await readSession();
+      expect(session.runs.map((run) => run.runId).sort()).toEqual(["multi-a", "multi-b"]);
+      expect(session.activeRunCount).toBe(2);
+      expect(session.pendingRunCount).toBe(0);
+      const current = session.workflowMessage;
+      if (current === null) throw new Error("current workflow message missing");
+      expect(session.currentRunId).toBe(current.runId);
+      expect(session.run).toEqual(session.runs.find((run) => run.runId === current.runId) ?? null);
+      // Deliver the current message and open its turn through the real server.
+      expect(
+        await reportBranch(client, authority, {
+          workflowMessageId: current.workflowMessageId,
+          piSessionEntryId: `entry-${current.runId}`,
+          isIdle: false,
+        }),
+      ).toMatchObject({ outcome: "accepted" });
+      expect(
+        await client.request({
+          operation: "workflowTurn.report",
+          payload: {
+            ...authority,
+            state: "started",
+            runId: current.runId,
+            workflowMessageId: current.workflowMessageId,
+            workflowTurnId: "multi-turn",
+          },
+        }),
+      ).toMatchObject({
+        outcome: "accepted",
+        receipt: { ownership: "active", turn: { workflowTurnId: "multi-turn" } },
+      });
+      const during = await readSession();
+      expect(during.openWorkflowTurn?.workflowTurnId).toBe("multi-turn");
+      expect(during.currentRunId).toBe(current.runId);
+      // Ending that turn hands the session to the other run's pending step.
+      expect(
+        await client.request({
+          operation: "workflowTurn.report",
+          payload: {
+            ...authority,
+            state: "ended",
+            runId: current.runId,
+            workflowMessageId: current.workflowMessageId,
+            workflowTurnId: "multi-turn",
+            stopReason: "completed",
+            responseSessionEntryId: "multi-response",
+          },
+        }),
+      ).toMatchObject({ outcome: "accepted", receipt: { ownership: "settled" } });
+      const after = await readSession();
+      expect(after.openWorkflowTurn).toBeNull();
+      expect(after.currentRunId).not.toBe(current.runId);
+      expect(after.workflowMessage?.runId).toBe(after.currentRunId);
+      expect(after.runs.map((run) => run.runId)).toContain(current.runId);
+      // A turn start is judged on the message's own run. The step of the first run
+      // stays open, so its start is accepted even while the other run's message is
+      // the session's current one.
+      expect(
+        await client.request({
+          operation: "workflowTurn.report",
+          payload: {
+            ...authority,
+            state: "started",
+            runId: current.runId,
+            workflowMessageId: current.workflowMessageId,
+            workflowTurnId: "multi-turn-again",
+          },
+        }),
+      ).toMatchObject({ outcome: "accepted", receipt: { ownership: "active" } });
+      expect(
+        await client.request({
+          operation: "workflowTurn.report",
+          payload: {
+            ...authority,
+            state: "ended",
+            runId: current.runId,
+            workflowMessageId: current.workflowMessageId,
+            workflowTurnId: "multi-turn-again",
+            stopReason: "completed",
+            responseSessionEntryId: "multi-response-again",
+          },
+        }),
+      ).toMatchObject({ outcome: "accepted", receipt: { ownership: "settled" } });
+      // Cancelling the run that just became current leaves the other run view
+      // intact and keeps exactly one current message.
+      const cancelledRunId = after.currentRunId;
+      if (cancelledRunId === null) throw new Error("current run missing");
+      expect(
+        await client.request({ operation: "run.cancel", runId: cancelledRunId }),
+      ).toMatchObject({ outcome: "accepted" });
+      const cancelled = await readSession();
+      expect(cancelled.runs.some((run) => run.runId === current.runId)).toBe(true);
+      expect(cancelled.currentRunId).not.toBeNull();
+      expect(cancelled.workflowMessage === null ? null : cancelled.workflowMessage.runId).toBe(
+        cancelled.currentRunId,
+      );
+      expect(await client.request({ operation: "state.verify" })).toMatchObject({
+        outcome: "accepted",
+      });
+    } finally {
+      observed.close();
+      await client.close();
+      await server.stop();
+    }
+  }, 120_000);
 });

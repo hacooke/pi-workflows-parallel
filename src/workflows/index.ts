@@ -11,6 +11,7 @@ export {
   assistantMessage,
   action,
   checkpoint,
+  coAgent,
   compute,
   defineWorkflow,
   defineWorkflowRegistry,
@@ -74,6 +75,7 @@ export {
   type WorkflowCompositionMetadata,
 } from "./composition.js";
 export { WorkflowEngine, appendStepContract } from "./engine.js";
+export { DEFAULT_CO_AGENT_REPORT_REMINDERS, MAX_CO_AGENT_REPORT_REMINDERS } from "./schema.js";
 export { CancelledError, TimeoutError } from "./errors.js";
 export {
   extractJsonValue,
@@ -206,6 +208,19 @@ export {
   type ReadWorkflowRunOptions,
   type RunWriteAuthority,
 } from "./store.js";
+export {
+  CO_AGENT_COMMS_TOOLS,
+  CO_AGENT_NON_TERMINAL_REPORT_STATES,
+  CO_AGENT_REPORT_DATA_MAX_BYTES,
+  CO_AGENT_REPORT_MESSAGE_MAX_BYTES,
+  CO_AGENT_REPORT_SCHEMA,
+  CO_AGENT_REPORT_STATES,
+  CO_AGENT_RESULT_SCHEMA,
+  CO_AGENT_TERMINAL_REPORT_STATES,
+  DEFAULT_CO_AGENT_ALLOWED_TOOLS,
+  PI_THINKING_LEVELS,
+  isCoAgentTerminalReportState,
+} from "./types.js";
 export type {
   AcceptedHumanDecision,
   DefaultedHumanDecision,
@@ -222,8 +237,21 @@ export type {
   AgentStepRequest,
   AgentStepSubmission,
   ActionNodeDefinition,
+  AgentThinkingLevel,
   CheckpointNodeDefinition,
   CoAgentNodeDefinition,
+  CoAgentNodeResult,
+  CoAgentMissingReportPolicy,
+  CoAgentNonTerminalReportState,
+  CoAgentProgressReport,
+  CoAgentRecovery,
+  CoAgentReport,
+  CoAgentReportMessageType,
+  CoAgentReportState,
+  CoAgentTerminalReport,
+  CoAgentTerminalReportState,
+  CoAgentThinking,
+  CoAgentWorkerRetention,
   ConversationRange,
   ComputeNodeDefinition,
   FunctionActionNodeDefinition,

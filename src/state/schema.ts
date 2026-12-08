@@ -292,8 +292,10 @@ CREATE TABLE run_queue (
 ) STRICT;
 
 CREATE INDEX run_queue_claim_idx ON run_queue(status, available_at, created_at);
-CREATE UNIQUE INDEX run_queue_active_session_idx ON run_queue(origin_session_id)
-WHERE origin_session_id IS NOT NULL AND status IN ('queued', 'starting', 'running', 'parked');
+
+-- A Pi session may hold several active interactive runs. This index serves the session
+-- reads newest first; it is deliberately not unique.
+CREATE INDEX run_queue_session_idx ON run_queue(origin_session_id, created_at DESC);
 
 CREATE TABLE server_commands (
   request_id TEXT PRIMARY KEY,
@@ -305,7 +307,8 @@ CREATE TABLE server_commands (
     'run.restart', 'run.changeSettings', 'followUp.queue', 'followUp.remove', 'session.record',
     'channel.reload', 'channel.recover',
     'resourceManager.list', 'resourceManager.get', 'resourceManager.apply', 'resourceManager.reconcile', 'resourceManager.delete',
-    'server.status', 'server.stop', 'state.backup', 'state.prune'
+    'server.status', 'server.stop', 'state.backup', 'state.prune',
+    'coAgent.close'
   )),
   idempotency_key TEXT NOT NULL,
   request_fingerprint BLOB NOT NULL CHECK (length(request_fingerprint) = 32),
@@ -390,6 +393,40 @@ CREATE UNIQUE INDEX node_attempts_active_idx ON node_attempts(run_id)
 WHERE status IN ('pending', 'running', 'waiting');
 CREATE INDEX node_attempts_run_idx ON node_attempts(run_id, created_at);
 CREATE INDEX node_attempts_order_idx ON node_attempts(run_id, attempt_number);
+
+CREATE TABLE co_agent_attempts (
+  attempt_id TEXT PRIMARY KEY REFERENCES node_attempts(attempt_id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  node_id TEXT NOT NULL,
+  backend_id TEXT,
+  terminal_name TEXT NOT NULL,
+  inbox_key TEXT,
+  orchestrator_key TEXT NOT NULL,
+  launch_status TEXT NOT NULL CHECK (launch_status IN (
+    'launching', 'launched', 'adopted', 'closed', 'ambiguous'
+  )),
+  error TEXT,
+  report_id TEXT,
+  report_state TEXT CHECK (report_state IS NULL OR report_state IN (
+    'completed', 'failed', 'aborted', 'cancelled'
+  )),
+  report_payload_hash BLOB REFERENCES blobs(blob_hash),
+  reported_at INTEGER,
+  reminder_count INTEGER NOT NULL DEFAULT 0 CHECK (reminder_count >= 0),
+  last_reminder_at INTEGER,
+  spawned_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  CHECK (
+    (report_id IS NULL AND report_state IS NULL
+      AND report_payload_hash IS NULL AND reported_at IS NULL)
+    OR
+    (report_id IS NOT NULL AND report_state IS NOT NULL
+      AND report_payload_hash IS NOT NULL AND reported_at IS NOT NULL)
+  )
+) STRICT;
+
+CREATE INDEX co_agent_attempts_run_node_idx
+  ON co_agent_attempts(run_id, node_id, updated_at DESC);
 -- NULL means not configured; zero is an explicitly unlimited timeout.
 CREATE TABLE attempt_active_intervals (
   attempt_id TEXT NOT NULL REFERENCES node_attempts(attempt_id) ON DELETE CASCADE,

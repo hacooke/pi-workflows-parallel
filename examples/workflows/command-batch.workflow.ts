@@ -5,7 +5,7 @@ import {
   manualEffect,
   runCommandBatch,
   type CommandBatchRequest,
-} from "@osolmaz/pi-workflows";
+} from "@hacooke/pi-workflows-parallel";
 
 type Input = {
   cwd: string;

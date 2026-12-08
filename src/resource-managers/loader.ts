@@ -50,8 +50,8 @@ export async function loadResourceManagerFile(
     interopDefault: true,
     moduleCache: false,
     alias: {
-      "@osolmaz/pi-workflows/resource-managers": RESOURCE_MANAGER_ENTRY,
-      "@osolmaz/pi-workflows": WORKFLOW_ENTRY,
+      "@hacooke/pi-workflows-parallel/resource-managers": RESOURCE_MANAGER_ENTRY,
+      "@hacooke/pi-workflows-parallel": WORKFLOW_ENTRY,
     },
   });
   const loaded = (await jiti.import(absolutePath, { default: true })) as unknown;

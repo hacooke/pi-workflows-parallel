@@ -12,7 +12,11 @@ import {
   parseClientMessage,
 } from "../src/client/protocol.js";
 import type { ClientEvent } from "../src/client/protocol.js";
-import type { WorkflowDisplayStatus, WorkflowSessionView } from "../src/client/view.js";
+import type {
+  WorkflowDisplayStatus,
+  WorkflowSessionRunView,
+  WorkflowSessionView,
+} from "../src/client/view.js";
 import piWorkflows from "../src/extension/index.js";
 import { SessionWorkflowView } from "../src/extension/session-view.js";
 import { WorkflowMessageCoordinator } from "../src/extension/workflow-message-coordinator.js";
@@ -60,16 +64,6 @@ function makePi(options: {
   const shortcuts = new Map<string, (ctx: unknown) => void>();
   const listeners = new Map<string, Array<(event: unknown, ctx: FakeContext) => Promise<void>>>();
   const commands = new Map<string, (args: string, ctx: FakeContext) => Promise<void>>();
-  const tools = new Map<
-    string,
-    (
-      toolCallId: string,
-      params: Record<string, unknown>,
-      signal: AbortSignal,
-      onUpdate: (update: unknown) => void,
-      ctx: FakeContext,
-    ) => Promise<unknown>
-  >();
   let tool:
     | ((
         toolCallId: string,
@@ -115,17 +109,8 @@ function makePi(options: {
     ) {
       commands.set(name, spec.handler);
     },
-    registerTool(spec: {
-      name: string;
-      execute: (
-        toolCallId: string,
-        params: Record<string, unknown>,
-        signal: AbortSignal,
-        onUpdate: (update: unknown) => void,
-        ctx: FakeContext,
-      ) => Promise<unknown>;
-    }) {
-      tools.set(spec.name, spec.execute);
+    registerTool(spec: { execute: typeof tool }) {
+      tool = spec.execute;
     },
     registerShortcut(shortcut: string, spec: { handler: (context: unknown) => void }) {
       shortcuts.set(shortcut, spec.handler);
@@ -181,13 +166,8 @@ function makePi(options: {
       await command(args, ctx);
     },
     runTool: async (toolCallId: string, params: Record<string, unknown>) => {
-      // Extract tool name from toolCallId (format: "toolName-action" or just use workflow tool)
-      // For backwards compatibility, default to "workflow" tool
-      const toolName = toolCallId.includes("-")
-        ? (toolCallId.split("-")[0] ?? "workflow")
-        : "workflow";
-      const execute = tools.get(toolName) ?? tools.get("workflow")!;
-      return await execute(toolCallId, params, new AbortController().signal, () => {}, ctx);
+      if (tool === undefined) throw new Error("workflow tool was not registered");
+      return await tool(toolCallId, params, new AbortController().signal, () => {}, ctx);
     },
     emit: async (name: string, event: unknown = {}) => {
       for (const listener of listeners.get(name) ?? []) await listener(event, ctx);
@@ -472,88 +452,95 @@ function widgetSessionSnapshot(
 ): WorkflowSessionView {
   const at = "2026-09-11T00:00:00.000Z";
   const runId = "widget-refresh-run";
+  const run: WorkflowSessionRunView = {
+    schema: "pi-workflows.session-run-view.v1",
+    runId,
+    revision,
+    runRevision: revision,
+    display: {
+      status: displayStatus,
+      activity: displayStatus === "running" ? "origin_turn" : null,
+      controls: [],
+      reason: null,
+    },
+    workflowName: "widget-refresh",
+    runTitle: null,
+    paused: displayStatus === "paused",
+    currentNode: displayStatus === "running" ? "runReview" : null,
+    waitingOn: displayStatus === "running" ? null : waitingOn,
+    error: null,
+    nodes: [
+      {
+        nodeId: "publish",
+        nodeType: "agent",
+        actionExecution: null,
+        state: displayStatus === "running" ? "ok" : "waiting",
+        attempts: stepTotal,
+        settingsChangeNumber: null,
+        statusDetail: null,
+        startedAt: null,
+        durationMs: null,
+        error: null,
+        humanDecision: null,
+        summary: null,
+        coAgent: null,
+        assistantResponse: false,
+        outcome: displayStatus === "running" ? "ok" : null,
+      },
+      {
+        nodeId: "runReview",
+        nodeType: "agent",
+        actionExecution: null,
+        state: displayStatus === "running" ? "running" : "pending",
+        attempts: displayStatus === "running" ? 1 : 0,
+        settingsChangeNumber: null,
+        statusDetail: null,
+        startedAt: null,
+        durationMs: null,
+        error: null,
+        humanDecision: null,
+        summary: null,
+        coAgent: null,
+        assistantResponse: false,
+        outcome: null,
+      },
+    ],
+    nodeStart: 0,
+    nodeTotal: 2,
+    progressUpdates: [],
+    monitorEstimate: null,
+    monitorSchedule: null,
+    live: true,
+    possiblyInterrupted: false,
+    queue: {
+      runId,
+      workflowName: "widget-refresh",
+      workflowSourceRef: "builtin:autoimplement",
+      initialized: true,
+      definitionDigest: "digest",
+      status: "running",
+      originSessionId: "session-one",
+      executionMode: "interactive",
+      parentRunId: null,
+      rootRunId: runId,
+      lineageKind: null,
+      restartNumber: 0,
+      parentRunRevision: null,
+      errorCode: null,
+      createdAt: at,
+      updatedAt: at,
+      startedAt: at,
+      finishedAt: null,
+    },
+  };
   return {
     schema: "pi-workflows.session-view.v1",
     sessionId: "session-one",
-    run: {
-      schema: "pi-workflows.session-run-view.v1",
-      runId,
-      revision,
-      runRevision: revision,
-      display: {
-        status: displayStatus,
-        activity: displayStatus === "running" ? "origin_turn" : null,
-        controls: [],
-        reason: null,
-      },
-      workflowName: "widget-refresh",
-      runTitle: null,
-      paused: displayStatus === "paused",
-      currentNode: displayStatus === "running" ? "runReview" : null,
-      waitingOn: displayStatus === "running" ? null : waitingOn,
-      error: null,
-      nodes: [
-        {
-          nodeId: "publish",
-          nodeType: "agent",
-          actionExecution: null,
-          state: displayStatus === "running" ? "ok" : "waiting",
-          attempts: stepTotal,
-          settingsChangeNumber: null,
-          statusDetail: null,
-          startedAt: null,
-          durationMs: null,
-          error: null,
-          humanDecision: null,
-          summary: null,
-          assistantResponse: false,
-          outcome: displayStatus === "running" ? "ok" : null,
-        },
-        {
-          nodeId: "runReview",
-          nodeType: "agent",
-          actionExecution: null,
-          state: displayStatus === "running" ? "running" : "pending",
-          attempts: displayStatus === "running" ? 1 : 0,
-          settingsChangeNumber: null,
-          statusDetail: null,
-          startedAt: null,
-          durationMs: null,
-          error: null,
-          humanDecision: null,
-          summary: null,
-          assistantResponse: false,
-          outcome: null,
-        },
-      ],
-      nodeStart: 0,
-      nodeTotal: 2,
-      progressUpdates: [],
-      monitorEstimate: null,
-      monitorSchedule: null,
-      live: true,
-      possiblyInterrupted: false,
-      queue: {
-        runId,
-        workflowName: "widget-refresh",
-        workflowSourceRef: "builtin:autoimplement",
-        initialized: true,
-        definitionDigest: "digest",
-        status: "running",
-        originSessionId: "session-one",
-        executionMode: "interactive",
-        parentRunId: null,
-        rootRunId: runId,
-        lineageKind: null,
-        restartNumber: 0,
-        parentRunRevision: null,
-        errorCode: null,
-        createdAt: at,
-        updatedAt: at,
-        startedAt: at,
-        finishedAt: null,
-      },
-    },
+    runs: [run],
+    currentRunId: runId,
+    activeRunCount: 1,
+    pendingRunCount: 0,
+    run,
     interaction: null,
     workflowMessage: null,
     openWorkflowTurn: null,
@@ -571,6 +558,92 @@ function sessionSnapshotEvent(revision: number, payload: WorkflowSessionView): C
     event: "session_snapshot",
     revision,
     payload: payload as unknown as ClientEvent["payload"],
+  };
+}
+
+/** Two runs in one Pi session: a running current run and a paused older one. */
+function multiRunSessionSnapshot(): WorkflowSessionView {
+  const at = "2026-09-11T00:00:00.000Z";
+  const runView = (
+    runId: string,
+    workflowName: string,
+    displayStatus: WorkflowDisplayStatus,
+    prefix: string,
+  ): WorkflowSessionRunView => ({
+    schema: "pi-workflows.session-run-view.v1",
+    runId,
+    revision: 1,
+    runRevision: 1,
+    display: { status: displayStatus, activity: null, controls: [], reason: null },
+    workflowName,
+    runTitle: null,
+    paused: displayStatus === "paused",
+    currentNode: displayStatus === "running" ? `${prefix}-work` : null,
+    waitingOn: null,
+    error: null,
+    nodes: [`${prefix}-start`, `${prefix}-work`].map((nodeId, index) => ({
+      nodeId,
+      nodeType: "compute",
+      actionExecution: null,
+      state: index === 0 ? "ok" : displayStatus === "running" ? "running" : "pending",
+      attempts: index === 0 ? 1 : 0,
+      settingsChangeNumber: null,
+      statusDetail: null,
+      startedAt: null,
+      durationMs: null,
+      error: null,
+      humanDecision: null,
+      summary: null,
+      coAgent: null,
+      assistantResponse: false,
+      outcome: index === 0 ? "ok" : null,
+    })),
+    nodeStart: 0,
+    nodeTotal: 2,
+    progressUpdates: [],
+    monitorEstimate: null,
+    monitorSchedule: null,
+    live: true,
+    possiblyInterrupted: false,
+    queue: {
+      runId,
+      workflowName,
+      workflowSourceRef: `builtin:${workflowName}`,
+      initialized: true,
+      definitionDigest: "digest",
+      status: displayStatus === "paused" ? "parked" : "running",
+      originSessionId: "session-one",
+      executionMode: "interactive",
+      parentRunId: null,
+      rootRunId: runId,
+      lineageKind: null,
+      restartNumber: 0,
+      parentRunRevision: null,
+      errorCode: null,
+      createdAt: at,
+      updatedAt: at,
+      startedAt: at,
+      finishedAt: null,
+    },
+  });
+  const runs = [
+    runView("run-a", "workflow-run-a", "running", "a"),
+    runView("run-b", "workflow-run-b", "paused", "b"),
+  ];
+  return {
+    schema: "pi-workflows.session-view.v1",
+    sessionId: "session-one",
+    runs,
+    currentRunId: "run-a",
+    activeRunCount: 2,
+    pendingRunCount: 0,
+    run: runs[0] ?? null,
+    interaction: null,
+    workflowMessage: null,
+    openWorkflowTurn: null,
+    coordinatorEpoch: "test-epoch",
+    coordinatorActive: true,
+    branchReportRequired: false,
   };
 }
 
@@ -683,6 +756,77 @@ describe("pi-workflows workflow server extension", () => {
     }).render(80);
     expect(rendered.join("\n")).toContain("runReview");
     expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "view.page" }));
+
+    await fake.emit("session_shutdown");
+  }, 30_000);
+
+  it("lists, selects, and targets multiple session runs", async () => {
+    const { cwd } = await setupProject();
+    let listener: ((event: ClientEvent) => void) | undefined;
+    vi.spyOn(WorkflowClient.prototype, "ensureAvailable").mockResolvedValue({
+      schema: "pi-workflows.client.v1",
+      type: "hello",
+      connectionId: "multi-run-connection",
+      packageVersion: "test",
+    });
+    vi.spyOn(WorkflowClient.prototype, "watchSession").mockImplementation(
+      async (_sessionId, next) => {
+        listener = next;
+        return async () => {};
+      },
+    );
+    const request = vi.spyOn(WorkflowClient.prototype, "request").mockImplementation((options) => {
+      if (options.operation === "workflowMessage.reportBranch")
+        return Promise.resolve({ outcome: "accepted" } as never);
+      if (options.operation === "view.page") return new Promise<never>(() => {});
+      return Promise.reject(new Error(`Unexpected request: ${options.operation}`));
+    });
+    const durable = vi
+      .spyOn(WorkflowClient.prototype, "requestDurable")
+      .mockImplementation((options) => {
+        if (options.operation === "run.pause")
+          return Promise.resolve({ outcome: "accepted", receipt: null } as never);
+        return Promise.reject(new Error(`Unexpected durable request: ${options.operation}`));
+      });
+    const fake = makePi({ cwd });
+
+    await fake.emit("session_start");
+    await waitUntil(() => listener !== undefined, 5_000);
+    listener?.(sessionSnapshotEvent(1, multiRunSessionSnapshot()));
+    await waitUntil(() => fake.statuses.at(-1)?.includes("workflow-run-a") === true, 5_000);
+    expect(renderedWidget(fake)).toContain("2 runs");
+
+    // Status lists every run of the session instead of guessing one.
+    await fake.runCommand("status");
+    const statusMessage = fake.notifications.at(-1)?.message ?? "";
+    expect(statusMessage).toContain("run-a [running] at a-work (current)");
+    expect(statusMessage).toContain("run-b [paused]");
+
+    // Pause targets the current run and warns that the session holds several.
+    await fake.runCommand("pause");
+    expect(durable).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "run.pause", runId: "run-a" }),
+    );
+    expect(fake.notifications.at(-1)?.level).toBe("warning");
+    expect(fake.notifications.at(-1)?.message).toContain("This session holds 2 active runs.");
+
+    // A named run targets exactly that run without the ambiguity warning.
+    await fake.runCommand("pause run-b");
+    expect(durable).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "run.pause", runId: "run-b" }),
+    );
+    expect(fake.notifications.at(-1)?.level).toBe("info");
+    expect(fake.notifications.at(-1)?.message).toContain("Workflow run-b pause request accepted.");
+
+    // A selected run drives the widget until the selection is cleared.
+    await fake.runCommand("select run-b");
+    await waitUntil(() => fake.statuses.at(-1)?.includes("workflow-run-b") === true, 5_000);
+    expect(renderedWidget(fake)).toContain("b-work");
+    expect(renderedWidget(fake)).not.toContain("a-work");
+
+    await fake.runCommand("select");
+    await waitUntil(() => fake.statuses.at(-1)?.includes("workflow-run-a") === true, 5_000);
+    expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "run.status" }));
 
     await fake.emit("session_shutdown");
   }, 30_000);
@@ -1256,23 +1400,59 @@ describe("pi-workflows workflow server extension", () => {
     await fake.emit("session_shutdown");
   }, 60_000);
 
-  it("coerces a JSON-encoded string input on the model-facing tool path", async () => {
+  it("unwraps a repeated JSON encoding before the input is validated", async () => {
     const { cwd } = await setupProject();
-    const fake = makePi({ cwd, persistSentMessages: false });
+    const fake = makePi({ cwd });
     await fake.emit("session_start");
-    const result = (await fake.runTool("start-string-input", {
-      action: "start",
-      workflow: "plain-summary",
-      input: JSON.stringify({
-        purpose: "tool coercion check",
-        source: "body text",
-        maxChars: 200,
-        maxSentences: 2,
+    // Encode twice, and make the inner value invalid: only an unwrapped object
+    // reaches the definition validator, so the tool call must reject with the
+    // definition's own error instead of starting a run.
+    await expect(
+      fake.runTool("start-string-input", {
+        action: "start",
+        workflow: "plain-summary",
+        input: JSON.stringify(JSON.stringify({ source: "body text" })),
       }),
-    })) as { content?: { text?: string }[]; isError?: boolean };
-    expect(result.isError).toBeUndefined();
-    const text = result.content?.[0]?.text ?? "";
-    expect(text).toContain("Created workflow run plain-summary");
+    ).rejects.toThrow("plain-summary purpose must be a non-empty string");
+    const store = new WorkflowRunQueueStore(workflowStatePath(), {
+      readOnly: true,
+      global: true,
+    });
+    try {
+      expect(store.listWorkflowRuns()).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+    await fake.emit("session_shutdown");
+  }, 60_000);
+
+  it("rejects an invalid --input-json value before the run is created", async () => {
+    const { cwd } = await setupProject();
+    const fake = makePi({ cwd });
+    await fake.emit("session_start");
+    await fake.runCommand('plain-summary --input-json {"source":"body text"}');
+    // The definition's own error, not a runner crash after the run was queued.
+    expect(fake.notifications.at(-1)).toMatchObject({
+      message: "plain-summary purpose must be a non-empty string",
+      level: "error",
+    });
+    const store = new WorkflowRunQueueStore(workflowStatePath(), {
+      readOnly: true,
+      global: true,
+    });
+    try {
+      expect(store.listWorkflowRuns()).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+
+    // A valid value still starts the run through the same command path.
+    await fake.runCommand(
+      'plain-summary --input-json {"purpose":"command check","source":"body text","maxChars":200}',
+    );
+    expect(fake.notifications.at(-1)).toMatchObject({
+      message: expect.stringContaining("Created workflow run plain-summary"),
+    });
     await fake.runCommand("cancel");
     await fake.emit("session_shutdown");
   }, 60_000);

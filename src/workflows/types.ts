@@ -462,36 +462,226 @@ export type CheckpointNodeDefinition = WorkflowNodeCommon & {
   humanDecision?: HumanDecisionNodeContract;
 };
 
-/** A first-class co-agent node that launches a native Pi worker via herdr-core/hc.
- *  The worker receives a role, skill, and task prompt, and returns a structured result.
- * 
- *  role: Identifies the agent role (e.g. "planner", "dev", "reviewer")
- *  skillPath: Path to the Pi skill (for --skill flag in hc run)
- *  prompt: Function that generates the task prompt from workflow context
- *  projectCwd: Existing worktree path (no automated creation in MVP)
- *  allowedTools: Optional tool allowlist for the Pi worker
- *  timeoutMs: Per-node timeout (null disables, omitted uses engine default)
- *  resultSchema: Optional JSON schema for result validation
- *  paneRetention: "on-success" | "on-failure" | "always" | "never" 
- *    (since no Herdr TUI pane, this indicates worker retention policy)
- *  blockedRecovery: "manual" | "idempotent"
- * 
- *  Key differences from Herdr TUI integration:
- *  - Uses hc run --json --name <id> -- <pi> --skill <path> -- <task>
- *  - Worker identity = herdr-core terminal address, NOT Herdr workspace/pane/agent
- *  - No piw pane, viewer.mjs, or herdr-plugin.toml involved
+/** Terminal worker retention after a co-agent node ends. */
+export type CoAgentWorkerRetention = "always" | "never" | "on-success" | "on-failure";
+
+/**
+ * How a co-agent worker whose recorded identity provably no longer exists is
+ * handled: `idempotent` relaunches one worker under the same attempt, `manual`
+ * stops with a blocker.
+ *
+ * This policy never applies to ambiguity. Several terminals matching one attempt
+ * hash, or several open attempt rows for one node, always stop the node with an
+ * ambiguity blocker: selecting a candidate blindly could adopt the wrong worker,
+ * and a spawn beside unknown workers is not a clean retry.
+ */
+export type CoAgentRecovery = "manual" | "idempotent";
+
+/** What the runtime does when a live worker goes idle without a terminal report. */
+export type CoAgentMissingReportPolicy = "remind" | "fail";
+
+/**
+ * Reasoning effort levels a Pi agent turn accepts. This literal array is the
+ * single source for the union so the workflow schema, the co-agent contract,
+ * and the built-in dispatcher cannot drift apart.
+ */
+export const PI_THINKING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+
+/** Reasoning effort for a Pi agent turn. */
+export type AgentThinkingLevel = (typeof PI_THINKING_LEVELS)[number];
+
+/** Reasoning effort passed to the co-agent worker model. */
+export type CoAgentThinking = AgentThinkingLevel;
+
+/** Versioned schema id of a worker report written to the durable report channel. */
+export const CO_AGENT_REPORT_SCHEMA = "pi-workflows.co-agent-report.v1";
+
+/** Versioned schema id of the durable node output a co-agent node produces. */
+export const CO_AGENT_RESULT_SCHEMA = "pi-workflows.co-agent-result.v1";
+
+/**
+ * Maximum accepted co-agent report message size. This is the single source for
+ * the bound: the child report bridge and the durable store both import it, so a
+ * report the worker is allowed to send is a report the store can record.
+ */
+export const CO_AGENT_REPORT_MESSAGE_MAX_BYTES = 4 * 1024;
+
+/**
+ * Maximum canonical-JSON size of a co-agent report's `data`. Equal to
+ * `MAX_UPDATE_DATA_BYTES` in `updates.ts`, which bounds a workflow update's
+ * structured payload.
+ */
+export const CO_AGENT_REPORT_DATA_MAX_BYTES = 64 * 1024;
+
+/** Every state a worker may publish through a co-agent report. */
+export const CO_AGENT_REPORT_STATES = [
+  "working",
+  "blocked",
+  "paused",
+  "completed",
+  "failed",
+  "cancelled",
+  "aborted",
+] as const;
+
+export type CoAgentReportState = (typeof CO_AGENT_REPORT_STATES)[number];
+
+/**
+ * Report states that finish the node. The first terminal report wins; later
+ * terminal reports are acknowledged and ignored.
+ */
+export const CO_AGENT_TERMINAL_REPORT_STATES = [
+  "completed",
+  "failed",
+  "cancelled",
+  "aborted",
+] as const;
+
+export type CoAgentTerminalReportState = (typeof CO_AGENT_TERMINAL_REPORT_STATES)[number];
+
+/** Report states that only publish progress; the node keeps waiting. */
+export const CO_AGENT_NON_TERMINAL_REPORT_STATES = ["working", "blocked", "paused"] as const;
+
+export type CoAgentNonTerminalReportState = (typeof CO_AGENT_NON_TERMINAL_REPORT_STATES)[number];
+
+/**
+ * Inbox message kind a co-agent report state travels as. Single source for the
+ * report parser and the child bridge: terminal states travel as `report`,
+ * non-terminal states as `steer`. Only a `report` body may be plain text; a
+ * plain `steer` is generic chat, not a report.
+ */
+export type CoAgentReportMessageType = "report" | "steer";
+
+/** True when `state` finishes the node instead of publishing progress. */
+export function isCoAgentTerminalReportState(
+  state: CoAgentReportState,
+): state is CoAgentTerminalReportState {
+  return (CO_AGENT_TERMINAL_REPORT_STATES as readonly string[]).includes(state);
+}
+
+/**
+ * A progress report: the worker is alive and still working. It only publishes a
+ * progress update, so the message is optional.
+ */
+export type CoAgentProgressReport = {
+  schema: typeof CO_AGENT_REPORT_SCHEMA;
+  state: CoAgentNonTerminalReportState;
+  message?: string;
+  data?: unknown;
+};
+
+/**
+ * A terminal report: the worker is done and the first one wins. Terminal text is
+ * required, so a producer cannot type-check a wordless completion.
+ */
+export type CoAgentTerminalReport = {
+  schema: typeof CO_AGENT_REPORT_SCHEMA;
+  state: CoAgentTerminalReportState;
+  message: string;
+  data?: unknown;
+};
+
+/**
+ * A worker report as it travels over the durable report channel. The report
+ * bridge owns parsing: the wire body arrives as unknown JSON, so the parser
+ * still checks the state and the terminal message before it accepts a report.
+ * `data` is the worker's structured output and is validated by the node
+ * `validate` callback before it becomes the node output.
+ */
+export type CoAgentReport = CoAgentProgressReport | CoAgentTerminalReport;
+
+/**
+ * The durable output of one co-agent node attempt. `completed` is the only
+ * successful state; `failed`/`aborted` fail the node, `cancelled` follows the
+ * normal cancellation path, and the engine's timeout handling produces its own
+ * timed-out outcome.
+ */
+export type CoAgentNodeResult = {
+  schema: typeof CO_AGENT_RESULT_SCHEMA;
+  state: CoAgentTerminalReportState;
+  message: string;
+  /** Present only when the accepted report carried structured data. */
+  data?: unknown;
+  /** Durable worker identity the result came from. */
+  worker: { backendId: string; terminalName: string };
+};
+
+/**
+ * Comms tools the runtime always unions onto `allowedTools`, because a worker
+ * cannot report or answer without them.
+ */
+export const CO_AGENT_COMMS_TOOLS = [
+  "workflow_status",
+  "message_co_agent_parent",
+  "drain_inbox",
+] as const;
+
+/** Exact worker tool allowlist used when `allowedTools` is omitted. */
+export const DEFAULT_CO_AGENT_ALLOWED_TOOLS = ["read", "write", "edit", "bash"] as const;
+
+/**
+ * A first-class node that runs a separate Pi worker in its own project
+ * directory and completes on a durable worker report, not on process exit.
+ *
+ * The transport, identity, and messaging layer is provided by the co-agent
+ * runtime, not by the workflow engine. This definition is only the workflow
+ * contract: scope, prompt, report validation, and terminal policy.
+ *
+ * Field notes:
+ * - `skills` replaces the old `skillPath`; omission means no skill is passed.
+ * - `validate` replaces the old `resultSchema` and mirrors `agent()` validation.
+ * - `onMissingReport`/`maxReportReminders` replace the old `blockedRecovery`.
+ * - `workerRetention` replaces the old `paneRetention`.
+ * - `allowedTools` defaults to `DEFAULT_CO_AGENT_ALLOWED_TOOLS`. The runtime
+ *   always unions `CO_AGENT_COMMS_TOOLS` on top of this list, so listing them
+ *   is unnecessary and removing them from the list is not possible.
  */
 export type CoAgentNodeDefinition = WorkflowNodeCommon & {
   nodeType: "co-agent";
+  /** Human label used in the prompt preamble and in the viewer. */
   role: string;
-  skillPath: string;
+  /** Skills passed to the worker; empty or omitted means no skill. */
+  skills?: string[];
+  /** Prompt function, evaluated once per attempt. */
   prompt: (context: WorkflowNodeContext) => MaybePromise<string>;
+  /** Existing worktree path; this node never creates a worktree. */
   projectCwd: string;
+  /** Exact worker tool allowlist; defaults to `DEFAULT_CO_AGENT_ALLOWED_TOOLS`. */
   allowedTools?: string[];
-  timeoutMs?: number | null;
-  resultSchema?: string;
-  paneRetention: "on-success" | "on-failure" | "always" | "never";
-  blockedRecovery: "manual" | "idempotent";
+  /** Exact provider/model identity for the worker. */
+  model?: string;
+  /** Worker reasoning effort. */
+  thinking?: CoAgentThinking;
+  /** Optional validator for the accepted report's structured data. */
+  validate?: (data: unknown, context: WorkflowNodeContext) => MaybePromise<unknown>;
+  /**
+   * Missing-report policy. Default `remind`. `fail` rejects
+   * `maxReportReminders`, because no reminder can be sent.
+   */
+  onMissingReport?: CoAgentMissingReportPolicy;
+  /**
+   * Reminder count when `onMissingReport` is `remind`. Default 2, maximum 2.
+   * `0` keeps `remind` but sends no nudge: a worker that goes idle without a
+   * terminal report fails the node immediately, with the missing-report error.
+   */
+  maxReportReminders?: number;
+  /** Worker retention after the node ends. Default `never`. */
+  workerRetention?: CoAgentWorkerRetention;
+  /**
+   * Recovery policy for a worker whose identity is gone. Default `manual`.
+   * Ambiguous matches are never retried; see {@link CoAgentRecovery}.
+   */
+  recovery?: CoAgentRecovery;
+  /** Backend-specific spawn options, namespaced by backend kind. */
+  backendOptions?: Record<string, unknown>;
 };
 
 export type WorkflowNodeDefinition =
@@ -586,7 +776,14 @@ export type WorkflowDefinition<
   source?: string;
   /** Stable public input-and-exit contract identity for compatible overrides. */
   contractId?: string;
-  /** Optional runtime input normalizer and validator. */
+  /**
+   * Optional runtime input normalizer and validator.
+   *
+   * Keep it pure: it runs twice when the launch carries input, once in the
+   * resolver process to reject bad input before a run is created and again in
+   * the engine to normalize the stored input. It must be deterministic for the
+   * same value and free of side effects, counters, clocks, and expensive reads.
+   */
   input?: WorkflowValueParser<TInput>;
   /** Optional human-readable run title (static or derived from input). */
   title?:
@@ -741,6 +938,17 @@ export type WorkflowNodeSnapshot = {
   summary?: string;
   expectedOutput?: AgentExpectedOutput;
   allowedTools?: string[];
+  /** Co-agent node role; the viewer labels a worker with it. */
+  role?: string;
+  /** Co-agent authored execution directory; spawn configuration stays live-only. */
+  projectCwd?: string;
+  skills?: string[];
+  model?: string;
+  thinking?: AgentThinkingLevel;
+  workerRetention?: CoAgentWorkerRetention;
+  recovery?: CoAgentRecovery;
+  onMissingReport?: CoAgentMissingReportPolicy;
+  maxReportReminders?: number;
   settingsRoute?: true;
   actionExecution?: "function" | "shell";
   effect?: { type: string; recovery: WorkflowEffectRecovery };
@@ -977,8 +1185,22 @@ export type WorkflowEngineOptions = {
   onRunStarted?: (runId: string, state: WorkflowRunState) => MaybePromise<void>;
   /** Default per-node timeout. Defaults to 15 minutes. */
   defaultNodeTimeoutMs?: number;
+  /**
+   * How long an aborted co-agent dispatch may take to interrupt and close its
+   * worker before the run goes terminal without it. Defaults to 60 seconds:
+   * real backends need seconds, and a terminal run must not leave a live
+   * worker behind. When the grace expires the run records
+   * `co_agent_cleanup_incomplete` instead of pretending the worker closed.
+   */
+  coAgentAbortCleanupGraceMs?: number;
   /** Guard against unbounded graph loops. Defaults to 100 executed steps. */
   maxSteps?: number;
   /** Observer invoked after every persisted trace event. */
   onEvent?: (event: WorkflowTraceEvent, state: WorkflowRunState) => void;
+  /**
+   * Dependency-injection seam for the co-agent node runtime: transport client,
+   * Pi executable, and wait slice. The runtime store always comes from the
+   * engine's execution store.
+   */
+  coAgent?: Omit<import("./co-agent/runtime.js").CoAgentRuntimeOptions, "store">;
 };

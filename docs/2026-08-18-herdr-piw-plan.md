@@ -60,7 +60,7 @@ Herdr's public snapshot does not expose plugin metadata tokens. The launcher wil
 - Failures produce bounded, useful messages and leave no empty tab or workspace.
 - A viewer still opens when the Herdr server supplies a replaced executable path and the current `herdr` command is in `PATH`.
 - The package tarball contains the Herdr manifest and launcher.
-- `osolmaz/pi-workflows` is public, has a root `herdr-plugin.toml`, and has the `herdr-plugin` GitHub topic.
+- `hacooke/pi-workflows` is public, has a root `herdr-plugin.toml`, and has the `herdr-plugin` GitHub topic.
 
 ## Verification
 

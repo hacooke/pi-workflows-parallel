@@ -20,7 +20,13 @@ import {
 import { StateDatabase } from "../src/state/database.js";
 import { canonicalJson } from "../src/state/json.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
-import { action, compute, defineWorkflow, idempotentEffect } from "../src/workflows/definition.js";
+import {
+  action,
+  coAgent,
+  compute,
+  defineWorkflow,
+  idempotentEffect,
+} from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { choice, defineHumanChoices, humanDecision } from "../src/workflows/human-decision.js";
 import { WorkflowRunQueueStore } from "../src/workflows/queue.js";
@@ -1021,6 +1027,12 @@ describe("current session state", () => {
     expect(session.workflowMessage?.workflowMessageId).toBe(pending.workflowMessageId);
     expect(session.workflowMessage?.kind).toBe("step");
     expect(session.openWorkflowTurn).toBeNull();
+    // The run frame is one entry in `runs` while the session holds one run, and
+    // the current run is that entry.
+    expect(session.runs.map((run) => run.runId)).toEqual([session.run?.runId]);
+    expect(session.currentRunId).toBe(session.run?.runId);
+    expect(session.activeRunCount).toBe(1);
+    expect(session.pendingRunCount).toBe(0);
     expect(ids).toHaveLength(24);
     const encoded = encodeProtocolLine({
       schema: CLIENT_PROTOCOL_SCHEMA,
@@ -2636,6 +2648,287 @@ describe("current session state", () => {
     state.close();
   });
 
+  it("projects durable co-agent worker state into the session rows", async () => {
+    const projectPath = await makeTempDir("co-agent-view-project");
+    const databasePath = path.join(await makeTempDir("co-agent-view-state"), "state.sqlite");
+    const state = new StateDatabase({ filePath: databasePath });
+    const queue = new WorkflowRunQueueStore(databasePath, { state, projectPath });
+    const serverState = new ServerStateStore(databasePath, { state });
+    const worker = () =>
+      coAgent({
+        role: "reviewer",
+        prompt: () => "Review",
+        projectCwd: projectPath,
+      });
+    // Node ids sort in the order the session window walks them: the running node
+    // comes first so one page holds every row this test asserts on.
+    const workflow = compileWorkflowDefinition(
+      defineWorkflow({
+        name: "co-agent-view",
+        startAt: "a-work",
+        nodes: {
+          "a-work": worker(),
+          "b-adopted": worker(),
+          "c-failed": worker(),
+          "d-closed": worker(),
+          "e-retried": worker(),
+          "f-corrupt": worker(),
+          "g-pending": worker(),
+          "h-collect": compute({ run: () => 1 }),
+        },
+        edges: [
+          { from: "a-work", to: "b-adopted" },
+          { from: "b-adopted", to: "c-failed" },
+          { from: "c-failed", to: "d-closed" },
+          { from: "d-closed", to: "e-retried" },
+          { from: "e-retried", to: "f-corrupt" },
+          { from: "f-corrupt", to: "g-pending" },
+          { from: "g-pending", to: "h-collect" },
+        ],
+      }),
+    );
+    const snapshot = createDefinitionSnapshot(workflow);
+    const definitionDigest = createHash("sha256").update(canonicalJson(snapshot)).digest("hex");
+    const runId = "run-co-agent-view";
+    const sessionId = "session-co-agent-view";
+    claimTestRun(queue, {
+      runId,
+      workflowName: workflow.name,
+      workflowSourceRef: "builtin:co-agent-view",
+      workflowSource: {
+        root: { kind: "builtin", id: "co-agent-view", revision: "test" },
+        mounted: [],
+      },
+      definitionDigest,
+      definitionSnapshot: snapshot,
+      input: { task: "review" },
+      runnerId: "co-agent-view",
+      claimToken: "claim-co-agent-view",
+      leaseMs: 60_000,
+      originSessionId: sessionId,
+    });
+    const now = Date.parse("2026-01-01T00:05:00.000Z");
+    const attemptRow = state.connection.prepare(
+      `INSERT INTO node_attempts(attempt_id, run_id, node_id, attempt_number, node_type, status,
+         started_at, finished_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'co-agent', ?, ?, ?, ?, ?)`,
+    );
+    // Only one attempt row may stay active per run, so every other row is closed.
+    const nodeAttempts: [string, string, number, string, number | null][] = [
+      ["attempt-work", "a-work", 1, "running", null],
+      ["attempt-adopted", "b-adopted", 1, "completed", now],
+      ["attempt-failed", "c-failed", 1, "failed", now],
+      ["attempt-closed", "d-closed", 1, "completed", now],
+      ["attempt-retried-1", "e-retried", 1, "completed", now],
+      ["attempt-retried-2", "e-retried", 2, "completed", now],
+      ["attempt-corrupt", "f-corrupt", 1, "failed", now],
+    ];
+    for (const [attemptId, nodeId, number, status, finishedAt] of nodeAttempts) {
+      attemptRow.run(attemptId, runId, nodeId, number, status, now, finishedAt, now, now);
+    }
+    // The adopted node recorded a step, so the run reports a result for it: the
+    // server derives `retained` from that result, not from the fixture.
+    state.connection
+      .prepare(`INSERT INTO run_steps(run_id, step_index, attempt_id) VALUES (?, 0, ?)`)
+      .run(runId, "attempt-adopted");
+
+    const failedPayload = state.putJson(
+      { reportId: "report-failed", state: "failed", message: "tests failed" },
+      now,
+    );
+    // A report blob the projection cannot read a message from: the row keeps its
+    // durable report state instead of the whole session view failing.
+    const corruptPayload = state.putJson({ reportId: "report-corrupt", state: "failed" }, now);
+    const coAgentRow = state.connection.prepare(
+      `INSERT INTO co_agent_attempts(
+         attempt_id, run_id, node_id, backend_id, terminal_name, inbox_key, orchestrator_key,
+         launch_status, error, report_id, report_state, report_payload_hash, reported_at,
+         reminder_count, last_reminder_at, spawned_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pi-workflows-run-run-co-agent-view', ?, NULL, ?, ?, ?, ?, ?, ?,
+         ?, ?)`,
+    );
+    const coAgentAttempts: {
+      attemptId: string;
+      nodeId: string;
+      launchStatus: string;
+      report?: { id: string; state: string; payload: Buffer };
+      reminders?: number;
+    }[] = [
+      { attemptId: "attempt-work", nodeId: "a-work", launchStatus: "launched" },
+      { attemptId: "attempt-adopted", nodeId: "b-adopted", launchStatus: "adopted" },
+      {
+        attemptId: "attempt-failed",
+        nodeId: "c-failed",
+        launchStatus: "launched",
+        report: { id: "report-failed", state: "failed", payload: failedPayload },
+        reminders: 2,
+      },
+      { attemptId: "attempt-closed", nodeId: "d-closed", launchStatus: "closed" },
+      { attemptId: "attempt-retried-1", nodeId: "e-retried", launchStatus: "closed" },
+      { attemptId: "attempt-retried-2", nodeId: "e-retried", launchStatus: "launched" },
+      {
+        attemptId: "attempt-corrupt",
+        nodeId: "f-corrupt",
+        launchStatus: "launched",
+        report: { id: "report-corrupt", state: "failed", payload: corruptPayload },
+      },
+    ];
+    for (const attempt of coAgentAttempts) {
+      coAgentRow.run(
+        attempt.attemptId,
+        runId,
+        attempt.nodeId,
+        `be-${attempt.attemptId}`,
+        `co-agent-${attempt.attemptId}`,
+        `co-agent-${attempt.attemptId}`,
+        attempt.launchStatus,
+        attempt.report?.id ?? null,
+        attempt.report?.state ?? null,
+        attempt.report?.payload ?? null,
+        attempt.report === undefined ? null : now,
+        attempt.reminders ?? 0,
+        attempt.reminders === undefined ? null : now,
+        now,
+        now,
+      );
+    }
+
+    // Two progress rows for one attempt: the newer revision has to win.
+    const blockedProgress = state.putJson(
+      {
+        schema: "pi-workflows.progress.v1",
+        status: "blocked",
+        phase: "blocked",
+        label: "reviewer",
+      },
+      now,
+    );
+    const waitingProgress = state.putJson(
+      {
+        schema: "pi-workflows.progress.v1",
+        status: "waiting",
+        phase: "paused",
+        label: "reviewer",
+      },
+      now,
+    );
+    state.connection
+      .prepare(
+        `INSERT INTO workflow_updates(
+           update_id, attempt_id, update_seq, run_revision, update_type, update_key,
+           data_hash, recorded_at) VALUES
+         ('update-work-1', 'attempt-work', 1, 1, 'progress', 'co-agent:a-work', ?, ?),
+         ('update-work-2', 'attempt-work', 2, 2, 'progress', 'co-agent:a-work', ?, ?)`,
+      )
+      .run(blockedProgress, now, waitingProgress, now);
+
+    const runs = new WorkflowRunStore(databasePath, {
+      state,
+      authorityProvider: () => queue.workflowRunAuthority(runId, "claim-co-agent-view"),
+    });
+    const views = new ServerViewStore(
+      state,
+      queue,
+      serverState,
+      runs,
+      () => false,
+      () => false,
+    );
+    const run = views.session(sessionId, null).run;
+    if (run === null) throw new Error("session run missing");
+    const row = (nodeId: string) => {
+      const found = run.nodes.find((node) => node.nodeId === nodeId);
+      if (found === undefined) {
+        throw new Error(
+          `node row missing: ${nodeId} have ${run.nodes.map((node) => node.nodeId).join(",")}`,
+        );
+      }
+      return found;
+    };
+
+    // A live worker: the newest progress row decides the state, not the first one.
+    expect(row("a-work").coAgent).toEqual({
+      role: "reviewer",
+      terminalName: "co-agent-attempt-work",
+      workerState: "waiting",
+      agentStatus: null,
+      turn: null,
+      report: null,
+      reminders: null,
+      launchStatus: "launched",
+      retained: false,
+    });
+    // An adopted worker that settled with its attempt row open: the server derives
+    // `retained` from the recorded result, and the adoption fact stays on the row.
+    expect(row("b-adopted").state).toBe("ok");
+    expect(row("b-adopted").coAgent).toEqual({
+      role: "reviewer",
+      terminalName: "co-agent-attempt-adopted",
+      workerState: "running",
+      agentStatus: null,
+      turn: null,
+      report: null,
+      reminders: null,
+      launchStatus: "adopted",
+      retained: true,
+    });
+    // The accepted failed report and its bounded reminders travel together.
+    expect(row("c-failed").coAgent).toEqual({
+      role: "reviewer",
+      terminalName: "co-agent-attempt-failed",
+      workerState: "failed",
+      agentStatus: null,
+      turn: null,
+      report: { state: "failed", message: "tests failed", at: "2026-01-01T00:05:00.000Z" },
+      reminders: { count: 2, lastAt: "2026-01-01T00:05:00.000Z" },
+      launchStatus: "launched",
+      retained: false,
+    });
+    // A closed attempt without a report shows its launch outcome, not a guess.
+    expect(row("d-closed").coAgent).toMatchObject({
+      workerState: "closed",
+      launchStatus: "closed",
+    });
+    // The newest attempt row for a node wins over an older closed one.
+    expect(row("e-retried").coAgent).toMatchObject({
+      terminalName: "co-agent-attempt-retried-2",
+      workerState: "running",
+      launchStatus: "launched",
+    });
+    // An unreadable report payload degrades to a null message, not a failed view.
+    expect(row("f-corrupt").coAgent).toMatchObject({
+      workerState: "failed",
+      launchStatus: "launched",
+      report: { state: "failed", message: null, at: "2026-01-01T00:05:00.000Z" },
+    });
+    // A co-agent node with no attempt row renders pending.
+    expect(row("g-pending").coAgent).toEqual({
+      role: "reviewer",
+      terminalName: null,
+      workerState: "pending",
+      agentStatus: null,
+      turn: null,
+      report: null,
+      reminders: null,
+      launchStatus: null,
+      retained: false,
+    });
+    // A node that is not a co-agent carries no projection at all.
+    expect(row("h-collect").coAgent).toBeNull();
+
+    // The widget rebuilds the same facts. The authored role travels only in the
+    // co-agent projection, not in the definition snapshot the widget receives.
+    const input = widgetRunInput(run);
+    expect(input.coAgents["a-work"]?.workerState).toBe("waiting");
+    expect(input.coAgents["h-collect"]).toBeUndefined();
+    expect(input.snapshot.nodes["a-work"]?.role).toBeUndefined();
+    // The detailed run view keeps the same role so its labels match the widget.
+    expect(views.run(runId)?.workflow).toMatchObject({
+      nodes: { "a-work": { nodeType: "co-agent", role: "reviewer" } },
+    });
+    state.close();
+  }, 60_000);
+
   it("reports a node whose leftover unfinished attempt was superseded", async () => {
     const projectPath = await makeTempDir("superseded-project");
     const databasePath = path.join(await makeTempDir("superseded-state"), "state.sqlite");
@@ -3088,6 +3381,13 @@ describe("current session state", () => {
       )
       .run(Date.now());
     expect(views.session("session-view").run).toBeNull();
+    // A session that holds no run carries no run view and no current run.
+    expect(views.session("session-view")).toMatchObject({
+      runs: [],
+      currentRunId: null,
+      activeRunCount: 0,
+      pendingRunCount: 0,
+    });
 
     const completeFailureReason = `worker failed after cleanup: ${"diagnostic ".repeat(40)}`;
     const errorHash = state.putText(completeFailureReason);
@@ -3152,4 +3452,492 @@ describe("current session state", () => {
     ).toBe(oversizedFailureReason);
     state.close();
   });
+});
+
+describe("multi-run session projection and arbitration", () => {
+  /**
+   * Two or more interactive runs of one origin session, each with its own queue
+   * claim, attempt, and messages. The fixture parks each run so it stays active
+   * without a scheduler, which is the state a waiting agent step has.
+   */
+  async function multiRunFixture(label: string) {
+    const projectPath = await makeTempDir(`${label}-project`);
+    const databasePath = path.join(await makeTempDir(`${label}-state`), "state.sqlite");
+    const state = new StateDatabase({ filePath: databasePath });
+    const queue = new WorkflowRunQueueStore(databasePath, { state, projectPath });
+    const serverState = new ServerStateStore(databasePath, { state });
+    const workflow = compileWorkflowDefinition(rawWorkflow);
+    const snapshot = createDefinitionSnapshot(workflow);
+    const definitionDigest = createHash("sha256").update(canonicalJson(snapshot)).digest("hex");
+    const sessionId = `session-${label}`;
+    const claimTokens = new Map<string, string>();
+    const runs = new WorkflowRunStore(databasePath, {
+      state,
+      authorityProvider: (runId) => {
+        const token = claimTokens.get(runId);
+        return token === undefined ? undefined : queue.workflowRunAuthority(runId, token);
+      },
+    });
+    const runIds: string[] = [];
+
+    const setRunState = (runId: string, runStatus: string, queueStatus: string): void => {
+      state.connection
+        .prepare("UPDATE runs SET status = ?, finished_at = ? WHERE run_id = ?")
+        .run(
+          runStatus,
+          runStatus === "waiting" || runStatus === "running" ? null : Date.now(),
+          runId,
+        );
+      state.connection
+        .prepare("UPDATE run_queue SET status = ?, finished_at = ? WHERE run_id = ?")
+        .run(
+          queueStatus,
+          queueStatus === "parked" || queueStatus === "running" ? null : Date.now(),
+          runId,
+        );
+    };
+
+    /** Add one claimed echo run and park it as a waiting interactive run. */
+    const addRun = async (runId: string): Promise<{ attemptId: string }> => {
+      const claimToken = `claim-${runId}`;
+      claimTokens.set(runId, claimToken);
+      runIds.push(runId);
+      claimTestRun(queue, {
+        runId,
+        workflowName: workflow.name,
+        workflowSourceRef: "builtin:echo",
+        workflowSource: {
+          root: { kind: "builtin", id: "echo", revision: "test" },
+          mounted: [],
+        },
+        definitionDigest,
+        definitionSnapshot: snapshot,
+        input: { task: runId },
+        runnerId: runId,
+        claimToken,
+        leaseMs: 60_000,
+        originSessionId: sessionId,
+      });
+      const result = await new WorkflowEngine({
+        store: runs,
+        executor: new ScriptedExecutor().respond("reply", { output: { reply: runId } }),
+      }).run(workflow, { task: runId }, { runId });
+      const attemptId = result.state.steps[0]?.attemptId;
+      if (attemptId === undefined) throw new Error(`attempt missing for ${runId}`);
+      setRunState(runId, "waiting", "parked");
+      return { attemptId };
+    };
+
+    /** Create the pending step of one run and return its workflow message id. */
+    const createStep = (
+      runId: string,
+      attemptId: string,
+      requestId: string,
+      kind: "agent" | "checkpoint" = "agent",
+    ): { requestId: string; workflowMessageId: string } => {
+      serverState.createInteractiveRequest({
+        requestId,
+        runId,
+        attemptId,
+        targetSessionId: sessionId,
+        kind,
+        contract: {
+          prompt: "Continue",
+          contract: {
+            requestId,
+            runId,
+            workflowName: workflow.name,
+            nodeId: "reply",
+            attemptId,
+            completion: kind === "checkpoint" ? "answer" : "submit",
+          },
+        },
+      });
+      const message = serverState.workflowMessages.latestForSource(
+        kind === "checkpoint" ? "decision" : "step",
+        requestId,
+      );
+      if (message === undefined) throw new Error(`workflow message missing for ${runId}`);
+      return { requestId, workflowMessageId: message.workflowMessageId };
+    };
+
+    const deliver = (workflowMessageId: string, now: number = Date.now()): void => {
+      serverState.workflowMessages.adoptBranch(
+        sessionId,
+        [{ workflowMessageId, piSessionEntryId: `entry-${workflowMessageId}` }],
+        new Set([workflowMessageId]),
+        now,
+      );
+    };
+
+    const terminalMessage = (runId: string, now: number = Date.now()): string => {
+      const message = serverState.workflowMessages.create({
+        workflowMessageId: `terminal-${runId}`,
+        runId,
+        targetSessionId: sessionId,
+        kind: "terminal",
+        sourceId: `terminal:${runId}`,
+        idempotencyKey: `terminal:${runId}`,
+        content: {
+          schema: "pi-workflows.workflow-message-content.v1",
+          customType: "test-terminal",
+          content: `${runId} finished`,
+          display: false,
+          details: { runId },
+          triggerTurn: true,
+        },
+        now,
+      });
+      return message.workflowMessageId;
+    };
+
+    const views = new ServerViewStore(
+      state,
+      queue,
+      serverState,
+      runs,
+      () => false,
+      () => false,
+    );
+    return {
+      state,
+      queue,
+      serverState,
+      runs,
+      views,
+      sessionId,
+      runIds,
+      addRun,
+      setRunState,
+      createStep,
+      deliver,
+      terminalMessage,
+    };
+  }
+
+  it("carries every active run and resolves the current run by the frozen precedence", async () => {
+    const fixture = await multiRunFixture("precedence");
+    const { views, sessionId, state } = fixture;
+    try {
+      const older = await fixture.addRun("precedence-older");
+      const newer = await fixture.addRun("precedence-newer");
+      // Newest active run first, and it is current while the session has no work.
+      let session = views.session(sessionId, null);
+      expect(session.runs.map((run) => run.runId)).toEqual([
+        "precedence-newer",
+        "precedence-older",
+      ]);
+      expect(session.currentRunId).toBe("precedence-newer");
+      expect(session.run?.runId).toBe("precedence-newer");
+      expect(session.activeRunCount).toBe(2);
+      expect(session.pendingRunCount).toBe(0);
+
+      // A current workflow message outranks the newest active run.
+      const olderStep = fixture.createStep("precedence-older", older.attemptId, "precedence-older");
+      session = views.session(sessionId, null);
+      expect(session.workflowMessage?.workflowMessageId).toBe(olderStep.workflowMessageId);
+      expect(session.currentRunId).toBe("precedence-older");
+      // The current run is the same projection as its entry in `runs`.
+      expect(session.run).toEqual(
+        session.runs.find((run) => run.runId === "precedence-older") ?? null,
+      );
+
+      // An open turn outranks the message: the same run here, so name the message
+      // that the turn carries and check the open turn is the current fact.
+      fixture.deliver(olderStep.workflowMessageId);
+      const turn = fixture.serverState.workflowMessages.startTurn({
+        workflowMessageId: olderStep.workflowMessageId,
+        workflowTurnId: "precedence-turn",
+        runId: "precedence-older",
+        targetSessionId: sessionId,
+      });
+      session = views.session(sessionId, null);
+      expect(session.openWorkflowTurn?.workflowTurnId).toBe(turn.workflowTurnId);
+      expect(session.currentRunId).toBe("precedence-older");
+      fixture.serverState.workflowMessages.endTurn({
+        workflowMessageId: olderStep.workflowMessageId,
+        workflowTurnId: turn.workflowTurnId,
+        runId: "precedence-older",
+        targetSessionId: sessionId,
+        stopReason: "completed",
+      });
+
+      // A pending interaction outranks the newest active run of the session once
+      // the session holds no current workflow message.
+      fixture.createStep("precedence-newer", newer.attemptId, "precedence-newer");
+      state.connection
+        .prepare(
+          "UPDATE workflow_messages SET status = 'cancelled', pi_session_entry_id = NULL WHERE target_session_id = ?",
+        )
+        .run(sessionId);
+      session = views.session(sessionId, null);
+      expect(session.workflowMessage).toBeNull();
+      expect(session.interaction?.requestId).toBe("precedence-older");
+      expect(session.currentRunId).toBe("precedence-older");
+    } finally {
+      fixture.state.close();
+    }
+  }, 60_000);
+
+  it("delivers a terminal message of one run while another run is still active", async () => {
+    const fixture = await multiRunFixture("cross-run-terminal");
+    const { views, sessionId } = fixture;
+    try {
+      await fixture.addRun("cross-run-live");
+      await fixture.addRun("cross-run-terminal");
+      const terminalId = fixture.terminalMessage("cross-run-terminal");
+      fixture.setRunState("cross-run-terminal", "completed", "done");
+      // A pending terminal message is eligible on its own run, so the active run
+      // must not hold it back.
+      const session = views.session(sessionId, null);
+      expect(session.workflowMessage?.workflowMessageId).toBe(terminalId);
+      expect(session.workflowMessage?.runId).toBe("cross-run-terminal");
+      // The frame carries both the active run and the terminal run whose message
+      // the session must act on, and marks that terminal run current.
+      expect(session.runs.map((run) => run.runId)).toEqual([
+        "cross-run-live",
+        "cross-run-terminal",
+      ]);
+      expect(session.currentRunId).toBe("cross-run-terminal");
+      expect(session.activeRunCount).toBe(1);
+    } finally {
+      fixture.state.close();
+    }
+  }, 60_000);
+
+  it("does not let a waiting checkpoint in one run block another run's step", async () => {
+    const fixture = await multiRunFixture("checkpoint");
+    const { views, sessionId } = fixture;
+    try {
+      const checkpointRun = await fixture.addRun("checkpoint-run");
+      const otherRun = await fixture.addRun("checkpoint-other");
+      const held = fixture.createStep(
+        "checkpoint-run",
+        checkpointRun.attemptId,
+        "checkpoint-held",
+        "checkpoint",
+      );
+      // The checkpoint prompt was delivered and waits for its answer. A decision
+      // message starts no model turn, so it cannot hold back another run's step.
+      fixture.deliver(held.workflowMessageId);
+      const pending = fixture.createStep(
+        "checkpoint-other",
+        otherRun.attemptId,
+        "checkpoint-other",
+      );
+      expect(views.session(sessionId, null).workflowMessage?.workflowMessageId).toBe(
+        pending.workflowMessageId,
+      );
+      fixture.deliver(pending.workflowMessageId);
+      // Once the other run's message is delivered, that step's open model work is
+      // the next message even though the checkpoint still waits for its answer.
+      const session = views.session(sessionId, null);
+      expect(session.workflowMessage?.workflowMessageId).toBe(pending.workflowMessageId);
+      expect(session.currentRunId).toBe("checkpoint-other");
+      expect(session.activeRunCount).toBe(2);
+      // Both requests still wait, so the session keeps exactly one current one and
+      // the checkpoint answer path still resolves it by request ID.
+      expect(session.interaction?.requestId).toBe("checkpoint-held");
+      expect(fixture.serverState.getInteraction("checkpoint-held")?.status).toBe("pending");
+    } finally {
+      fixture.state.close();
+    }
+  }, 60_000);
+
+  it("interleaves agent turns of two runs and keeps one open turn per session", async () => {
+    const fixture = await multiRunFixture("interleave");
+    const { views, sessionId, serverState } = fixture;
+    try {
+      const first = await fixture.addRun("interleave-first");
+      const second = await fixture.addRun("interleave-second");
+      const firstStep = fixture.createStep("interleave-first", first.attemptId, "interleave-first");
+      const secondStep = fixture.createStep(
+        "interleave-second",
+        second.attemptId,
+        "interleave-second",
+      );
+      // The oldest pending message is the one the session must act on.
+      expect(views.session(sessionId, null).workflowMessage?.workflowMessageId).toBe(
+        firstStep.workflowMessageId,
+      );
+      fixture.deliver(firstStep.workflowMessageId);
+      const firstTurn = serverState.workflowMessages.startTurn({
+        workflowMessageId: firstStep.workflowMessageId,
+        workflowTurnId: "interleave-first-turn",
+        runId: "interleave-first",
+        targetSessionId: sessionId,
+      });
+      let session = views.session(sessionId, null);
+      expect(session.openWorkflowTurn?.workflowTurnId).toBe(firstTurn.workflowTurnId);
+      expect(session.currentRunId).toBe("interleave-first");
+      // A second open turn for the other run is an integrity error, not a choice.
+      expect(() =>
+        serverState.workflowMessages.startTurn({
+          workflowMessageId: firstStep.workflowMessageId,
+          workflowTurnId: "interleave-duplicate-turn",
+          runId: "interleave-first",
+          targetSessionId: sessionId,
+        }),
+      ).toThrow(/already has open turn/);
+      serverState.workflowMessages.endTurn({
+        workflowMessageId: firstStep.workflowMessageId,
+        workflowTurnId: firstTurn.workflowTurnId,
+        runId: "interleave-first",
+        targetSessionId: sessionId,
+        stopReason: "completed",
+      });
+      // After the first run's turn, the other run's step becomes current.
+      session = views.session(sessionId, null);
+      expect(session.openWorkflowTurn).toBeNull();
+      expect(session.workflowMessage?.workflowMessageId).toBe(secondStep.workflowMessageId);
+      expect(session.currentRunId).toBe("interleave-second");
+      fixture.deliver(secondStep.workflowMessageId);
+      const secondTurn = serverState.workflowMessages.startTurn({
+        workflowMessageId: secondStep.workflowMessageId,
+        workflowTurnId: "interleave-second-turn",
+        runId: "interleave-second",
+        targetSessionId: sessionId,
+      });
+      session = views.session(sessionId, null);
+      expect(session.openWorkflowTurn?.workflowTurnId).toBe(secondTurn.workflowTurnId);
+      expect(session.currentRunId).toBe("interleave-second");
+      expect(session.activeRunCount).toBe(2);
+      // A turn start is judged on the message's own run, not on which message the
+      // session currently names, so the first run's delivered step stays open.
+      expect(
+        views.canStartWorkflowTurn(
+          serverState.workflowMessages.require(firstStep.workflowMessageId),
+        ),
+      ).toBe(true);
+      expect(
+        views.canStartWorkflowTurn(
+          serverState.workflowMessages.require(secondStep.workflowMessageId),
+        ),
+      ).toBe(true);
+    } finally {
+      fixture.state.close();
+    }
+  }, 60_000);
+
+  it("queues follow-ups of two terminal runs one at a time", async () => {
+    const fixture = await multiRunFixture("followups");
+    const { views, sessionId, serverState, runs } = fixture;
+    try {
+      const first = await fixture.addRun("followup-first");
+      const second = await fixture.addRun("followup-second");
+      void first;
+      void second;
+      // Queue one follow-up per waiting run, then settle each run with a delivered
+      // terminal message and a completed terminal turn.
+      const queued = ["followup-first", "followup-second"].map((runId) => {
+        const followUp = runs.queueFollowUp({
+          runId,
+          requestId: `followup-${runId}`,
+          targetSessionId: sessionId,
+          actor: { type: "session", id: sessionId },
+          source: "workflow-tool",
+          prompt: `later ${runId}`,
+        });
+        const terminalId = fixture.terminalMessage(runId);
+        fixture.deliver(terminalId);
+        const turn = serverState.workflowMessages.startTurn({
+          workflowMessageId: terminalId,
+          runId,
+          targetSessionId: sessionId,
+        });
+        serverState.workflowMessages.endTurn({
+          workflowMessageId: terminalId,
+          workflowTurnId: turn.workflowTurnId,
+          runId,
+          targetSessionId: sessionId,
+          stopReason: "completed",
+        });
+        fixture.setRunState(runId, "completed", "done");
+        const message = serverState.workflowMessages.latestForSource(
+          "followUp",
+          followUp.followUp.followUpId,
+        );
+        if (message === undefined) throw new Error(`follow-up message missing for ${runId}`);
+        return { runId, workflowMessageId: message.workflowMessageId };
+      });
+      const firstFollowUp = queued[0] as { runId: string; workflowMessageId: string };
+      const secondFollowUp = queued[1] as { runId: string; workflowMessageId: string };
+      // Two completed runs queue their follow-ups one at a time: the oldest pending
+      // follow-up is current, and its run travels with it even though it ended.
+      let session = views.session(sessionId, null);
+      expect(session.workflowMessage?.workflowMessageId).toBe(firstFollowUp.workflowMessageId);
+      expect(session.workflowMessage?.kind).toBe("followUp");
+      expect(session.currentRunId).toBe(firstFollowUp.runId);
+      expect(session.runs.map((run) => run.runId)).toContain(firstFollowUp.runId);
+
+      fixture.deliver(firstFollowUp.workflowMessageId);
+      const firstTurn = serverState.workflowMessages.startTurn({
+        workflowMessageId: firstFollowUp.workflowMessageId,
+        runId: firstFollowUp.runId,
+        targetSessionId: sessionId,
+      });
+      // While the first follow-up turn is open, the second follow-up waits.
+      session = views.session(sessionId, null);
+      expect(session.openWorkflowTurn?.workflowTurnId).toBe(firstTurn.workflowTurnId);
+      expect(session.workflowMessage?.workflowMessageId).toBe(firstFollowUp.workflowMessageId);
+      serverState.workflowMessages.endTurn({
+        workflowMessageId: firstFollowUp.workflowMessageId,
+        workflowTurnId: firstTurn.workflowTurnId,
+        runId: firstFollowUp.runId,
+        targetSessionId: sessionId,
+        stopReason: "completed",
+      });
+      session = views.session(sessionId, null);
+      expect(session.workflowMessage?.workflowMessageId).toBe(secondFollowUp.workflowMessageId);
+      expect(session.currentRunId).toBe(secondFollowUp.runId);
+    } finally {
+      fixture.state.close();
+    }
+  }, 60_000);
+
+  it("cancels one run without disturbing the other run of the session", async () => {
+    const fixture = await multiRunFixture("cancel-one");
+    const { views, sessionId, queue } = fixture;
+    try {
+      const first = await fixture.addRun("cancel-first");
+      await fixture.addRun("cancel-second");
+      const firstStep = fixture.createStep("cancel-first", first.attemptId, "cancel-first");
+      const session = views.session(sessionId, null);
+      // The older run's step is selected first.
+      expect(session.workflowMessage?.runId).toBe("cancel-first");
+      expect(
+        queue.cancelWorkflowRun({ runId: "cancel-first", claimToken: "claim-cancel-first" }),
+      ).toBe(true);
+      const after = views.session(sessionId, null);
+      // Cancelling one run leaves the other run active and intact, and its own
+      // cancelled message and request no longer stand in front of the session.
+      expect(after.runs.map((run) => run.runId)).toEqual(["cancel-second"]);
+      expect(after.activeRunCount).toBe(1);
+      expect(after.currentRunId).toBe("cancel-second");
+      expect(after.workflowMessage).toBeNull();
+      expect(after.interaction).toBeNull();
+      expect(fixture.serverState.workflowMessages.require(firstStep.workflowMessageId).status).toBe(
+        "cancelled",
+      );
+    } finally {
+      fixture.state.close();
+    }
+  }, 60_000);
+
+  it("keeps the single-run session frame compatible", async () => {
+    const fixture = await multiRunFixture("single");
+    const { views, sessionId } = fixture;
+    try {
+      const only = await fixture.addRun("single-run");
+      const step = fixture.createStep("single-run", only.attemptId, "single-run");
+      const session = views.session(sessionId, null);
+      expect(session.runs.map((run) => run.runId)).toEqual(["single-run"]);
+      expect(session.currentRunId).toBe("single-run");
+      expect(session.run).toEqual(session.runs[0]);
+      expect(session.activeRunCount).toBe(1);
+      expect(session.workflowMessage?.workflowMessageId).toBe(step.workflowMessageId);
+    } finally {
+      fixture.state.close();
+    }
+  }, 60_000);
 });

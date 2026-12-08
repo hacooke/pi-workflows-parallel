@@ -23,7 +23,7 @@ async function setup() {
   };
 }
 
-function reserve(store: WorkflowRunQueueStore, runId = "run-1") {
+function reserve(store: WorkflowRunQueueStore, runId = "run-1", now?: string) {
   return store.reserveWorkflowRun({
     runId,
     workflowName: "echo",
@@ -34,6 +34,7 @@ function reserve(store: WorkflowRunQueueStore, runId = "run-1") {
     input: { task: "hello" },
     launchOptions: {},
     originSessionId: "session-1",
+    ...(now === undefined ? {} : { now }),
   });
 }
 
@@ -260,24 +261,126 @@ describe("workflow run queue in canonical SQLite", () => {
     store.close();
   });
 
-  it("rejects duplicate and concurrent session reservations", async () => {
+  it("queues and runs several interactive runs for one Pi session", async () => {
+    const { store } = await setup();
+    reserve(store, "run-1", new Date(1_000).toISOString());
+    reserve(store, "run-2", new Date(2_000).toISOString());
+    reserve(store, "run-3", new Date(3_000).toISOString());
+    expect(store.listSessionReservations("session-1").map((run) => run.runId)).toEqual([
+      "run-3",
+      "run-2",
+      "run-1",
+    ]);
+    expect(store.findSessionReservation("session-1")?.runId).toBe("run-3");
+    expect(store.findSessionReservationView("session-1")?.runId).toBe("run-3");
+    expect(store.listSessionReservationViews("session-1").map((run) => run.runId)).toEqual([
+      "run-3",
+      "run-2",
+      "run-1",
+    ]);
+
+    for (const runId of ["run-1", "run-2"]) {
+      expect(
+        store.claimWorkflowRun({
+          runId,
+          runnerId: `runner-${runId}`,
+          claimToken: `token-${runId}`,
+          leaseMs: 60_000,
+        }),
+      ).toBeDefined();
+      expect(store.markWorkflowRunRunning({ runId, claimToken: `token-${runId}` })).toBe(true);
+    }
+    expect(
+      store
+        .listSessionReservations("session-1")
+        .map((run) => `${run.runId}:${run.status}`)
+        .sort(),
+    ).toEqual(["run-1:running", "run-2:running", "run-3:queued"]);
+    expect(
+      store.state.connection
+        .prepare("SELECT count(*) AS count FROM run_queue WHERE origin_session_id = 'session-1'")
+        .get(),
+    ).toEqual({ count: 3 });
+    store.close();
+  });
+
+  it("rejects only a repeated run id, not a second run of the same session", async () => {
     const { store } = await setup();
     reserve(store);
     expect(() => reserve(store)).toThrow(/already reserved/);
-    expect(() => reserve(store, "run-2")).toThrow(
-      "Pi session session-1 already has active workflow run run-1 (queued). Wait for it to finish, inspect it, or cancel it before starting another run.",
+    expect(() => reserve(store, "run-2")).not.toThrow();
+    expect(store.listSessionReservations("session-1")).toHaveLength(2);
+    store.close();
+  });
+
+  it("excludes cancelled and completed runs from session reads", async () => {
+    const { store } = await setup();
+    reserve(store, "run-1", new Date(1_000).toISOString());
+    reserve(store, "run-2", new Date(2_000).toISOString());
+    expect(store.cancelWorkflowRun({ runId: "run-2" })).toBe(true);
+    expect(store.getWorkflowRun("run-2")?.status).toBe("cancelled");
+    expect(store.listSessionReservations("session-1").map((run) => run.runId)).toEqual(["run-1"]);
+
+    expect(
+      store.claimWorkflowRun({
+        runId: "run-1",
+        runnerId: "runner-1",
+        claimToken: "token-1",
+        leaseMs: 60_000,
+      }),
+    ).toBeDefined();
+    expect(store.completeWorkflowRun({ runId: "run-1", claimToken: "token-1" })).toBe(true);
+    expect(store.getWorkflowRun("run-1")?.status).toBe("done");
+    expect(store.listSessionReservations("session-1")).toEqual([]);
+    expect(store.findSessionReservation("session-1")).toBeUndefined();
+    expect(store.findSessionReservationView("session-1")).toBeUndefined();
+    expect(store.state.connection.prepare("SELECT count(*) AS count FROM run_queue").get()).toEqual(
+      {
+        count: 2,
+      },
     );
-    store.claimWorkflowRun({
-      runId: "run-1",
-      runnerId: "server",
-      claimToken: "park",
-      leaseMs: 10_000,
-    });
-    expect(store.parkWorkflowRun({ runId: "run-1", claimToken: "park" })).toBe(true);
-    expect(() => reserve(store, "run-2")).toThrow(
-      "Pi session session-1 already has active workflow run run-1 (parked). Wait for it to finish, inspect it, or cancel it before starting another run.",
+    store.close();
+  });
+
+  it("indexes and cascades session queue rows without a uniqueness rule", async () => {
+    const { store } = await setup();
+    const indexes = (
+      store.state.connection
+        .prepare(
+          "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'run_queue'",
+        )
+        .all() as Array<{ name: string; sql: string | null }>
+    ).filter((index) => !index.name.startsWith("sqlite_autoindex"));
+    expect(indexes.map((index) => index.name).sort()).toEqual([
+      "run_queue_claim_idx",
+      "run_queue_session_idx",
+    ]);
+    const uniqueIndexes = store.state.connection
+      .prepare("SELECT name FROM pragma_index_list('run_queue') WHERE \"unique\" = 1")
+      .all() as Array<{ name: string }>;
+    const uniqueColumns = uniqueIndexes.flatMap(
+      (index) =>
+        store.state.connection
+          .prepare(`SELECT name FROM pragma_index_info('${index.name}')`)
+          .all() as Array<{ name: string }>,
     );
-    expect(store.getWorkflowRun("run-2")).toBeUndefined();
+    expect(uniqueColumns.map((column) => column.name)).not.toContain("origin_session_id");
+    const sessionIndex = indexes.find((index) => index.name === "run_queue_session_idx");
+    expect(sessionIndex?.sql ?? "").not.toMatch(/UNIQUE/i);
+    const columns = store.state.connection
+      .prepare("SELECT name, desc FROM pragma_index_xinfo('run_queue_session_idx') WHERE key = 1")
+      .all() as Array<{ name: string; desc: number }>;
+    expect(columns).toEqual([
+      { name: "origin_session_id", desc: 0 },
+      { name: "created_at", desc: 1 },
+    ]);
+
+    reserve(store, "run-1", new Date(1_000).toISOString());
+    reserve(store, "run-2", new Date(2_000).toISOString());
+    store.state.connection.prepare("DELETE FROM runs WHERE run_id = 'run-1'").run();
+    expect(
+      store.state.connection.prepare("SELECT run_id AS runId FROM run_queue ORDER BY run_id").all(),
+    ).toEqual([{ runId: "run-2" }]);
     store.close();
   });
 
@@ -293,6 +396,12 @@ describe("workflow run queue in canonical SQLite", () => {
     reserve(store);
     expect(store.listWorkflowRuns()).toHaveLength(3);
     expect(store.findSessionReservation("session-1")?.runId).toBe("run-1");
+    expect(store.listSessionReservations("session-1").map((run) => run.runId)).toEqual(["run-1"]);
+    expect(
+      store.state.connection
+        .prepare("SELECT count(*) AS count FROM run_queue WHERE origin_session_id IS NULL")
+        .get(),
+    ).toEqual({ count: 2 });
     store.close();
   });
 

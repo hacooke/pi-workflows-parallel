@@ -86,8 +86,8 @@ export async function loadWorkflowFile(filePath: string): Promise<WorkflowDefini
     interopDefault: true,
     moduleCache: false,
     alias: {
-      "@osolmaz/pi-workflows/builtins": BUILTINS_ENTRY,
-      "@osolmaz/pi-workflows": SELF_ENTRY,
+      "@hacooke/pi-workflows-parallel/builtins": BUILTINS_ENTRY,
+      "@hacooke/pi-workflows-parallel": SELF_ENTRY,
       "pi-workflows": SELF_ENTRY,
     },
   });

@@ -1,0 +1,578 @@
+# Co-agent nodes
+
+Status: current
+
+A `co-agent` node runs a separate Pi worker in its own project directory. The
+worker reports progress and a final outcome through a durable report channel.
+The node completes on an accepted terminal report, not on a process exiting,
+a terminal becoming idle, or a printed message.
+
+This document is the current behaviour reference for the workflow-side
+contract. [`docs/WORKFLOWS.md`](WORKFLOWS.md) summarises the authoring surface,
+[`docs/SQLITE_STATE.md`](SQLITE_STATE.md) defines the durable rows, and
+[`docs/plans/2026-12-07-co-agent-node-integration-plan.md`](plans/2026-12-07-co-agent-node-integration-plan.md)
+records the implementation decisions.
+
+## Ownership and boundaries
+
+The transport, terminal naming, spawn, messaging, waiting, and shutdown layer
+is [`@hacooke/pi-co-agent`](https://github.com/hacooke/pi-co-agent). The
+workflow runtime owns only workflow semantics: the node contract, attempt
+identity, report validation, progress projection, recovery policy, missing-report
+recovery, and retention.
+
+The engine does not run `hc`, `herdr-app`, `tmux`, or any other terminal
+command. The backend is selected by `pi-co-agent` configuration and exposed to
+the child through `PI_CO_AGENT_STATE_DIR` and `PI_CO_AGENT_BACKEND`. A workflow
+may pass backend-specific spawn options through `backendOptions`, but the
+workflow package does not import a backend module.
+
+The workflow runner is the only consumer of the worker report inbox. The
+workflow server owns SQLite, claims, and runner supervision; it never opens the
+`pi-co-agent` state root.
+
+A co-agent worker is a separate Pi process. It does not share the origin Pi
+conversation, model history, or tool state. It receives the node prompt and the
+skills, tools, model, and working directory declared by the node. The node does
+not create a worktree; `projectCwd` must name an existing directory.
+
+### Runtime dependency
+
+`package.json` pins `@hacooke/pi-co-agent` to the published `0.2.0` package.
+The runtime is imported statically; the transport is a hard dependency of this
+package. A missing or incompatible installation fails at module load, before any
+workflow runs.
+
+This is a packaging contract only; the node contract in this document does not
+change.
+
+## Node contract
+
+```typescript
+import { coAgent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
+
+const worker = coAgent({
+  role: "fixer",
+  prompt: ({ input }) => `Fix this in the current project: ${(input as { task: string }).task}`,
+  projectCwd: "/absolute/path/to/the/worktree",
+  skills: ["sanity-check"],
+  allowedTools: ["read", "write", "edit", "bash"],
+  validate: (data) => data,
+  onMissingReport: "remind",
+  maxReportReminders: 2,
+  workerRetention: "on-failure",
+  recovery: "manual",
+});
+```
+
+`coAgent()` validates the definition immediately, like `agent()` and
+`compute()`.
+
+| Field                | Required | Default                         | Meaning                                                                                                                                                          |
+| -------------------- | -------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `role`               | yes      | —                               | Non-empty human label used in the progress update and viewer. It is not inserted into the worker prompt.                                                         |
+| `prompt`             | yes      | —                               | Prompt function evaluated once per attempt, with the normal node context.                                                                                        |
+| `projectCwd`         | yes      | —                               | Absolute existing worker directory. `..` segments are rejected. The node never creates a worktree.                                                               |
+| `skills`             | no       | none                            | Skill names passed to the worker. Empty or omitted means no skill. Names must be non-empty and unique.                                                           |
+| `allowedTools`       | no       | `read`, `write`, `edit`, `bash` | Exact worker tool allowlist. The runtime always adds `workflow_status`, `message_co_agent_parent`, and `drain_inbox`; listing or removing them is not possible.  |
+| `model`              | no       | Pi default                      | Exact provider/model identity for the worker.                                                                                                                    |
+| `thinking`           | no       | Pi default                      | One of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.                                                                                                |
+| `validate`           | no       | none                            | Validator for a `completed` report's `data`, before it becomes node output. May be async and must return JSON when it returns a value.                           |
+| `timeoutMs`          | no       | engine default (15 minutes)     | Common node deadline enforced by the engine. `null` disables only this deadline. The runtime adds no second deadline.                                            |
+| `statusDetail`       | no       | none                            | Common short label shown while the node runs.                                                                                                                    |
+| `onMissingReport`    | no       | `remind`                        | `remind` nudges a live idle worker; `fail` fails immediately when the worker stops without a terminal report.                                                    |
+| `maxReportReminders` | no       | `2`                             | Bounded reminder count for `remind`. Integer `0`–`2`. `0` fails immediately with the missing-report error. Rejected when `onMissingReport` is `fail`.            |
+| `workerRetention`    | no       | `never`                         | `never`, `always`, `on-success`, or `on-failure`. Decides whether the worker is closed after the terminal outcome.                                               |
+| `recovery`           | no       | `manual`                        | `manual` stops when a recorded worker provably vanished. `idempotent` allows one clean relaunch under the same attempt when that attempt's own worker vanished.  |
+| `backendOptions`     | no       | none                            | Plain-JSON, backend-specific spawn options. Keys must be non-empty; the object is cloned into a composed definition. The workflow never interprets these values. |
+
+The old fields `skillPath`, `resultSchema`, `paneRetention`, and
+`blockedRecovery` are rejected rather than ignored. Use `skills`, `validate`,
+`workerRetention`, and `onMissingReport` with `maxReportReminders` instead.
+
+`validate` runs only for a `completed` report. A validator rejection fails the
+node: the report is not stored as accepted, the message is acknowledged so it
+cannot redeliver, and the failure names the validator error. A `failed` or
+`aborted` report is a failure regardless of `data`.
+
+## Report schema
+
+A spawned worker reports through the `workflow_status` tool from the child
+bridge extension. The extension is loaded explicitly into the worker; it is
+never registered in the origin Pi session. A process without a co-agent spawn
+record cannot use the tool.
+
+```json
+{
+  "schema": "pi-workflows.co-agent-report.v1",
+  "state": "completed",
+  "message": "Fixed the parser and ran npm run check.",
+  "data": { "changed": ["src/parser.ts"] }
+}
+```
+
+| Field     | Required                            | Rules                                                                  |
+| --------- | ----------------------------------- | ---------------------------------------------------------------------- |
+| `schema`  | yes                                 | Exactly `pi-workflows.co-agent-report.v1`.                             |
+| `state`   | yes                                 | One of the states below.                                               |
+| `message` | terminal states; optional otherwise | String, at most 4 KiB. A terminal report requires a non-empty message. |
+| `data`    | no                                  | Plain JSON, canonical serialisation at most 64 KiB.                    |
+
+`data` is a JSON object or array. A weak model sometimes sends the same value
+as a JSON-encoded string; the child bridge parses that string back into the
+object or array it encodes before validation. Any other string, scalar, or
+unparseable JSON is passed through unchanged, so a node validator still sees
+what the worker actually sent and can reject it.
+
+Unknown fields are rejected. The child bridge validates before sending, and
+the runner parses and validates again; the engine never trusts the child for
+shape or size.
+
+| Worker state         | Inbox message type | Engine action                                                    |
+| -------------------- | ------------------ | ---------------------------------------------------------------- |
+| `working`            | `steer`            | Publish a `progress` update with status `running`; keep waiting. |
+| `blocked`            | `steer`            | Publish status `blocked`; keep waiting under the node timeout.   |
+| `paused`             | `steer`            | Publish status `waiting`; keep waiting under the node timeout.   |
+| `completed`          | `report`           | Validate `data` if configured, commit the node result, then ack. |
+| `failed` / `aborted` | `report`           | Commit the terminal report, fail the node, then ack.             |
+| `cancelled`          | `report`           | Commit the terminal report and follow the cancellation path.     |
+
+`blocked` and `paused` are not terminal. The node keeps waiting; a worker that
+reports `blocked` and then goes idle without a terminal report is subject to
+the missing-report policy.
+
+The generic `message_co_agent_parent` tool remains available for questions and
+steering. A plain-text message sent as type `report` is accepted as a terminal
+`completed` report whose message is the trimmed body and whose `data` is
+omitted. A plain-text `steer` is generic chat, not a progress report, and is
+acknowledged and ignored. A body that starts like JSON but is not a valid
+schema report is rejected as malformed instead of degrading into text.
+
+`workflow_status` is preferred because it carries the schema and structured
+data. The workflow side validates the same rules at both ends.
+
+`pi-co-agent` may also inject its own bounded quiet-run nudge that names
+`workflow_status`. That is transport delivery assurance for a spawned worker; it
+does not replace the workflow's missing-report policy described below.
+
+## Completion semantics
+
+The first accepted terminal report wins. `completed` is the only successful
+state:
+
+- `completed` → node `ok`, with the report message and optional validated
+  `data`.
+- `failed` or `aborted` → node failure with the report message.
+- `cancelled` → normal cancellation path.
+- The engine's existing node deadline produces `timed_out`.
+
+A worker becoming idle, finishing a turn, or exiting the backend is never
+success. The runtime drains the inbox, waits one bounded slice, then drains
+again; a report that lands just before the worker stops is still accepted. If
+the worker is gone and no report exists, the node fails with a message that
+names the terminal and its last observed state.
+
+A later terminal report from the same attempt is acknowledged and ignored. An
+accepted report is recorded on the attempt row, so a redelivery or a resumed
+runner does not accept a second terminal result.
+
+### Missing report
+
+When a live worker goes idle without a terminal report, `onMissingReport`
+decides what happens:
+
+- `remind` (default) sends up to `maxReportReminders` nudges (default and
+  maximum: two). The nudge names `workflow_status` and the terminal states.
+  Each accepted reminder is recorded durably before it is sent, so the attempt
+  row keeps the reminder history even if the send fails or the runner stops.
+- No reminder is sent while the worker is working, after cancellation, after a
+  pause, or after an accepted report.
+- Exhaustion fails the node with a clear missing-report error. It never leaves
+  the run waiting silently.
+- `fail` sends no reminder and fails on the first idle observation without a
+  terminal report.
+
+The reminder bound is per attempt row. An adopted attempt continues from the
+durable reminder count already recorded on its row; it does not reset that
+history.
+
+## Per-run orchestrator inbox
+
+Each run has one durable participant inbox:
+
+```text
+pi-workflows-run-<sanitized-runId>
+```
+
+It is a real `pi-co-agent` inbox, not a terminal and not a Pi turn. It has no
+model and no terminal address. One key per run, not per attempt: a resumed run
+reuses the key, so a report from an adopted worker is found without a
+cross-attempt map. Parallel workers in one run remain distinguishable because
+each message carries the child's own inbox key as `taskId`.
+
+The runner creates the inbox before spawning, so a worker's first report cannot
+race mailbox creation. The key is kept across resume, adoption, and attempt
+changes. It is purged only when the run is terminal and no retained worker can
+still report: by the engine at the terminal transition, or by the operator
+command after it closes the last open attempt row, as described under
+[retention](#retention-and-cancellation) and
+[the operator command](#operator-command-for-retained-and-ambiguous-attempts).
+
+### Drain, commit, ack
+
+The order is mandatory:
+
+1. `receiveCoAgentMessages` leases pending messages from the run inbox.
+2. Parse and validate the report body.
+3. Commit a progress update with the message id as the idempotency key, or
+   commit the first terminal report for the child.
+4. Acknowledge the message only after the commit succeeds.
+
+If the runner loses its claim, the commit throws `ClaimLostError`; the message
+stays unacknowledged, the lease expires, and the next runner redelivers it. A
+crash after commit but before ack is also safe: the stored accepted report id
+makes the second processing a no-op. This is the same at-least-once shape as
+the rest of the durable workflow runtime.
+
+The orchestrator routes by `taskId` first and then by the sender key. Messages
+from a closed, released, or superseded attempt are acknowledged and ignored
+after a diagnostic record; they cannot grow the inbox forever. Read receipts
+(`control` messages) are acknowledged silently and never become workflow
+updates.
+
+Malformed reports are acknowledged and ignored; they produce a durable drain
+diagnostic but never become a terminal result, so a worker that sends only
+malformed reports still follows the missing-report path. A `completed` report
+whose `data` the node validator rejects is also acknowledged without being
+stored, and fails the node. Stale messages, malformed messages, duplicates, and
+ack failures are recorded in a `co-agent.drain` update instead of disappearing
+silently.
+
+Commit writes go through the runner-backed store (HCO-79), so the runner
+commits the workflow update or node result and the server sees only the
+committed transition.
+
+### Waiting
+
+The runner does not busy-poll. It drains the inbox, then waits one bounded
+`pi-co-agent` slice (30 seconds), then drains again. A report that arrives while
+the worker is still working is noticed at the next drain; a report written at
+the end of a turn is drained immediately after the wait returns. The engine's
+node deadline and cancellation are forwarded through the wait's `AbortSignal`.
+
+## Durable attempt state
+
+Each node attempt has one `co_agent_attempts` row, created before the spawn and
+cascading with its node attempt and run. It records the backend id, returned
+terminal name, child inbox key, per-run orchestrator key, launch status
+(`launching`, `launched`, `adopted`, `closed`, `ambiguous`), last error, the
+accepted terminal report, and the bounded reminder count and time.
+
+The accepted report is stored on the row (`report_id`, `report_state`,
+`report_payload_hash`, `reported_at`). The first report wins with one guarded
+update. `report_payload_hash` references the immutable report body; the message
+(4 KiB) and serialized `data` (64 KiB) are bounded by the store.
+
+Spawn names are deterministic but not user-facing:
+
+- The workflow builds a short logical name from a hash of
+  `runId + nodeId + attemptId` plus a readable node slug.
+- `pi-co-agent` owns the `co-agent-` terminal prefix and adds it once.
+- The workflow persists the terminal name and inbox key returned by spawn and
+  never recomputes or shortens them.
+
+Launch, launch confirmation, adoption, ambiguity, report, reminder, and close
+writes record one run event and one run resource revision in the same
+transaction. The row never diverges from the run claim that authorised it. See
+[SQLITE_STATE.md](SQLITE_STATE.md) for the exact schema and transaction rules.
+
+## Recovery, adoption, and ambiguity
+
+Recovery is adopt-first. A new runner never kills a worker just because the
+runner restarted, and never spawns a duplicate beside one it cannot disprove.
+
+The runtime reads every non-closed attempt row of the node, newest attempt
+first by `node_attempts.attempt_number`, never by the mutable `updated_at`. It
+then decides:
+
+| Durable evidence                                                                   | Action                                                                                                                                                  |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The row already holds an accepted terminal report                                  | Reuse that report as the answer. No worker wait and no second spawn.                                                                                    |
+| Recorded backend id resolves to a `live` terminal                                  | Adopt the worker and keep waiting; do not interrupt or kill it.                                                                                         |
+| Recorded backend id resolves to `finished` or `killed`                             | Adopt only to drain a report that landed before it stopped. If no report exists, fail with that terminal state.                                         |
+| Recorded backend id is unknown, or the terminal state is neither live nor finished | Apply the recovery policy. The stored identity is treated as gone; the state is named in the diagnostic.                                                |
+| No backend id, and exactly one terminal name carries the attempt hash              | Adopt that worker.                                                                                                                                      |
+| No backend id, and several terminals carry the attempt hash                        | Mark the row `ambiguous`, adopt nothing, kill nothing, and stop with a blocker. Ambiguity is never retried, whatever `recovery` says.                   |
+| No backend id, and no terminal carries the attempt hash                            | Apply the recovery policy.                                                                                                                              |
+| More than one non-closed attempt row for the node                                  | Mark every affected row `ambiguous` and stop with a blocker. There is no safe way to tell which worker belongs to which attempt, so nothing is spawned. |
+
+A worker adopted from an earlier attempt stays bound to its own attempt row:
+reports, reminders, and the close write belong there, while the node result
+belongs to the current attempt. A recovery note records that binding.
+
+A resumed run keeps the interrupted attempt id only while that id still owns
+recoverable worker state: no row yet, an open row, or a closed row with an
+accepted report. A row closed without a report, which is what park or cancel
+cleanup leaves behind, cannot launch again under the same id, so the node
+resumes as a fresh attempt with its own deterministic worker name. A closed row
+that does hold an accepted report is replayed instead of spawning a second
+worker for work already reported; a closed row without one is a blocker, never a
+duplicate launch.
+
+### Recovery policy
+
+- `manual` (default): a worker that provably no longer exists stops the node
+  with a blocker. The row is closed with the reason so it cannot block later
+  attempts forever.
+- `idempotent`: when the current attempt's own worker provably vanished, the
+  row is marked `ambiguous` and then one clean relaunch is recorded under the
+  same attempt and deterministic name. When an earlier attempt's worker
+  vanished, that dead row is marked and closed, and the current attempt spawns
+  its own worker.
+- Ambiguity is never a retry path. Several matching terminals or several open
+  rows keep their evidence open and produce a blocker. An unreadable backend
+  response marks the row `ambiguous` and closes it, so it cannot block a later
+  attempt forever; no worker is adopted or killed in either case.
+- A blocker names the run, node, attempt, stored terminal name, backend id when
+  known, launch status, accepted-report state, and last observed state.
+- No recovery path kills a running worker. The recorded worker is left for
+  inspection.
+
+A lost claim is rethrown and the fenced runner stops writing. It must not
+touch another runner's worker or row.
+
+## Retention and cancellation
+
+`workerRetention` applies to every terminal outcome, including an adopted
+worker:
+
+| Value        | Worker after `completed` | After `failed`, `aborted`, `timed_out`, or `cancelled` |
+| ------------ | ------------------------ | ------------------------------------------------------ |
+| `never`      | closed                   | closed                                                 |
+| `always`     | kept                     | kept                                                   |
+| `on-success` | kept                     | closed                                                 |
+| `on-failure` | closed                   | kept                                                   |
+
+Closing uses the `pi-co-agent` API: interrupt the current turn, then close the
+worker. The runtime never runs a backend command. A close failure is recorded
+with the attempt row and does not hide the node outcome.
+
+A retained worker is a deliberate leftover. The runtime records a
+`co-agent.retention` update that names the terminal, backend id, outcome, and
+retention policy, and says what an operator can do. That next step is manual
+inspection or closure in the terminal backend, and then
+[`pi-workflows co-agent close`](#operator-command-for-retained-and-ambiguous-attempts)
+to mark the retained row closed and purge the finished run's inbox.
+
+Node timeout, run cancellation, and engine shutdown all abort the node signal.
+The runtime interrupts and closes the worker according to retention, then
+records the close. A claimed runner that lost its claim stops instead of
+cleaning up another runner's worker.
+
+Before the run goes terminal, the engine waits for that teardown, so a
+`cancelled`, `timed_out`, or `failed` run does not leave a worker the run can no
+longer see. The wait is bounded by `coAgentAbortCleanupGraceMs` (60 seconds by
+default), because a real backend needs seconds to interrupt and close. A shell
+action keeps its own shorter bound. When the grace expires, the run still goes
+terminal and the engine records `co_agent_cleanup_incomplete` with the grace and
+the attempt, so the missing `co_agent_closed` event is never the only evidence
+that a worker may still be live. It never records a close that did not happen.
+
+At the terminal run transition, the runtime probes every open attempt row. It
+purges the run inbox only when no retained worker is still live; a finished or
+unknown worker can never report again, so an old row cannot keep the mailbox
+forever. A probe that cannot answer keeps the inbox and records the reason. The
+cleanup result is part of the terminal run event as
+`pi-workflows.co-agent-run-cleanup.v1`. Cleanup is best effort and never turns
+a terminal run into a failed one.
+
+## Viewer projection
+
+Co-agent nodes use the `◉` glyph. The widget and viewer derive every worker
+fact from durable records, never from terminal text and never from a
+viewer-only copy:
+
+- the latest attempt row: role from the definition snapshot, terminal name,
+  launch status, accepted report, reminder count and time;
+- the latest `progress` update: `running`, `blocked`, or `waiting`;
+- the run result: whether the node settled while its attempt row stayed open on
+  a recorded worker, which means the worker was retained.
+
+An accepted report decides the worker state first, then a durable `closed` or
+`ambiguous` launch status, then the latest progress status. A node with no
+attempt row and no progress renders `pending` rather than a guessed worker.
+
+`agentStatus` and `turn` are deferred fields in the projection. No publisher
+sets them today, so the viewer reads `null`; do not claim that backend agent
+status or a turn number is shown.
+
+## Operator command for retained and ambiguous attempts
+
+`pi-workflows co-agent` is the operator surface for attempt rows. It is a thin
+client of the run protocol: the workflow server reads and writes the
+`co_agent_attempts` row, and no part of this path controls a worker.
+
+```bash
+pi-workflows co-agent list [runId] [--open] [--json]
+pi-workflows co-agent close <runId> <nodeId> [attemptId] [--reason <text>] [--json]
+```
+
+`list` prints one header per run — run id, run status, open attempt count, and
+whether the terminal run's participant inbox is unblocked — and then one line
+per attempt: node, attempt id, launch status, terminal name, backend id,
+accepted report state, reminder count, and the `retained`, `ambiguous`,
+`closed`, and `closable` facts. The last reminder time, the stored error, and
+the close refusal each get their own indented line. Without `runId` the command
+reads every run and prints only runs that hold a matching attempt; `--open`
+drops closed rows; `--json` prints the receipts exactly as the server returned
+them, as one array with one receipt per run.
+
+`close` marks one row `closed`. It requires the run and node, and the attempt id
+when a node has more than one row; without an attempt id it closes the newest
+row of that node. The reason defaults to `closed by operator`, and an earlier
+stored error stays readable inside that reason. The receipt reports whether the
+row was already closed, the open attempt count, whether the inbox is now
+unblocked, the run's participant inbox key, and the terminal and backend
+identity with the limit repeated: if that worker is still live, close it in its
+terminal backend.
+
+A close also removes the run's participant inbox when the receipt says nothing
+blocks it any more — the run is terminal and no open row is left. The engine
+purges that inbox only at the run's terminal transition, and a retained row is
+only closable afterwards, so the operator close is the only path that can purge
+a finished run's leftover mailbox. The workflow server never opens the transport
+state root, so the purge runs in the operator's own client through the
+`pi-co-agent` API, and its outcome is part of the output: `purged`, `skipped`
+with the reason, or `failed` with the error. A skip never reads as a purge, and
+a purge never runs while another attempt could still report. `--json` prints one
+`pi-workflows.co-agent-close-output.v1` object: `{ schema, receipt, purge }`.
+
+### Exact safety limits
+
+- A close is refused while any runner owns the run claim. The store checks the
+  lease owner, so the operator path never overrides a claim and cannot race a
+  runner that is still writing attempt rows.
+- A close is refused while the run is not terminal and the row carries a worker
+  (`launching`, `launched`, or `adopted`). Only `launched` and `adopted` record a
+  confirmed worker; `launching` is a launch intent or a crashed spawn. Any of
+  them may still report into the attempt and its node may still accept the
+  report, so closing would silently disable a working node. Finish or cancel the
+  run, or close the worker in its backend, and close the row afterwards.
+- An `ambiguous` row is always closable: the runtime adopted and killed nothing,
+  so the row is evidence that only blocks a later attempt.
+- A row on a terminal run is closable whatever its launch status, including a
+  `launching` row that a crashed runner left behind.
+- Closing an already closed row reports `alreadyClosed` and writes nothing. It is
+  a reported no-op, never a silent one.
+- The command never kills, interrupts, adopts, messages, or retries a worker.
+  `pi-co-agent` ships no CLI, the workflow server never opens its state root, and
+  no backend command is run for an operator close.
+- The close itself writes only the durable row. The inbox purge runs after it in
+  the operator client, and only when the receipt reports the run terminal with no
+  open attempt row left; another open attempt, a non-terminal run, a missing
+  transport package, or a purge error all leave the mailbox in place and say so
+  in the output. The server never opens the transport state root and never runs a
+  backend command, and the engine's terminal-transition cleanup still applies its
+  liveness probe when it runs first.
+
+### HCO-80 review notes
+
+- N1 (a cross-attempt adoption update is labelled `action: "spawn"`): the
+  operator command reads attempt rows, not run events, so it neither shows nor
+  fixes that label. Left open.
+- N2 (`probeOpenAttempt` treats any `getTerminal` error as gone): unchanged. A
+  close removes the row instead of relying on the probe, and the operator purge
+  is an explicit action on a closed row, so an unanswerable probe can neither
+  keep nor purge a mailbox by itself. Telling "absent" from "cannot answer"
+  needs a transport API answer, not a store change.
+- N3 (`coAgentUsed` is process history): unchanged. A run resumed after its
+  co-agent node replayed still skips cleanup in that process. The close removes
+  the blocking row, but it cannot make the engine run a cleanup it does not
+  attempt.
+- N4 (an unknown state is treated as provably gone, and a settled retained row
+  can replay for a new attempt): the close is idempotent per row and reports
+  `alreadyClosed` instead of repeating a write. No operator retry or adopt
+  command is shipped, so no operator path can duplicate an attempt.
+
+## Other current limits
+
+- Workers are local. The node has no remote-target field; the durable inbox
+  state root is machine-local, so a remote worker cannot report.
+- Completion is report-only. There is no `completion: "exit"` policy; a clean
+  exit without a report is a missing report, not success.
+- Graph execution is sequential. The runtime creates one orchestrator per node
+  execution and does not yet dispatch parallel co-agent siblings through a
+  shared per-run orchestrator.
+- A retained worker is not interrupted when its terminal report is accepted;
+  retention deliberately leaves it for inspection. Use `never` when a worker
+  must not keep running after its result is accepted.
+- The node never creates a worktree. Choose `projectCwd` explicitly.
+- There is no operator adopt or retry command. A recovery blocker retried the
+  run, or a node with `recovery: "idempotent"`, is still the relaunch path.
+- An aborted co-agent node gets a bounded cleanup grace (2 s) from the engine
+  before the terminal run is persisted. A backend interrupt plus close that takes
+  longer finishes afterwards: the attempt row stays open in that window, and a
+  caller that closes the store before the late close lands loses the
+  `co_agent_closed` record and its run-inbox purge. The `cancel-timeout` E2E
+  scenario waits for the durable row instead of asserting on the window; see
+  [`examples/co-agent-e2e/README.md`](../examples/co-agent-e2e/README.md).
+
+## Built-in examples and skill
+
+- `co-agent-minimal` is discoverable. It starts one worker on one task, has no
+  worker skill, keeps the worker on failure, and returns the accepted report
+  state, message, and optional data.
+- `co-agent-reviewed` is deliberately non-discoverable. Start it by the exact
+  ref `builtin:co-agent-reviewed`. It shows a `validate` callback,
+  `onMissingReport: "fail"`, read-only tools, and an explicit failure branch.
+- The `co-agent-minimal` skill starts the minimal workflow with one complete
+  input. It reminds the model that the workflow completes only on a terminal
+  worker report.
+
+Both built-ins require the co-agent runtime dependency described above. Their
+worker prompts use `workflow_status`; the node contract and report rules are the
+same for hand-written workflows.
+
+## Interactive E2E scenarios
+
+The manual live suite for this contract lives in
+[`examples/co-agent-e2e/`](../examples/co-agent-e2e/README.md). Eight
+non-discoverable scenario workflows cover the sequential shapes that can run
+today: plan → three sequential developers → reviewer, a valid and an invalid
+report contract, an idle worker with two reminders then failure, cancel and
+timeout mid-run, runner restart with adoption, a retained worker driven through
+`pi-workflows co-agent list/close`, a nested coordinator that spawns its own two
+workers, and two concurrent runs with separate participant inboxes. Parallel
+co-agent fan-out inside one run is listed but blocked by HCO-85: graph execution
+is still sequential.
+
+```bash
+npm run build
+node scripts/live-e2e-co-agent.mjs --list-scenarios
+node scripts/live-e2e-co-agent.mjs --model PROVIDER/MODEL --scenario report-contract
+node scripts/live-e2e-co-agent.mjs --model PROVIDER/MODEL --scenario all
+```
+
+The scenario code is transport-agnostic: the live harness supplies the real
+backend, model, stores, and shipped CLI, while `test/co-agent-e2e-scenarios.test.ts`
+runs the same scenario functions against a scripted fake transport over a real
+`InboxStore` and `WorkflowRunStore`. So the automated suite proves the paths
+without a model or a terminal, and the live run proves the transport. Without
+`--scenario`, the script still runs the four original transport phases.
+
+## Verification
+
+The test matrix covers spawn with and without skills, tool defaults and unions,
+every report state, validator rejection, first-report-wins, duplicate delivery,
+malformed reports, missing-report reminders and exhaustion, cancellation,
+timeout, retention policies, adoption of live and finished workers, ambiguity,
+manual and idempotent recovery, cross-attempt adoption, concurrent runs,
+runner-protocol store calls, the child bridge, the viewer projection, the
+terminal inbox cleanup, and the HCO-80 operator surface: list filters and
+fields, an operator close that unblocks the open-attempt query, a refused close
+for a running attempt and for a claimed run, idempotent close receipts, and the
+text and JSON output.
+
+A real end-to-end run needs a configured `pi-co-agent` backend and an
+authenticated worker model. That live check is a manual validation step, not
+part of the automated unit suite.

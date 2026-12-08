@@ -74,7 +74,7 @@ recovery, and detached-process control are not part of this correction.
 
 ## Display correction completion evidence
 
-Completed in [PR #87](https://github.com/osolmaz/pi-workflows/pull/87), merged by rebase on
+Completed in [PR #87](https://github.com/hacooke/pi-workflows/pull/87), merged by rebase on
 2026-09-07. The merged tree matches tested head `aa8c6b35668b1884169632239d93254d7b823585`.
 The task branch was removed. This closes the earlier label, control, test, and documentation gap.
 Review also found and corrected list-cache invalidation on runner activity changes.
@@ -104,7 +104,7 @@ tool timeout and did not complete the intended workflow timeout. The fixture now
 180-second tool arguments explicitly. Only the completed final run counts as final validation.
 Temporary files were removed and the output credential check passed.
 
-All four [final CI jobs](https://github.com/osolmaz/pi-workflows/actions/runs/34140233315) passed:
+All four [final CI jobs](https://github.com/hacooke/pi-workflows/actions/runs/34140233315) passed:
 `check`, `e2e`, `installed-e2e`, and `tui`. There were no inline or issue comments to resolve.
 No package was released or installed into an active user profile. Live workflow state was not
 changed. Headless recovery and detached-process control remain outside this correction.
@@ -132,7 +132,7 @@ findings. All four CI jobs passed; the check job needed an unchanged retry after
 a lease-renewal test timed out. That test also passed locally in the full suite
 and a focused run.
 
-[PR #85](https://github.com/osolmaz/pi-workflows/pull/85) was rebase-merged on
+[PR #85](https://github.com/hacooke/pi-workflows/pull/85) was rebase-merged on
 2026-09-07. The branch was removed. The final live-model run was
 `20260907T033236999Z-live-model-e2e-8c53326e`, with reported cost $0.0004163409.
 No Pi Workflows installation or live run was changed. Recovery of an installed

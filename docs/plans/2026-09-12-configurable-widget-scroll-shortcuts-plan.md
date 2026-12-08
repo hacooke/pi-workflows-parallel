@@ -9,9 +9,9 @@ status: approved
 
 ## Goal
 
-Let a user who installs both `@osolmaz/pi-workflows` and `pi-background-tasks` keep, move, or turn off the workflow widget scroll shortcuts through one documented mechanism, without patching `node_modules`. Keep today's defaults when no configuration exists. Register no shortcut for a direction that fails validation, instead of silently falling back. Show the effective keys in the widget hint. Cover the default, remapped, disabled, and invalid paths with tests, and document the mechanism and the conflict.
+Let a user who installs both `@hacooke/pi-workflows-parallel` and `pi-background-tasks` keep, move, or turn off the workflow widget scroll shortcuts through one documented mechanism, without patching `node_modules`. Keep today's defaults when no configuration exists. Register no shortcut for a direction that fails validation, instead of silently falling back. Show the effective keys in the widget hint. Cover the default, remapped, disabled, and invalid paths with tests, and document the mechanism and the conflict.
 
-Tracked as `osolmaz/pi-workflows#90`.
+Tracked as `hacooke/pi-workflows#90`.
 
 ## Observed failure
 
@@ -21,7 +21,7 @@ With both packages installed, pi reports at startup:
 
 The extension registers `shift+up` and `shift+down` in `src/extension/index.ts` for `sessionView.scrollUp` and `sessionView.scrollDown`. Pi keys extension shortcuts by the lowercased literal key string in one map and keeps only the last registration, so the widget scroll-down binding stops working, and the surviving binding depends on package load order. A user can only fix this by patching `node_modules` today.
 
-Reported environment: pi 0.85.1, `@osolmaz/pi-workflows` 0.16.10, `pi-background-tasks` 2.5.0. The reporter worked around it by moving the widget scroll to `ctrl+alt+up` and `ctrl+alt+down`.
+Reported environment: pi 0.85.1, `@hacooke/pi-workflows-parallel` 0.16.10, `pi-background-tasks` 2.5.0. The reporter worked around it by moving the widget scroll to `ctrl+alt+up` and `ctrl+alt+down`.
 
 Two Pi facts bound the solution. `registerShortcut` accepts a key, not a named action, and `~/.pi/agent/keybindings.json` governs Pi's own keybinding ids, so a user cannot remap an extension shortcut there. Pi also exposes no shortcut conflict information to extensions, so the extension cannot detect the collision itself. The fix has to live in pi-workflows and reach the end state by choosing what this extension registers.
 
@@ -94,7 +94,7 @@ Only `/home/onur/repos/pi-workflows`. The change may edit the extension source, 
 - Do not add arbitrary limits to user-visible output.
 - Automated tests must not call a real model and must not write outside temp directories. Every test that loads the extension stubs `PI_WORKFLOWS_CONFIG_DIR` to a temp directory through the existing `makeTempDir` helper.
 - Respect the dependency boundaries in `slophammer.yml`. `src/workflows` never imports pi or the other layers, and `src/extension` and `src/viewer` may import `src/workflows` and never each other.
-- Use Conventional Commits for commit messages and the pull request title, and cite `osolmaz/pi-workflows#90` in the pull request body. Add no coding-agent branding.
+- Use Conventional Commits for commit messages and the pull request title, and cite `hacooke/pi-workflows#90` in the pull request body. Add no coding-agent branding.
 
 ## Verification
 

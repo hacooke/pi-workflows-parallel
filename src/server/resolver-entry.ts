@@ -69,8 +69,12 @@ export async function resolveWorkflowLaunch(
   // Otherwise a wrong input shape (for example a JSON-encoded string) is only
   // rejected inside the supervised runner, which crashes the runner and parks
   // the run with no error in the launching session.
+  //
+  // The parser is async-capable (`WorkflowValueParser` returns `MaybePromise`),
+  // so it must be awaited: a floating rejection would emit the launch result
+  // first and then kill this process, burying the definition error in a crash.
   if (Object.hasOwn(request, "input") && resolved.definition.input !== undefined) {
-    resolved.definition.input(request.input);
+    await resolved.definition.input(request.input);
   }
   return {
     schema: "pi-workflows.resolved-launch.v1",

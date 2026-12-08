@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/osolmaz/pi-workflows/blob/main/protocol/client.v1.schema.json",
+  "$id": "https://github.com/hacooke/pi-workflows/blob/main/protocol/client.v1.schema.json",
   "title": "Pi Workflows client protocol version 1",
   "oneOf": [
     {

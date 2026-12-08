@@ -1,12 +1,12 @@
 [package]
 name = "pi-workflows"
-version = "0.17.7"
+version = "0.1.0"
 edition = "2021"
 description = "Terminal client and live relay for pi-workflows server state"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/osolmaz/pi-workflows"
-homepage = "https://github.com/osolmaz/pi-workflows"
+repository = "https://github.com/hacooke/pi-workflows"
+homepage = "https://github.com/hacooke/pi-workflows"
 documentation = "https://docs.rs/pi-workflows"
 keywords = ["workflow", "terminal", "replay", "pi"]
 categories = ["command-line-utilities", "development-tools"]

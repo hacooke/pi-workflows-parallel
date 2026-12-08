@@ -178,7 +178,7 @@ export function inspectPiwClient(options: PiwClientOptions = {}): PiwClientInspe
     return {
       ok: false,
       kind: "missing",
-      message: `The pi-workflows package at ${root} has no readable version, so no client can be checked. Reinstall @osolmaz/pi-workflows.`,
+      message: `The pi-workflows package at ${root} has no readable version, so no client can be checked. Reinstall @hacooke/pi-workflows-parallel.`,
     };
   }
 

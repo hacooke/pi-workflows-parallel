@@ -70,7 +70,7 @@ Interactive agent steps will keep their full model prompts while appearing as co
 
 ### Integration repositories
 
-- Release the package from `osolmaz/pi-workflows`.
+- Release the package from `hacooke/pi-workflows`.
 - Update the exact package pin and upstream record in `osolmaz/onurpi`.
 - Update the source monitor skill in `osolmaz/tools`, then run its sync script.
 
@@ -417,7 +417,7 @@ Use the real installed Pi runtime without a real model or destructive target:
 
 ## Required commands
 
-Run in `osolmaz/pi-workflows` before release:
+Run in `hacooke/pi-workflows` before release:
 
 ```bash
 npm run check

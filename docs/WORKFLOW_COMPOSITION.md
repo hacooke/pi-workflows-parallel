@@ -28,7 +28,7 @@ path and SHA-256 hash.
 A TypeScript workflow definition is both executable code and a typed contract. Its input parser and exit parsers provide runtime validation and TypeScript inference from one declaration.
 
 ```typescript
-import { agent, compute, defineWorkflow } from "@osolmaz/pi-workflows";
+import { agent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 type RepairInput = { task: string };
 type Fixed = { summary: string };
@@ -83,7 +83,7 @@ export default defineWorkflow({
 Direct imports are the normal TypeScript interface. `includeWorkflow()` checks the mapped input and makes the child exit names available to the parent definition.
 
 ```typescript
-import { agent, compute, defineWorkflow, includeWorkflow } from "@osolmaz/pi-workflows";
+import { agent, compute, defineWorkflow, includeWorkflow } from "@hacooke/pi-workflows-parallel";
 import repair from "./repair.workflow.js";
 
 export default defineWorkflow({

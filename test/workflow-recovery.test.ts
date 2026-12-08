@@ -150,24 +150,24 @@ it("rejects a second launch from a consumed handoff even after the first run fin
   }
 });
 
-it("prevents concurrent recovery siblings and cancels the sole queued child", async () => {
+it("prevents concurrent recovery siblings and cancels the queued child", async () => {
   const f = await fixture();
   const server = new WorkflowServer({ databasePath: f.databasePath, claimPollMs: 60_000 });
   const client = new WorkflowClient({ databasePath: f.databasePath });
   try {
     await server.start();
     f.run("root");
-    const source = { rootRunId: "root", runId: "root", messageId: "terminal-root" };
+    f.start("root");
+    const source = f.recovery.sourceForLaunch("session");
     f.reserve("first");
     f.recovery.attach("first", source);
-    expect(() => f.reserve("second")).toThrow(
-      "Pi session session already has active workflow run first (queued). Wait for it to finish, inspect it, or cancel it before starting another run.",
+    expect(() => f.recovery.sourceForLaunch("session")).toThrow(
+      "already started recovery run first",
     );
     expect(await client.request({ operation: "run.cancel", runId: "first" })).toMatchObject({
       outcome: "accepted",
     });
     expect(f.queue.getWorkflowRun("first")?.status).toBe("cancelled");
-    expect(f.queue.getWorkflowRun("second")).toBeUndefined();
     expect(f.queue.getWorkflowRun("root")?.status).toBe("failed");
   } finally {
     await client.close();

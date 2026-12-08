@@ -1,10 +1,14 @@
-# pi-workflows
+# pi-workflows-parallel
+
+> A fork of [pi-workflows](https://github.com/osolmaz/pi-workflows) by Onur Solmaz, published independently as `@hacooke/pi-workflows-parallel`. This is not the upstream package.
+>
+> This release adds co-agent workflow nodes that run each worker in its own Pi process, and allows one Pi session to run multiple interactive workflows concurrently. The core graph engine and documentation are derived from upstream.
 
 <p align="center">
-  <img src="assets/cover.svg" alt="pi-workflows: a representative multi-step workflow graph with plan, implement, verify, review, a fix loop, and a clean finish" width="880">
+  <img src="assets/cover.svg" alt="pi-workflows-parallel: a representative multi-step workflow graph with plan, implement, verify, review, a fix loop, and a clean finish" width="880">
 </p>
 
-pi-workflows is a workflow extension for the [Pi coding agent](https://pi.dev).
+pi-workflows-parallel is a workflow extension for the [Pi coding agent](https://pi.dev).
 It lets you define multi-step agent workflows as TypeScript graphs and trigger
 them at any point in a Pi conversation with `/workflow`. A standalone terminal
 viewer shows each run live.
@@ -19,22 +23,22 @@ principles behind the engine and its public parts.
 ## Install
 
 ```bash
-pi install npm:@osolmaz/pi-workflows
+pi install npm:@hacooke/pi-workflows-parallel
 ```
 
 You can also install directly from GitHub:
 
 ```bash
-pi install git:github.com/osolmaz/pi-workflows
+pi install git:github.com/hacooke/pi-workflows
 ```
 
 Or try the npm package without installing it:
 
 ```bash
-pi -e npm:@osolmaz/pi-workflows
+pi -e npm:@hacooke/pi-workflows-parallel
 ```
 
-The Pi package includes the extension and six optional skills:
+The Pi package includes the extension and seven optional skills:
 
 - `pi-workflows` teaches the agent how to operate and author workflows.
 - `monitor` starts and operates the built-in monitor workflow.
@@ -42,6 +46,7 @@ The Pi package includes the extension and six optional skills:
 - `autodoc` records an existing plan in canonical documentation.
 - `autoimplement` implements an existing plan and verifies the result.
 - `sanity-check` reviews whether a contribution is necessary, and whether it is focused and well supported.
+- `co-agent-minimal` starts the built-in co-agent workflow: one worker on one bounded task. The worker runs in its own Pi process and project directory, and the workflow completes on its terminal report. Co-agent nodes require the `@hacooke/pi-co-agent` runtime; see the [co-agent reference](docs/CO_AGENT.md).
 
 Pi discovers these skills when it loads the package. Use `pi config` to disable
 the extension, all bundled skills, or one skill independently. The equivalent
@@ -51,7 +56,7 @@ settings entry below keeps the extension and disables only `monitor`:
 {
   "packages": [
     {
-      "source": "npm:@osolmaz/pi-workflows",
+      "source": "npm:@hacooke/pi-workflows-parallel",
       "skills": ["-skills/monitor"]
     }
   ]
@@ -98,7 +103,7 @@ Put a workflow file in `.pi/workflows/` (project) or `~/.pi/agent/workflows/`
 
 ```typescript
 // .pi/workflows/echo.workflow.ts
-import { agent, defineWorkflow } from "@osolmaz/pi-workflows";
+import { agent, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "echo",
@@ -126,9 +131,16 @@ stops the active run; `/workflow cancel <run-id>` can also cancel a named stale
 run when no live owner holds it. A checkpoint waits until `/workflow answer
 <json-or-text>` supplies its input.
 
+One Pi session can own several runs. The widget shows the current run plus the
+active-run count, and `/workflow status` lists every run of the session with its
+state. `/workflow select <run-id>` chooses the run the widget shows, and
+`/workflow select` follows the current run again. `pause`, `resume`, `cancel`,
+and `status` accept a run id; without one they act on the selected or current
+run and say which run they used when the session holds more than one.
+
 Trailing text becomes `{ task: "..." }`, and `--input-json {"key": "value"}`
 passes arbitrary input. The names `answer`, `cancel`, `list`, `pause`, `resume`,
-and `status` are reserved and rejected as workflow names.
+`select`, and `status` are reserved and rejected as workflow names.
 
 A workflow can also expose [settings that change during a
 run](docs/2026-08-25-workflow-settings.md) and queue [normal follow-up work
@@ -154,7 +166,7 @@ default character limit; a workflow can set one explicitly with
 A workflow can import another workflow and connect its named exits without copying its nodes:
 
 ```typescript
-import { compute, defineWorkflow, includeWorkflow } from "@osolmaz/pi-workflows";
+import { compute, defineWorkflow, includeWorkflow } from "@hacooke/pi-workflows-parallel";
 import autoplan from "./autoplan.workflow.js";
 
 export default defineWorkflow({
@@ -217,9 +229,11 @@ target again after repair and stops when the same issue and target evidence
 return without progress. Project and global workflows can replace the built-in
 `monitor` by using the same file name.
 
-A monitor occupies the session's one active workflow slot. If its runner or the
-server stops during the shell wait, the run parks and repeats that idempotent wait
-node when the server resumes it.
+A monitor is one interactive run beside every other run of the same Pi session.
+A session may hold several runs at once, but it still takes one model turn at a
+time, so an observing monitor does not reserve the whole conversation. If its
+runner or the server stops during the shell wait, the run parks and repeats that
+idempotent wait node when the server resumes it.
 
 Because interactive agent steps run in the origin conversation, you can have a
 long discussion first and then trigger a workflow that builds on it. The
@@ -309,9 +323,45 @@ TypeScript function. A `notify` node writes a durable message for the Pi
 session that started the run. An `action` or `shell` node must declare an
 `idempotentEffect(...)` or `manualEffect(...)` recovery contract before it can
 perform a side effect. A `checkpoint` node ends the run in a `waiting` state so
-a human can pick it up. On top of `agent`, the `decision` helper asks
+a human can pick it up. A `co-agent` node runs one separate Pi worker in its
+own project directory and completes on that worker's durable terminal report,
+not on process exit or an idle terminal. On top of `agent`, the `decision` helper asks
 the model to pick from a fixed set of choices and validates the answer, and
 `decisionEdge` routes on the result with compile-time case checking.
+
+You can delegate one bounded task to a worker through the built-in
+`co-agent-minimal` workflow:
+
+```text
+/workflow co-agent-minimal Inspect the build configuration and report which checks run on commit. Read-only; do not edit or commit.
+```
+
+Or ask Pi to use the `co-agent-minimal` skill. `co-agent-reviewed` is a
+non-discoverable reference example with structured validation and a failure
+branch; start it by the exact ref `builtin:co-agent-reviewed`. A worker reports
+progress and its final outcome through the `workflow_status` tool. Missing a
+final report fails the node after bounded reminders. A retained worker is left
+for manual inspection, or closure, in its terminal backend. Inspect the attempt
+rows without SQL and stop a retained or ambiguous row from blocking the run
+inbox:
+
+```bash
+pi-workflows co-agent list            # every run with an attempt
+pi-workflows co-agent list <runId> --json
+pi-workflows co-agent close <runId> <nodeId> [attemptId]
+```
+
+The close writes only the durable attempt row: it never kills, interrupts, or
+adopts a worker, and it refuses an attempt on a running workflow or a claimed
+run, so a live worker is only ever closed in its own terminal backend. Once the
+last open row of a finished run is closed, the command also purges that run's
+participant inbox through the co-agent API, and it prints `purged`, `skipped`,
+or `failed` with the reason. The workflow server never opens the transport state
+root. There is no operator adopt or retry command.
+
+Co-agent nodes require `@hacooke/pi-co-agent` 0.2.0. The package pins that exact
+published version, and the runtime is imported statically. The
+[co-agent reference](docs/CO_AGENT.md) records the contract and current limits.
 
 Running steps can publish durable [workflow updates](docs/WORKFLOW_UPDATES.md),
 including progress counts and ETA data.
@@ -323,10 +373,13 @@ and [docs/SQLITE_STATE.md](docs/SQLITE_STATE.md) for the on-disk run format.
 
 Resource managers keep long-running automation aligned with current external state. They store desired state in `spec` and report observed state through conditions and `status`, then reconcile a deduplicated resource key whenever an event or retry makes it ready.
 
-Put `*.resource-manager.ts` files in `.pi/resource-managers/` or `~/.pi/agent/resource-managers/`. Import the API from `@osolmaz/pi-workflows/resource-managers`:
+Put `*.resource-manager.ts` files in `.pi/resource-managers/` or `~/.pi/agent/resource-managers/`. Import the API from `@hacooke/pi-workflows-parallel/resource-managers`:
 
 ```typescript
-import { conditionTrue, defineResourceManager } from "@osolmaz/pi-workflows/resource-managers";
+import {
+  conditionTrue,
+  defineResourceManager,
+} from "@hacooke/pi-workflows-parallel/resource-managers";
 
 export default defineResourceManager({
   name: "example",

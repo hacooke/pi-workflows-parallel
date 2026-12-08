@@ -19,6 +19,7 @@ import {
   type ResolvedResource,
 } from "@earendil-works/pi-coding-agent";
 import { PROMPT_CEILING_CHARS } from "../workflows/prompt-evidence.js";
+import type { AgentThinkingLevel } from "../workflows/types.js";
 
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const MAX_AGENTS = 8;
@@ -45,7 +46,7 @@ const RESERVED_EXTENSION_NAMES = new Set([
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 export type PiAgentTool = "read" | "grep" | "find" | "ls";
-export type PiAgentThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type PiAgentThinkingLevel = AgentThinkingLevel;
 
 export type PiAgentRequest = {
   id: string;
@@ -659,7 +660,7 @@ async function isPiWorkflowsExtension(
   ) {
     return true;
   }
-  if (resource?.metadata.source.includes("@osolmaz/pi-workflows")) return true;
+  if (resource?.metadata.source.includes("@hacooke/pi-workflows-parallel")) return true;
   let directory = resource?.metadata.baseDir ?? path.dirname(extensionPath);
   for (let depth = 0; depth < 8; depth += 1) {
     signal.throwIfAborted();
@@ -684,9 +685,9 @@ function isPiWorkflowsManifest(
   extensionPath: string,
 ): boolean {
   if (!isRecord(value)) return false;
-  let ownsPiWorkflows = value.name === "@osolmaz/pi-workflows";
+  let ownsPiWorkflows = value.name === "@hacooke/pi-workflows-parallel";
   for (const field of ["dependencies", "peerDependencies", "optionalDependencies"] as const) {
-    if (isRecord(value[field]) && "@osolmaz/pi-workflows" in value[field]) {
+    if (isRecord(value[field]) && "@hacooke/pi-workflows-parallel" in value[field]) {
       ownsPiWorkflows = true;
     }
   }

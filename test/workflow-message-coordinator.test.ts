@@ -104,6 +104,10 @@ function view(message: WorkflowMessage): WorkflowSessionView {
   return {
     schema: "pi-workflows.session-view.v1",
     sessionId: "session-1",
+    runs: [],
+    currentRunId: null,
+    activeRunCount: 0,
+    pendingRunCount: 0,
     run: null,
     interaction: null,
     workflowMessage: sessionMessage(message),
@@ -1070,7 +1074,79 @@ describe("WorkflowMessageCoordinator", () => {
       expect(sent[1]?.details).toMatchObject({ workflowMessageId: "next-step" });
     },
   );
+
+  it("delivers one server-selected message at a time across runs", async () => {
+    const coordinator = new WorkflowMessageCoordinator();
+    const branch: Record<string, unknown>[] = [];
+    const sent: string[] = [];
+    let idle = true;
+    const ctx = {
+      isIdle: () => idle,
+      hasPendingMessages: () => false,
+      sessionManager: { getBranch: () => branch },
+    } as never;
+    const sendMessage = vi.fn((entry: { details: { workflowMessageId: string } }) => {
+      sent.push(entry.details.workflowMessageId);
+      branch.push({
+        type: "custom_message",
+        id: `entry-${sent.length}`,
+        details: entry.details,
+      });
+      idle = false;
+      coordinator.startTurn();
+    });
+    const request = vi.fn(async (options: Record<string, unknown>) =>
+      acceptedServerRequest(options),
+    );
+    const sync = () =>
+      coordinator.synchronize({ sendMessage } as never, clientDouble(request), ctx);
+
+    // The session carries two runs, but the server names one current message.
+    coordinator.updateView(multiRunView(runFollowUp("second-message", "run-2"), "run-2"));
+    await sync();
+    expect(sent).toEqual(["second-message"]);
+
+    idle = true;
+    coordinator.endTurn("completed", "reply-2");
+    await sync();
+    expect(coordinator.activeTurnMessage()).toBeUndefined();
+
+    // The other run becomes current in a later snapshot, and only then reaches Pi.
+    coordinator.updateView(multiRunView(followUpMessage(), "run-1"));
+    await sync();
+    expect(sent).toEqual(["second-message", "follow-up-message"]);
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+  });
 });
+
+/** A follow-up message of its own run with verified content. */
+function runFollowUp(workflowMessageId: string, runId: string): WorkflowMessage {
+  const base = followUpMessage();
+  const content: WorkflowMessage["content"] = { ...base.content, details: { workflowMessageId } };
+  return {
+    ...base,
+    workflowMessageId,
+    runId,
+    sourceId: runId,
+    contentDigest: contentDigestOf(content),
+    content,
+  };
+}
+
+/** A session view that carries two runs and one server-selected message. */
+function multiRunView(message: WorkflowMessage, currentRunId: string): WorkflowSessionView {
+  const runs = ["run-1", "run-2"].map((runId) => ({
+    schema: "pi-workflows.session-run-view.v1",
+    runId,
+  }));
+  return {
+    ...view(message),
+    runs: runs as unknown as WorkflowSessionView["runs"],
+    currentRunId,
+    activeRunCount: runs.length,
+    pendingRunCount: 0,
+  };
+}
 
 /** A step message with its own identity, verified content, and request. */
 function stepMessage(

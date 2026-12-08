@@ -86,7 +86,7 @@ where they sit. That removes the duplicate from the prompt without touching
 
 ## Scope
 
-In scope, inside `osolmaz/pi-workflows` only:
+In scope, inside `hacooke/pi-workflows` only:
 
 - `src/workflows/prompt-evidence.ts`, new.
 - `src/builtins/change-verification.workflow.ts`, to export its evidence view.

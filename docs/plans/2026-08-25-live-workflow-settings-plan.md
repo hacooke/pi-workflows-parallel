@@ -46,7 +46,7 @@ import {
   defineWorkflow,
   settingsRoute,
   workflowSettings,
-} from "@osolmaz/pi-workflows";
+} from "@hacooke/pi-workflows-parallel";
 
 type Settings = {
   instructions: string[];

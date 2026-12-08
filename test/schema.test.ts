@@ -4,6 +4,7 @@ import {
   agent,
   assistantMessage,
   checkpoint,
+  coAgent,
   compute,
   defineWorkflow,
   idempotentEffect,
@@ -17,9 +18,19 @@ import {
   errorMessage,
   isAbortLikeError,
 } from "../src/workflows/errors.js";
+import {
+  DEFAULT_CO_AGENT_REPORT_REMINDERS,
+  MAX_CO_AGENT_REPORT_REMINDERS,
+  assertValidCoAgentNode,
+} from "../src/workflows/schema.js";
 import { allowSettingsPath, settingsRoute, workflowSettings } from "../src/workflows/settings.js";
 import { createDefinitionSnapshot, workflowStateDatabasePath } from "../src/workflows/store.js";
 import type { WorkflowDefinition, WorkflowEdge } from "../src/workflows/types.js";
+import {
+  CO_AGENT_COMMS_TOOLS,
+  DEFAULT_CO_AGENT_ALLOWED_TOOLS,
+  PI_THINKING_LEVELS,
+} from "../src/workflows/types.js";
 import { makeTempDir } from "./helpers.js";
 
 const validNodes = { start: compute({ run: () => 1 }) };
@@ -230,6 +241,278 @@ describe("node constructors", () => {
     expect(() => checkpoint({ summary: 1 as never })).toThrow(/summary/);
     expect(() => checkpoint({ run: "x" as never })).toThrow(/run/);
     expect(checkpoint().nodeType).toBe("checkpoint");
+  });
+
+  it("accepts a minimal co-agent node and every optional field", () => {
+    const base = { role: "reviewer", prompt: () => "review it", projectCwd: "/repo" };
+    const minimal = coAgent(base);
+    expect(minimal.nodeType).toBe("co-agent");
+    expect(minimal).toEqual({ nodeType: "co-agent", ...base });
+
+    const full = coAgent({
+      ...base,
+      skills: ["reviewer", "python-review"],
+      allowedTools: ["read", "bash"],
+      model: "openai/gpt-5",
+      thinking: "high",
+      timeoutMs: 60_000,
+      validate: (data) => data,
+      onMissingReport: "remind",
+      maxReportReminders: 0,
+      workerRetention: "on-failure",
+      recovery: "idempotent",
+      backendOptions: { worker: { bare: true } },
+      statusDetail: "reviewing",
+    });
+    expect(full.nodeType).toBe("co-agent");
+    expect(full.skills).toEqual(["reviewer", "python-review"]);
+    expect(full.workerRetention).toBe("on-failure");
+    expect(full.backendOptions).toEqual({ worker: { bare: true } });
+  });
+
+  it("validates every co-agent thinking level", () => {
+    for (const thinking of PI_THINKING_LEVELS) {
+      expect(
+        coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", thinking }).thinking,
+      ).toBe(thinking);
+    }
+    expect(PI_THINKING_LEVELS).toEqual(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    expect(() =>
+      coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", thinking: "fast" as never }),
+    ).toThrow(/thinking must be one of/);
+  });
+
+  it("validates every co-agent retention and recovery value", () => {
+    for (const workerRetention of ["always", "never", "on-success", "on-failure"] as const) {
+      expect(
+        coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", workerRetention })
+          .workerRetention,
+      ).toBe(workerRetention);
+    }
+    expect(() =>
+      coAgent({
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        workerRetention: "on-any" as never,
+      }),
+    ).toThrow(/workerRetention must be one of/);
+    for (const recovery of ["manual", "idempotent"] as const) {
+      expect(
+        coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", recovery }).recovery,
+      ).toBe(recovery);
+    }
+    expect(() =>
+      coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", recovery: "auto" as never }),
+    ).toThrow(/recovery must be manual or idempotent/);
+  });
+
+  it("validates co-agent required fields", () => {
+    const node = (overrides: Record<string, unknown>) =>
+      assertValidCoAgentNode({
+        nodeType: "co-agent",
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        ...overrides,
+      } as never);
+    expect(() => node({ role: undefined })).toThrow(/requires a non-empty role/);
+    expect(() => node({ role: "  " })).toThrow(/requires a non-empty role/);
+    expect(() => node({ role: 5 })).toThrow(/requires a non-empty role/);
+    expect(() => node({ prompt: "no" })).toThrow(/requires a prompt function/);
+    expect(() => node({ projectCwd: undefined })).toThrow(/requires a non-empty projectCwd/);
+    expect(() => node({ projectCwd: "" })).toThrow(/requires a non-empty projectCwd/);
+    expect(() => node({ projectCwd: 3 })).toThrow(/requires a non-empty projectCwd/);
+    expect(() => node({ projectCwd: "repo" })).toThrow(/projectCwd must be an absolute path/);
+    expect(() => node({ projectCwd: "./repo" })).toThrow(/projectCwd must be an absolute path/);
+    expect(() => node({ projectCwd: "/repo/../other" })).toThrow(
+      /projectCwd must not contain a '\.\.' segment/,
+    );
+    expect(() => node({ projectCwd: "/repo/nested" })).not.toThrow();
+  });
+
+  it("validates co-agent skills", () => {
+    const node = (skills: unknown) =>
+      assertValidCoAgentNode({
+        nodeType: "co-agent",
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        skills,
+      } as never);
+    expect(() => node("skill")).toThrow(/skills must be non-empty skill names/);
+    expect(() => node([""])).toThrow(/skills must be non-empty skill names/);
+    expect(() => node([5])).toThrow(/skills must be non-empty skill names/);
+    expect(() => node(["a", "a"])).toThrow(/skills must be unique/);
+    expect(() => node([])).not.toThrow();
+    expect(() => node(["a", "b"])).not.toThrow();
+  });
+
+  it("validates co-agent allowedTools", () => {
+    const node = (allowedTools: unknown) =>
+      coAgent({
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        allowedTools: allowedTools as never,
+      });
+    expect(() => node(["read", "read"])).toThrow(/unique exact tool names/);
+    expect(() => node(["bad tool"])).toThrow(/unique exact tool names/);
+    expect(() => node(["workflow"])).toThrow(/unique exact tool names/);
+    // The runtime unions its comms tools; listing them stays valid and explicit.
+    expect(node(["read", "workflow_status"]).allowedTools).toEqual(["read", "workflow_status"]);
+  });
+
+  it("validates co-agent model, timeout, and validate shapes", () => {
+    const node = (overrides: Record<string, unknown>) =>
+      coAgent({
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        ...overrides,
+      } as never);
+    expect(() => node({ model: "" })).toThrow(/model must be a non-empty/);
+    expect(() => node({ model: 5 })).toThrow(/model must be a non-empty/);
+    expect(node({ model: "deepseek/deepseek-v4-flash" }).model).toBe("deepseek/deepseek-v4-flash");
+    expect(node({ timeoutMs: null }).timeoutMs).toBeNull();
+    expect(node({ timeoutMs: 1500 }).timeoutMs).toBe(1500);
+    expect(node({ timeoutMs: () => 1500 }).timeoutMs).toBeTypeOf("function");
+    expect(() => node({ timeoutMs: 0 })).toThrow(/timeoutMs must be null, a finite positive/);
+    expect(() => node({ validate: "schema" })).toThrow(/validate must be a function/);
+    expect(node({ validate: () => 1 }).validate).toBeTypeOf("function");
+  });
+
+  it("validates the co-agent missing-report policy", () => {
+    const node = (overrides: Record<string, unknown>) =>
+      coAgent({
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        ...overrides,
+      } as never);
+    expect(node({ onMissingReport: "remind" }).onMissingReport).toBe("remind");
+    expect(node({ onMissingReport: "fail" }).onMissingReport).toBe("fail");
+    expect(() => node({ onMissingReport: "retry" })).toThrow(
+      /onMissingReport must be remind or fail/,
+    );
+    // 0 keeps `remind` and sends no nudge: a silent idle worker fails at once.
+    expect(node({ maxReportReminders: 0 }).maxReportReminders).toBe(0);
+    expect(node({ maxReportReminders: 2 }).maxReportReminders).toBe(2);
+    expect(MAX_CO_AGENT_REPORT_REMINDERS).toBe(2);
+    expect(DEFAULT_CO_AGENT_REPORT_REMINDERS).toBe(2);
+    expect(node({ maxReportReminders: MAX_CO_AGENT_REPORT_REMINDERS }).maxReportReminders).toBe(
+      MAX_CO_AGENT_REPORT_REMINDERS,
+    );
+    expect(() => node({ onMissingReport: "fail", maxReportReminders: 1 })).toThrow(
+      /maxReportReminders cannot be set when onMissingReport is fail/,
+    );
+    expect(() => node({ onMissingReport: "fail", maxReportReminders: 0 })).toThrow(
+      /maxReportReminders cannot be set when onMissingReport is fail/,
+    );
+    expect(node({ maxReportReminders: undefined }).maxReportReminders).toBeUndefined();
+    expect(() => node({ maxReportReminders: -1 })).toThrow(/maxReportReminders must be an integer/);
+    expect(() => node({ maxReportReminders: 1.5 })).toThrow(
+      /maxReportReminders must be an integer/,
+    );
+    expect(() => node({ maxReportReminders: MAX_CO_AGENT_REPORT_REMINDERS + 1 })).toThrow(
+      /maxReportReminders must be an integer/,
+    );
+    expect(() => node({ maxReportReminders: "2" })).toThrow(
+      /maxReportReminders must be an integer/,
+    );
+  });
+
+  it("validates co-agent backendOptions shape", () => {
+    const node = (backendOptions: unknown) =>
+      coAgent({
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        backendOptions: backendOptions as never,
+      });
+    expect(() => node(null)).toThrow(/backendOptions must be an object/);
+    expect(() => node([])).toThrow(/backendOptions must be an object/);
+    expect(() => node("worker")).toThrow(/backendOptions must be an object/);
+    expect(() => node({ " ": true })).toThrow(/backendOptions keys must be non-empty/);
+    expect(node({ worker: { bare: true } }).backendOptions).toEqual({ worker: { bare: true } });
+    expect(node({ list: [1, "two", null], nested: { deep: [true] } }).backendOptions).toEqual({
+      list: [1, "two", null],
+      nested: { deep: [true] },
+    });
+  });
+
+  it("rejects backendOptions that composition cannot deep-copy", () => {
+    const node = (backendOptions: unknown) =>
+      coAgent({
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        backendOptions: backendOptions as never,
+      });
+    expect(() => node({ worker: () => undefined })).toThrow(
+      /backendOptions\.worker must be a JSON value/,
+    );
+    expect(() => node({ worker: new Map() })).toThrow(
+      /backendOptions\.worker must be a plain JSON value/,
+    );
+    expect(() => node({ bad: Number.NaN })).not.toThrow();
+    const shared = { enabled: true };
+    expect(() => node({ a: shared, b: shared })).not.toThrow();
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(() => node(cyclic)).toThrow(/backendOptions\.self must not contain cycles/);
+  });
+
+  it("exports the documented co-agent tool defaults", () => {
+    expect(CO_AGENT_COMMS_TOOLS).toEqual([
+      "workflow_status",
+      "message_co_agent_parent",
+      "drain_inbox",
+    ]);
+    expect(DEFAULT_CO_AGENT_ALLOWED_TOOLS).toEqual(["read", "write", "edit", "bash"]);
+    expect(
+      coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo" }).allowedTools,
+    ).toBeUndefined();
+  });
+
+  it("rejects the removed co-agent contract fields", () => {
+    const node = (overrides: Record<string, unknown>) =>
+      assertValidCoAgentNode({
+        nodeType: "co-agent",
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        ...overrides,
+      } as never);
+    expect(() => node({ skillPath: "skills/review" })).toThrow(
+      /skillPath is not supported anymore; use skills/,
+    );
+    expect(() => node({ resultSchema: "{ type: object }" })).toThrow(
+      /resultSchema is not supported anymore; use validate/,
+    );
+    expect(() => node({ paneRetention: "always" })).toThrow(
+      /paneRetention is not supported anymore; use workerRetention/,
+    );
+    expect(() => node({ blockedRecovery: "manual" })).toThrow(
+      /blockedRecovery is not supported anymore; use onMissingReport and maxReportReminders/,
+    );
+  });
+
+  it("validates co-agent nodes inside a workflow definition", () => {
+    expect(() =>
+      define({
+        nodes: {
+          work: coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo" }),
+        },
+        startAt: "work",
+      }),
+    ).not.toThrow();
+    expect(() =>
+      define({
+        nodes: { work: { nodeType: "co-agent", role: "r" } as never },
+        startAt: "work",
+      }),
+    ).toThrow(/requires a prompt function/);
   });
 });
 

@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { WorkflowSessionRunView, WorkflowSessionView } from "../client/view.js";
+import { sessionRunSelection } from "./run-selection.js";
 import { widgetRunInput } from "./session-run-adapter.js";
 import { buildWidgetView } from "./widget.js";
 
@@ -9,6 +10,8 @@ const WIDGET_SCROLL_STEP = 3;
 /** Client-backed projection of the server-owned run into the origin Pi session. */
 export class SessionWorkflowView {
   private session: WorkflowSessionView | null = null;
+  /** The run the widget shows: the explicit selection, else the current run. */
+  private run: WorkflowSessionRunView | null = null;
   private scroll: number | null = null;
   private shownScroll = 0;
   private maxScroll = 0;
@@ -38,13 +41,29 @@ export class SessionWorkflowView {
   }
 
   update(session: WorkflowSessionView, ctx: ExtensionContext): void {
-    const run = session.run;
-    if (run === null) {
-      this.session = session;
+    this.session = session;
+    const previousRun = this.adopt(sessionRunSelection.current(session));
+    if (this.run === null) {
       this.clearWidget(ctx);
       return;
     }
-    const previousRun = this.session?.run;
+    this.staleReason = null;
+    // Keep the last window that holds rows, because a window that follows a row
+    // too large for the frame holds none and has no row to count back from.
+    if (this.run.nodes.length > 0) this.lastWindowStart = this.run.nodeStart;
+    this.notifyTransition(previousRun, this.run, ctx);
+    this.render(ctx);
+  }
+
+  /**
+   * Adopt the resolved run. Scroll position, node window, and focus belong to
+   * one run, so they reset when the resolved run or its focus changes, and an
+   * asked-for window still lands where the user scrolled.
+   */
+  private adopt(run: WorkflowSessionRunView | null): WorkflowSessionRunView | null {
+    const previousRun = this.run;
+    this.run = run;
+    if (run === null) return previousRun;
     const focus = run.currentNode ?? run.waitingOn ?? undefined;
     if (previousRun?.runId !== run.runId || this.focus !== focus) {
       this.scroll = null;
@@ -55,7 +74,7 @@ export class SessionWorkflowView {
         this.pendingScroll = null;
         this.lastWindowStart = null;
       }
-    } else if (previousRun !== undefined && nodeWindowChanged(previousRun, run)) {
+    } else if (nodeWindowChanged(previousRun, run)) {
       // An asked-for window arrived: show its top after scrolling down or its
       // bottom after scrolling up, so the view continues where the user was.
       if (this.pendingScroll !== null) {
@@ -65,13 +84,7 @@ export class SessionWorkflowView {
         this.pendingScroll = null;
       }
     }
-    this.session = session;
-    this.staleReason = null;
-    // Keep the last window that holds rows, because a window that follows a row
-    // too large for the frame holds none and has no row to count back from.
-    if (run.nodes.length > 0) this.lastWindowStart = run.nodeStart;
-    this.notifyTransition(previousRun, session, ctx);
-    this.render(ctx);
+    return previousRun;
   }
 
   /**
@@ -86,11 +99,19 @@ export class SessionWorkflowView {
 
   setActionHint(hint: string | undefined, ctx: ExtensionContext): void {
     this.actionHint = hint;
-    if (this.session?.run !== null) this.render(ctx);
+    if (this.run !== null) this.render(ctx);
   }
 
   refresh(ctx: ExtensionContext): void {
-    if (this.session?.run === null || this.session === null) {
+    const session = this.session;
+    if (session === null) {
+      this.clearWidget(ctx);
+      return;
+    }
+    // A selection can change between snapshots, so a refresh resolves the run
+    // again instead of reusing the run the last snapshot resolved.
+    this.adopt(sessionRunSelection.current(session));
+    if (this.run === null) {
       this.clearWidget(ctx);
       return;
     }
@@ -107,6 +128,7 @@ export class SessionWorkflowView {
 
   clear(ctx: ExtensionContext): void {
     this.session = null;
+    this.run = null;
     this.scroll = null;
     this.shownScroll = 0;
     this.maxScroll = 0;
@@ -138,8 +160,8 @@ export class SessionWorkflowView {
   }
 
   private scrollBy(ctx: ExtensionContext, delta: number): void {
-    const run = this.session?.run;
-    if (this.session === null || run === null || run === undefined) return;
+    const run = this.run;
+    if (run === null) return;
     const current = this.scroll ?? this.shownScroll;
     const next = Math.max(0, Math.min(this.maxScroll, current + delta));
     // Only a key press at an edge of the loaded window asks for the adjacent
@@ -176,9 +198,17 @@ export class SessionWorkflowView {
   }
 
   private render(ctx: ExtensionContext): void {
-    const run = this.session?.run;
-    if (run === null || run === undefined) return;
+    const run = this.run;
+    const session = this.session;
+    if (run === null || session === null) return;
     const input = widgetRunInput(run);
+    // The widget shows one run at a time. The compact selector and the header
+    // count come from the same snapshot, so they never mix runs.
+    const sessionRuns = {
+      runs: session.runs.length > 0 ? session.runs : [run],
+      activeRunCount: session.activeRunCount,
+      pendingRunCount: session.pendingRunCount,
+    };
     const render = (
       width = Number.POSITIVE_INFINITY,
       theme?: Parameters<typeof buildWidgetView>[6],
@@ -197,6 +227,8 @@ export class SessionWorkflowView {
         this.staleReason ?? run.display.reason,
         run.display.controls,
         this.scrollHint,
+        input.coAgents,
+        sessionRuns,
       );
       this.shownScroll = view.scroll;
       this.maxScroll = view.maxScroll;
@@ -222,14 +254,12 @@ export class SessionWorkflowView {
   }
 
   private notifyTransition(
-    previousRun: WorkflowSessionView["run"] | undefined,
-    session: WorkflowSessionView,
+    previousRun: WorkflowSessionRunView | null,
+    run: WorkflowSessionRunView,
     ctx: ExtensionContext,
   ): void {
-    const run = session.run;
-    if (run === null) return;
     const status = run.display.status;
-    const decision = session.interaction?.kind === "decision";
+    const decision = this.session?.interaction?.kind === "decision";
     const shouldNotify =
       isTerminalStatus(status) ||
       (status === "waiting" && (decision || previousRun?.display.status !== "waiting")) ||

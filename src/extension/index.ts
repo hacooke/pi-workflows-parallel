@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { BUILTIN_WORKFLOW_METADATA } from "../builtins/metadata.js";
 import { verifyTelegramTokenFile, writeDecisionChannelProfile } from "../channels/config.js";
 import { WorkflowClient } from "../client/client.js";
 import type { ClientResponse } from "../client/protocol.js";
-import type {
-  ClientInteractiveRequest,
-  WorkflowRunQueueView,
-  WorkflowSessionMessage,
-  WorkflowSessionView,
+import {
+  isWorkflowSessionView,
+  type ClientInteractiveRequest,
+  type WorkflowRunQueueView,
+  type WorkflowSessionMessage,
+  type WorkflowSessionView,
 } from "../client/view.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
 import type { WorkflowMessageContent } from "../state/workflow-messages.js";
@@ -32,6 +32,8 @@ import {
   parseResourceManagerArgs,
   type ParsedResourceManagerArgs,
 } from "./resource-manager-command.js";
+import { sessionRunSelection, resolveSessionRunTarget } from "./run-selection.js";
+import { ambiguousRunTargetNotice, summarizeSessionRuns } from "./run-status.js";
 import { SessionWorkflowView } from "./session-view.js";
 import { loadScrollShortcuts, scrollShortcutHint } from "./shortcuts.js";
 import { recoverAssistantStep, registerWorkflowAgentStepMessageRenderer } from "./step-message.js";
@@ -80,8 +82,9 @@ let pendingShortcutNotices: string[] = [];
 export type ParsedWorkflowArgs =
   | { kind: "list"; offset?: number }
   | { kind: "cancel"; runId?: string }
-  | { kind: "pause" }
-  | { kind: "resume" }
+  | { kind: "pause"; runId?: string }
+  | { kind: "resume"; runId?: string }
+  | { kind: "select"; runId?: string }
   | { kind: "status"; runId?: string }
   | { kind: "clear"; runId?: string }
   | { kind: "restart"; runId?: string; expectedRevision?: number }
@@ -101,13 +104,14 @@ export type ParsedWorkflowArgs =
 export function parseWorkflowArgs(args: string): ParsedWorkflowArgs {
   const trimmed = args.trim();
   if (trimmed.length === 0) return { kind: "list" };
-  if (trimmed === "cancel" || trimmed === "pause" || trimmed === "resume") {
-    return { kind: trimmed };
-  }
-  if (trimmed.startsWith("cancel ")) {
-    const runId = trimmed.slice("cancel".length).trim();
-    if (!validRunId(runId)) throw new Error("cancel requires one valid run id");
-    return { kind: "cancel", runId };
+  if (trimmed === "cancel") return { kind: "cancel" };
+  if (trimmed === "pause" || trimmed === "resume") return { kind: trimmed };
+  if (trimmed === "select") return { kind: "select" };
+  for (const action of ["cancel", "pause", "resume", "select"] as const) {
+    if (!trimmed.startsWith(`${action} `)) continue;
+    const runId = trimmed.slice(action.length).trim();
+    if (!validRunId(runId)) throw new Error(`${action} requires one valid run id`);
+    return { kind: action, runId };
   }
   if (trimmed === "status") return { kind: "status" };
   if (trimmed === "clear") return { kind: "clear" };
@@ -303,8 +307,9 @@ export default function piWorkflows(pi: ExtensionAPI): void {
     ctx: ExtensionContext,
     requestedPlacement?: ViewerPlacement,
   ): Promise<void> => {
-    const run = sessionSnapshots.get(ctx.sessionManager.getSessionId())?.run;
-    if (run === null || run === undefined) {
+    const session = sessionSnapshots.get(ctx.sessionManager.getSessionId());
+    const run = session === undefined ? null : sessionRunSelection.current(session);
+    if (run === null) {
       ctx.ui.notify("No active workflow is available for piw.", "warning");
       return;
     }
@@ -359,13 +364,14 @@ export default function piWorkflows(pi: ExtensionAPI): void {
 
   pi.registerCommand("workflow", {
     description:
-      "Start or control a workflow server run: /workflow <name-or-path> [task | --input-json {…}]; also: status, pause, resume, cancel, clear, restart, answer, change-settings, queue-follow-up, remove-follow-up",
+      "Start or control a workflow server run: /workflow <name-or-path> [task | --input-json {…}]; also: status, select, pause, resume, cancel, clear, restart, answer, change-settings, queue-follow-up, remove-follow-up",
     getArgumentCompletions: async (prefix: string) => {
       const workflows = await listWorkflowMetadata(process.cwd());
       const items = [
         ...workflows.map((workflow) => ({ value: workflow.name, label: workflow.name })),
         ...[
           "status",
+          "select",
           "pause",
           "resume",
           "cancel",
@@ -552,17 +558,8 @@ export default function piWorkflows(pi: ExtensionAPI): void {
       "Recovery may correct or restart within existing user permission. Explicit cancellation stops automatic continuation. Never repeat uncertain side effects or bypass the recovery limit.",
     ].join(" "),
     parameters: WorkflowToolParameters,
-    async execute(
-      toolCallId,
-      rawParams: { action: string; [key: string]: unknown },
-      signal,
-      _onUpdate,
-      ctx,
-    ) {
+    async execute(toolCallId, rawParams, signal, _onUpdate, ctx) {
       return await runToolInOrder(async () => {
-        // Parse (and coerce JSON-text fields) explicitly: a cast alone would
-        // skip unwrapStructuredField, so a model that sends input as a
-        // JSON-encoded string would reach the workflow as a raw string.
         const params = parseWorkflowToolInput(rawParams);
         if (params.action === "update" || params.action === "submit") {
           let response: ClientResponse;
@@ -598,94 +595,6 @@ export default function piWorkflows(pi: ExtensionAPI): void {
         const result = await executeCommand(client, ctx, parsed, toolCallId, "model");
         await presentInOrder(ctx);
         return toolResult(result.message, result.details);
-      });
-    },
-  });
-
-  pi.registerTool({
-    name: "workflow_status",
-    label: "Workflow Status",
-    description: [
-      "Report progress for a co-agent node attempt.",
-      "Usage: report the current state, phase, and optional message/milestone for the active co-agent attempt.",
-      "The tool authenticates the attempt ID against the current workflow run and persists",
-      "the progress event, which the workflow viewer displays.",
-      "Stale attempts (non-current) are rejected.",
-    ].join(" "),
-    parameters: Type.Object(
-      {
-        attemptId: Type.String({ description: "The co-agent attempt identifier" }),
-        state: Type.Union([
-          Type.Literal("planning"),
-          Type.Literal("implementing"),
-          Type.Literal("testing"),
-          Type.Literal("blocked"),
-          Type.Literal("paused"),
-          Type.Literal("completed"),
-        ]),
-        phase: Type.Optional(Type.String({ description: "Optional detailed phase" })),
-        message: Type.String({
-          minLength: 1,
-          maxLength: 200,
-          description: "Bounded short progress message (max 200 chars)",
-        }),
-        milestone: Type.Optional(
-          Type.Object({
-            name: Type.String(),
-            completed: Type.Integer({ minimum: 0 }),
-            total: Type.Integer({ minimum: 1 }),
-          }),
-        ),
-      },
-      { additionalProperties: false },
-    ),
-    async execute(
-      toolCallId,
-      rawParams: {
-        attemptId: string;
-        state: string;
-        phase?: string;
-        message: string;
-        milestone?: { name: string; completed: number; total: number };
-      },
-      signal,
-      _onUpdate,
-      ctx,
-    ) {
-      return await runToolInOrder(async () => {
-        const parsed = rawParams;
-        // Validate required fields - return error result instead of throwing
-        if (!parsed?.attemptId || !parsed?.state) {
-          return toolResult("workflow_status requires attemptId and state", {
-            error: "missing_required_fields",
-          });
-        }
-        // Valid states
-        const validStates = [
-          "planning",
-          "implementing",
-          "testing",
-          "blocked",
-          "paused",
-          "completed",
-        ];
-        if (!validStates.includes(parsed.state)) {
-          return toolResult(`Invalid state: ${parsed.state}`, { error: "invalid_state" });
-        }
-        // Authenticate attempt ID against the current workflow run
-        const run = activeSessionRun(ctx);
-        if (run === undefined) {
-          throw new Error("No active workflow run in this session");
-        }
-        // Simple heuristic: attemptId should start with runId
-        if (!run.runId || !parsed.attemptId.startsWith(run.runId)) {
-          throw new Error(`Attempt ID ${parsed.attemptId} does not match current run ${run.runId}`);
-        }
-        // Progress event reported - the workflow viewer will display this
-        return toolResult(
-          `Progress reported for co-agent attempt ${parsed.attemptId}: state=${parsed.state}${parsed.phase !== undefined ? `, phase=${parsed.phase}` : ""}${parsed.message !== undefined ? `, message="${parsed.message}"` : ""}${parsed.milestone !== undefined ? `, milestone=${parsed.milestone.name}/${parsed.milestone.completed}/${parsed.milestone.total}` : ""}`,
-          { attemptId: parsed.attemptId, state: parsed.state } as Record<string, unknown>,
-        );
       });
     },
   });
@@ -749,6 +658,9 @@ export default function piWorkflows(pi: ExtensionAPI): void {
   pi.on("session_start", (_event, ctx) => {
     sessionContext = ctx;
     serverUnavailableNotified = false;
+    // A run selection belongs to one Pi session; a new session starts on the
+    // run the server marks current.
+    sessionRunSelection.clear();
     // A new session starts with a fresh projection retry budget, so backoff from
     // a previous session cannot delay this one, and its widget starts at the
     // default window instead of the window the last session scrolled to.
@@ -830,7 +742,7 @@ export default function piWorkflows(pi: ExtensionAPI): void {
               sessionSnapshots.set(sessionId, session);
               // A paged node window belongs to one run. A different run follows
               // the node the widget shows as working again.
-              const runId = session.run?.runId ?? null;
+              const runId = sessionRunSelection.current(session)?.runId ?? null;
               if (sessionPagedWindow && runId !== sessionWindowRunId) {
                 sessionPagedWindow = false;
                 sessionNodeCursor = null;
@@ -961,6 +873,7 @@ export default function piWorkflows(pi: ExtensionAPI): void {
   pi.on("session_shutdown", async (_event, ctx) => {
     sessionGeneration += 1;
     sessionContext = null;
+    sessionRunSelection.clear();
     agentRunning = false;
     activeRecorder = null;
     activeRecorderMessageId = null;
@@ -1084,6 +997,30 @@ async function executeCommand(
       };
     }
     case "status": {
+      const session = liveSessionView(ctx);
+      // Several runs in one session: list them all, because one status line
+      // could not say which run it described. One run keeps the status receipt.
+      if (command.runId === undefined && session !== null && session.runs.length > 1) {
+        const current = sessionRunSelection.current(session);
+        return {
+          message: summarizeSessionRuns(session, sessionRunSelection.selectedRunId),
+          details: {
+            action: "status",
+            runId: current?.runId ?? null,
+            currentRunId: session.currentRunId,
+            selectedRunId: sessionRunSelection.selectedRunId,
+            activeRunCount: session.activeRunCount,
+            pendingRunCount: session.pendingRunCount,
+            runs: session.runs.map((run) => ({
+              runId: run.runId,
+              status: run.display.status,
+              paused: run.paused,
+              waitingOn: run.waitingOn,
+              currentNode: run.currentNode,
+            })),
+          },
+        };
+      }
       const runId = command.runId ?? activeSessionRun(ctx)?.runId;
       if (runId === undefined) {
         return {
@@ -1099,6 +1036,34 @@ async function executeCommand(
       return {
         message: summarizeRun(response.receipt),
         details: { action: "status", runId, run: response.receipt ?? null },
+      };
+    }
+    case "select": {
+      // The selection changes the run the widget shows. An omitted run id
+      // follows the run the server marks current again.
+      sessionRunSelection.select(command.runId ?? null);
+      if (command.runId === undefined) {
+        return {
+          message: "Following the current workflow run again.",
+          details: { action: "select", runId: null },
+        };
+      }
+      const session = liveSessionView(ctx);
+      const run =
+        session?.runs.find((entry) => entry.runId === command.runId) ??
+        (session?.run?.runId === command.runId ? session.run : null);
+      if (run === null) {
+        // The selection stays set but resolves to nothing this frame carries, so
+        // the widget keeps showing the current run instead of a run it cannot see.
+        return {
+          message: `Workflow run ${command.runId} is not in this session view. Showing the current run instead.`,
+          details: { action: "select", runId: command.runId, carried: false },
+          level: "warning" as const,
+        };
+      }
+      return {
+        message: `Showing workflow run ${run.runId} [${run.display.status}].`,
+        details: { action: "select", runId: run.runId, carried: true },
       };
     }
     case "clear": {
@@ -1191,24 +1156,34 @@ async function executeCommand(
     }
     case "pause":
     case "resume": {
-      const run = activeSessionRun(ctx);
-      if (run === undefined) throw new Error("No workflow run is active in this session");
+      const target = sessionCommandTarget(ctx, command.runId);
+      if (target.runId === undefined) throw new Error("No workflow run is active in this session");
       const response = await requestAccepted(client, {
         operation: `run.${command.kind}`,
-        runId: run.runId,
+        runId: target.runId,
         requestId: `${command.kind}-${idempotencyKey}`,
         idempotencyKey,
       });
+      const notice = ambiguousNotice(target, command.kind);
       return {
-        message: `Workflow ${run.runId} ${command.kind} request accepted.`,
-        details: { action: command.kind, runId: run.runId, response: response.receipt ?? null },
+        message: `Workflow ${target.runId} ${command.kind} request accepted.${notice === null ? "" : ` ${notice}`}`,
+        details: {
+          action: command.kind,
+          runId: target.runId,
+          response: response.receipt ?? null,
+        },
+        ...(notice === null ? {} : { level: "warning" as const }),
       };
     }
     case "cancel": {
-      const runId = command.runId ?? activeSessionRun(ctx)?.runId;
+      const target = sessionCommandTarget(ctx, command.runId);
+      const runId = target.runId;
       if (runId === undefined) throw new Error("No workflow run is active in this session");
-      const session = sessionSnapshots.get(ctx.sessionManager.getSessionId());
-      if (session?.run?.runId === runId && isTerminalDisplay(session.run.display.status)) {
+      const session = liveSessionView(ctx);
+      const cleared =
+        session?.runs.find((run) => run.runId === runId) ??
+        (session?.run?.runId === runId ? session.run : null);
+      if (cleared !== null && isTerminalDisplay(cleared.display.status)) {
         const response = await requestAccepted(client, {
           operation: "sessionView.clearTerminal",
           requestId: `clear-cancel-${idempotencyKey}`,
@@ -1227,9 +1202,11 @@ async function executeCommand(
         requestId: `cancel-${idempotencyKey}`,
         idempotencyKey,
       });
+      const notice = ambiguousNotice(target, "cancel");
       return {
-        message: `Workflow ${runId} cancel request accepted.`,
+        message: `Workflow ${runId} cancel request accepted.${notice === null ? "" : ` ${notice}`}`,
         details: { action: "cancel", runId, response: response.receipt ?? null },
+        ...(notice === null ? {} : { level: "warning" as const }),
       };
     }
     case "answer": {
@@ -1415,13 +1392,56 @@ async function submitVisibleAssistantResponse(
 
 function workflowRunPaused(runId: string): boolean {
   for (const session of sessionSnapshots.values()) {
-    if (session.run?.runId === runId) return session.run.display.status === "paused";
+    for (const run of session.runs) {
+      if (run.runId === runId) return run.paused || run.display.status === "paused";
+    }
+    if (session.run?.runId === runId) {
+      return session.run.paused || session.run.display.status === "paused";
+    }
   }
   return false;
 }
 
 function activeSessionRun(ctx: ExtensionContext): WorkflowRunQueueView | undefined {
   return sessionRun(ctx);
+}
+
+/** The live session snapshot of this Pi session, or null while it is stale. */
+function liveSessionView(ctx: ExtensionContext): WorkflowSessionView | null {
+  const sessionId = ctx.sessionManager.getSessionId();
+  if (staleSessionIds.has(sessionId)) return null;
+  return sessionSnapshots.get(sessionId) ?? null;
+}
+
+/** A command target: the run it names or resolves, and whether naming none was ambiguous. */
+type SessionCommandTarget = {
+  runId: string | undefined;
+  session: WorkflowSessionView | null;
+  ambiguous: boolean;
+};
+
+/**
+ * The run a state-changing command targets. A named run wins; otherwise the
+ * selected or current run of the session view decides. A command that names no
+ * run while the session holds several active runs is ambiguous: it still targets
+ * the current run, but the command reports that so the user can target another
+ * one.
+ */
+function sessionCommandTarget(
+  ctx: ExtensionContext,
+  requestedRunId: string | undefined,
+): SessionCommandTarget {
+  const session = liveSessionView(ctx);
+  if (requestedRunId !== undefined) return { runId: requestedRunId, session, ambiguous: false };
+  if (session === null) return { runId: undefined, session: null, ambiguous: false };
+  const target = resolveSessionRunTarget(session, undefined, sessionRunSelection.selectedRunId);
+  return { runId: target.runId ?? undefined, session, ambiguous: target.ambiguous };
+}
+
+/** Warning text for an implicit target in a session that holds several runs. */
+function ambiguousNotice(target: SessionCommandTarget, action: string): string | null {
+  if (!target.ambiguous || target.runId === undefined || target.session === null) return null;
+  return ambiguousRunTargetNotice(target.session, action, target.runId);
 }
 
 function sessionCommandPayload(ctx: ExtensionContext): {
@@ -1444,14 +1464,17 @@ function sessionCommandPayload(ctx: ExtensionContext): {
 
 function sessionRun(ctx: ExtensionContext, runId?: string): WorkflowRunQueueView | undefined {
   const sessionId = ctx.sessionManager.getSessionId();
-  if (staleSessionIds.has(sessionId)) return undefined;
-  const session = sessionSnapshots.get(sessionId);
-  if (session?.run === null || session?.run === undefined || !isRecord(session.run.queue)) {
-    return undefined;
-  }
-  if (runId !== undefined && session.run.runId !== runId) return undefined;
-  const queue = session.run.queue;
-  return queue.originSessionId === ctx.sessionManager.getSessionId() ? queue : undefined;
+  const session = liveSessionView(ctx);
+  if (session === null) return undefined;
+  // One frame carries every run the session view knows, so a named run resolves
+  // from that list instead of only from the run the server marks current.
+  const run =
+    runId === undefined
+      ? sessionRunSelection.current(session)
+      : (session.runs.find((entry) => entry.runId === runId) ??
+        (session.run?.runId === runId ? session.run : null));
+  if (run === null || !isRecord(run.queue)) return undefined;
+  return run.queue.originSessionId === sessionId ? run.queue : undefined;
 }
 
 async function listWorkflowMetadata(cwd: string): Promise<Array<{ name: string; source: string }>> {
@@ -1500,7 +1523,10 @@ function toolInputToCommand(params: ReturnType<typeof parseWorkflowToolInput>): 
       return { kind: "status", ...(params.runId === undefined ? {} : { runId: params.runId }) };
     case "pause":
     case "resume":
-      return { kind: params.action };
+      return {
+        kind: params.action,
+        ...(params.runId === undefined ? {} : { runId: params.runId }),
+      };
     case "cancel":
       return {
         kind: "cancel",
@@ -1673,21 +1699,6 @@ function subscriptionFailure(payload: unknown): { reasonCode: string | null; mes
     reasonCode: typeof reasonCode === "string" ? reasonCode : null,
     message: message === undefined ? `${reason}.` : `${reason}: ${message.slice(0, 300)}`,
   };
-}
-
-function isWorkflowSessionView(value: unknown): value is WorkflowSessionView {
-  return (
-    isRecord(value) &&
-    value.schema === "pi-workflows.session-view.v1" &&
-    typeof value.sessionId === "string" &&
-    (value.interaction === null || isRecord(value.interaction)) &&
-    (value.workflowMessage === null || isRecord(value.workflowMessage)) &&
-    (value.openWorkflowTurn === null || isRecord(value.openWorkflowTurn)) &&
-    (value.run === null || isRecord(value.run)) &&
-    (value.coordinatorEpoch === null || typeof value.coordinatorEpoch === "string") &&
-    typeof value.coordinatorActive === "boolean" &&
-    typeof value.branchReportRequired === "boolean"
-  );
 }
 
 function parseInteractiveRequest(value: unknown): ClientInteractiveRequest | undefined {

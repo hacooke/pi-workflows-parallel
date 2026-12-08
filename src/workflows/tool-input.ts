@@ -14,7 +14,7 @@ const inputSchema = Type.Unknown({
 });
 const runIdSchema = Type.String({
   description:
-    "Run id; required for restart and optional for status, cancel, settings, and follow-ups",
+    "Run id; required for restart and optional for status, pause, resume, cancel, settings, and follow-ups",
 });
 const requestIdSchema = Type.String({
   minLength: 1,
@@ -87,8 +87,14 @@ export const WorkflowActionSchemas = {
     { action: Type.Literal("status"), runId: Type.Optional(runIdSchema) },
     noExtraProperties,
   ),
-  pause: Type.Object({ action: Type.Literal("pause") }, noExtraProperties),
-  resume: Type.Object({ action: Type.Literal("resume") }, noExtraProperties),
+  pause: Type.Object(
+    { action: Type.Literal("pause"), runId: Type.Optional(runIdSchema) },
+    noExtraProperties,
+  ),
+  resume: Type.Object(
+    { action: Type.Literal("resume"), runId: Type.Optional(runIdSchema) },
+    noExtraProperties,
+  ),
   cancel: Type.Object(
     { action: Type.Literal("cancel"), runId: Type.Optional(runIdSchema) },
     noExtraProperties,
@@ -218,10 +224,11 @@ function providerObjectSchema(variants: readonly TObject[]): TObject {
  * `123` is indistinguishable from the literal text, and the runner's own
  * validation still rejects a value whose shape the workflow cannot accept.
  *
- * Models sometimes wrap the value twice (a JSON text of a JSON text). Each
- * unwrap pass removes one layer: JSON text of an object or array, or a quoted
- * JSON string, is parsed again until the field stops being a string that
- * parses, bounded to keep hostile input cheap.
+ * Models sometimes wrap the value twice (a JSON text of a JSON text), so a
+ * quote-leading JSON string is unwrapped as well. Only a chain that ends in an
+ * object or array counts as a transport-encoded field: a quoted scalar such as
+ * `"hello"` is ordinary free text, and rewriting it would change what the
+ * `answer` and command paths store for the same text.
  */
 const structuredFieldsByAction: Readonly<Record<string, readonly string[]>> = {
   start: ["input"],
@@ -240,23 +247,31 @@ function unwrapStructuredField(field: string, raw: unknown, action: string): unk
     const trimmed = current.trim();
     const looksStructured =
       trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith('"');
-    if (!looksStructured) {
-      if (action === "answer" && field === "input") {
-        // Free-text answers are legitimate: the command path wraps text that
-        // is not JSON in { answer: text }, and the tool path behaves the same.
-        return { answer: current };
-      }
-      return current;
-    }
+    if (!looksStructured) break;
+    let parsed: unknown;
     try {
-      current = parseJson(trimmed);
+      parsed = parseJson(trimmed);
     } catch {
       // Text that merely looks like JSON is a literal string; the runner's
       // input validation reports it if the shape cannot be accepted.
-      return current;
+      break;
     }
+    if (typeof parsed !== "string") {
+      // Only a structured value is a transport-encoded field; a quoted scalar
+      // stays literal so free text keeps its exact characters.
+      return typeof parsed === "object" && parsed !== null ? parsed : raw;
+    }
+    current = parsed;
   }
-  return current;
+  if (action === "answer" && field === "input") {
+    // Free-text answers are legitimate: the command path wraps text that is
+    // not JSON in { answer: text }, and the tool path behaves the same. The
+    // original text is wrapped, not an unwrapped remnant of it.
+    return { answer: raw };
+  }
+  // Text that merely looks like JSON is a literal string; the runner's input
+  // validation reports it if the shape cannot be accepted.
+  return raw;
 }
 
 function coerceStructuredFields(

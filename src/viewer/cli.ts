@@ -7,8 +7,21 @@ import { WorkflowClient, WorkflowClientVersionError } from "../client/client.js"
 import { materializeRunView } from "../client/materialize.js";
 import { syncHerdrPlugin } from "../herdr/setup.js";
 import { serverLockPath, stopRecordedServer } from "../server/lock.js";
+import {
+  CO_AGENT_CLOSE_OUTPUT_SCHEMA,
+  type CoAgentAttemptList,
+  type CoAgentCloseOutput,
+  type CoAgentInboxPurgeOutcome,
+} from "../state/co-agent.js";
 import type { JsonValue } from "../state/json.js";
 import { verifyInactiveBackup } from "./backup.js";
+import {
+  coAgentAttemptListJson,
+  coAgentCloseOutputJson,
+  renderCoAgentAttemptList,
+  renderCoAgentCloseReceipt,
+} from "./co-agent-output.js";
+import { purgeCoAgentRunInbox, type CoAgentInboxPurge } from "./co-agent-purge.js";
 import { renderClientView, runViewer } from "./tui.js";
 
 const CLI_CLIENT_ID = "pi-workflows-cli";
@@ -20,6 +33,8 @@ Usage:
   pi-workflows runs
   pi-workflows resource-managers
   pi-workflows resource-manager <resource-manager> <key>
+  pi-workflows co-agent list [runId] [--open] [--json]
+  pi-workflows co-agent close <runId> <nodeId> [attemptId] [--reason <text>] [--json]
   pi-workflows state status
   pi-workflows state verify [inactive-backup]
   pi-workflows state backup <destination>
@@ -41,6 +56,11 @@ export type CliArgs = {
   resourceManagerName?: string;
   resourceKey?: string;
   herdrAction?: string;
+  coAgentAction?: "list" | "close";
+  nodeId?: string;
+  attemptId?: string;
+  openOnly?: boolean;
+  reason?: string;
   serverAction?: "start" | "status" | "stop" | "run";
   stateAction?: "status" | "verify" | "backup" | "prune";
   backupDestination?: string;
@@ -64,6 +84,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
       "state",
       "server",
       "herdr",
+      "co-agent",
       "help",
     ].includes(command)
   ) {
@@ -76,6 +97,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let backupDestination: string | undefined;
   let pruneApply = false;
   let pruneDryRun = false;
+  let openOnly = false;
+  let reason: string | undefined;
   const positionals: string[] = [];
   const piArgs: string[] = [];
 
@@ -86,6 +109,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
     else if (arg === "--backup") backupDestination = requiredValue(args, "--backup");
     else if (arg === "--apply") pruneApply = true;
     else if (arg === "--dry-run") pruneDryRun = true;
+    else if (arg === "--open") openOnly = true;
+    else if (arg === "--reason") reason = requiredValue(args, "--reason");
     else if (arg === "--once") once = true;
     else if (arg === "--json") json = true;
     else if (arg === "--help" || arg === "-h") return { command: "help", once, json };
@@ -94,7 +119,12 @@ export function parseCliArgs(argv: string[]): CliArgs {
     else positionals.push(arg);
   }
 
-  if (command !== "herdr" && json) throw new Error("--json is available only for herdr sync");
+  if (command !== "co-agent" && (openOnly || reason !== undefined)) {
+    throw new Error("--open and --reason are available only for co-agent");
+  }
+  if (command !== "herdr" && command !== "co-agent" && json) {
+    throw new Error("--json is available only for herdr sync and co-agent");
+  }
   if (command === "server") {
     if (project !== undefined) throw new Error("The global server does not accept --project");
     const action = positionals[0];
@@ -174,12 +204,54 @@ export function parseCliArgs(argv: string[]): CliArgs {
     }
     return { command, herdrAction: positionals[0] as string, once, json };
   }
+  if (command === "co-agent")
+    return parseCoAgentArgs(positionals, { once, json, openOnly, reason });
   if (positionals.length > 1) throw new Error(`Unexpected argument: ${positionals[1]}`);
   return {
     command,
     ...(positionals[0] === undefined ? {} : { runId: positionals[0] }),
     once,
     json,
+  };
+}
+
+/**
+ * `co-agent list [runId]` reads every run when no run id is given, because an
+ * operator normally starts from "what is still blocking this workflow". `close`
+ * requires the run and node, and accepts the attempt id when a node has more
+ * than one, so an operator can never close "whatever was newest" by accident.
+ */
+function parseCoAgentArgs(
+  positionals: string[],
+  shared: { once: boolean; json: boolean; openOnly: boolean; reason: string | undefined },
+): CliArgs {
+  const action = positionals[0];
+  if (action === "list") {
+    if (positionals.length > 2) throw new Error("co-agent list accepts at most one run id");
+    if (shared.reason !== undefined) throw new Error("co-agent list does not accept --reason");
+    return {
+      command: "co-agent",
+      coAgentAction: "list",
+      ...(positionals[1] === undefined ? {} : { runId: positionals[1] }),
+      openOnly: shared.openOnly,
+      once: shared.once,
+      json: shared.json,
+    };
+  }
+  if (action !== "close") throw new Error("co-agent requires the list or close action");
+  if (positionals.length < 3 || positionals.length > 4) {
+    throw new Error("co-agent close requires <runId> <nodeId> [attemptId]");
+  }
+  if (shared.openOnly) throw new Error("co-agent close does not accept --open");
+  return {
+    command: "co-agent",
+    coAgentAction: "close",
+    runId: positionals[1] as string,
+    nodeId: positionals[2] as string,
+    ...(positionals[3] === undefined ? {} : { attemptId: positionals[3] }),
+    ...(shared.reason === undefined ? {} : { reason: shared.reason }),
+    once: shared.once,
+    json: shared.json,
   };
 }
 
@@ -254,6 +326,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         await runStateCommand(client, args);
         return 0;
       }
+      if (args.command === "co-agent") {
+        await runCoAgentCommand(client, args, {
+          listRuns: () => firstRunsView(client),
+        });
+        return 0;
+      }
       if (args.command === "view") {
         if (args.once || !process.stdout.isTTY) {
           const view =
@@ -277,6 +355,126 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     process.stderr.write(`${errorMessage(error)}\n`);
     return 1;
   }
+}
+
+/**
+ * Operator co-agent command (HCO-80). Both actions go through the workflow
+ * server: `list` reads the durable attempt rows, and `close` asks the server to
+ * mark one row closed.
+ *
+ * The close also purges the run's participant inbox, because the engine purges
+ * it only at the run's terminal transition and a retained row is only closable
+ * afterwards. The server never opens the transport state root, so that purge
+ * runs here, through the co-agent API, and only when the receipt says the run is
+ * terminal with no open row left. Its outcome is printed either way. Neither
+ * action controls a worker, so the output always names the worker an operator
+ * would have to close in the terminal backend if it is still live.
+ */
+export async function runCoAgentCommand(
+  client: CoAgentOperatorClient,
+  args: CliArgs,
+  deps: CoAgentCommandDeps = {},
+): Promise<void> {
+  if (args.coAgentAction === "close") {
+    if (args.runId === undefined || args.nodeId === undefined) {
+      throw new Error("co-agent close requires <runId> <nodeId> [attemptId]");
+    }
+    const receipt = await client.closeCoAgentAttempt({
+      runId: args.runId,
+      nodeId: args.nodeId,
+      ...(args.attemptId === undefined ? {} : { attemptId: args.attemptId }),
+      ...(args.reason === undefined ? {} : { reason: args.reason }),
+    });
+    const purge = await purgeAfterClose(receipt, deps.purge ?? purgeCoAgentRunInbox);
+    const output: CoAgentCloseOutput = {
+      schema: CO_AGENT_CLOSE_OUTPUT_SCHEMA,
+      receipt,
+      purge,
+    };
+    process.stdout.write(
+      args.json ? coAgentCloseOutputJson(output) : `${renderCoAgentCloseReceipt(output)}\n`,
+    );
+    return;
+  }
+  const receipts = await readCoAgentAttemptLists(client, args, deps.listRuns);
+  if (args.json) {
+    process.stdout.write(coAgentAttemptListJson(receipts));
+    return;
+  }
+  if (receipts.length === 0) {
+    process.stdout.write("No co-agent attempts found.\n");
+    return;
+  }
+  process.stdout.write(`${receipts.map(renderCoAgentAttemptList).join("\n\n")}\n`);
+}
+
+/** The two client calls the operator command makes; tests pass a stub instead. */
+export type CoAgentOperatorClient = Pick<
+  WorkflowClient,
+  "listCoAgentAttempts" | "closeCoAgentAttempt"
+>;
+
+/** Injected seams: the run snapshot for an all-runs list, and the inbox purge. */
+export type CoAgentCommandDeps = {
+  listRuns?: () => Promise<JsonValue>;
+  purge?: CoAgentInboxPurge;
+};
+
+/**
+ * Purge the run inbox only when the close left a terminal run with no open row.
+ * Any other state keeps the mailbox: another open attempt may still report, or
+ * the run is not terminal and a worker may still be running.
+ */
+async function purgeAfterClose(
+  receipt: { orchestratorKey: string; openAttemptCount: number; purgeUnblocked: boolean },
+  purge: CoAgentInboxPurge,
+): Promise<CoAgentInboxPurgeOutcome> {
+  if (!receipt.purgeUnblocked) {
+    return {
+      status: "skipped",
+      inboxKey: receipt.orchestratorKey,
+      reason:
+        receipt.openAttemptCount > 0
+          ? `other open co-agent attempts remain: ${receipt.openAttemptCount}`
+          : "the run is not terminal, so a worker may still report",
+    };
+  }
+  return await purge(receipt.orchestratorKey);
+}
+
+/**
+ * Every run's co-agent attempts, or one run's. An unfiltered read over all runs
+ * skips runs without a matching attempt so the output stays readable; the
+ * `--json` output keeps the same skip, so both forms describe the same set.
+ */
+export async function readCoAgentAttemptLists(
+  client: CoAgentOperatorClient,
+  args: CliArgs,
+  listRuns: (() => Promise<JsonValue>) | undefined,
+): Promise<CoAgentAttemptList[]> {
+  const openOnly = args.openOnly === true;
+  if (args.runId !== undefined) {
+    return [await client.listCoAgentAttempts(args.runId, { openOnly })];
+  }
+  if (listRuns === undefined) throw new Error("Workflow run list is unavailable");
+  const runs = await listRuns();
+  if (!Array.isArray(runs)) throw new Error("Workflow run list is unavailable");
+  const receipts: CoAgentAttemptList[] = [];
+  for (const run of runs) {
+    if (!isRunSummary(run)) continue;
+    const receipt = await client.listCoAgentAttempts(run.runId, { openOnly });
+    if (receipt.attempts.length > 0) receipts.push(receipt);
+  }
+  return receipts;
+}
+
+function isRunSummary(value: JsonValue): value is JsonValue & { runId: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof value.runId === "string"
+  );
 }
 
 async function runStateCommand(client: WorkflowClient, args: CliArgs): Promise<void> {
@@ -429,7 +627,7 @@ function packageRoot(): string {
 
 function requiredValue(args: string[], option: string): string {
   const value = args.shift();
-  if (!value) throw new Error(`${option} requires a path`);
+  if (!value) throw new Error(`${option} requires a value`);
   return value;
 }
 

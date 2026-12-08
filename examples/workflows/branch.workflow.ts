@@ -1,4 +1,10 @@
-import { agent, checkpoint, decision, decisionEdge, defineWorkflow } from "@osolmaz/pi-workflows";
+import {
+  agent,
+  checkpoint,
+  decision,
+  decisionEdge,
+  defineWorkflow,
+} from "@hacooke/pi-workflows-parallel";
 
 type BranchInput = {
   task?: string;

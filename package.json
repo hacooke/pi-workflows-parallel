@@ -1,18 +1,18 @@
 {
-  "name": "@osolmaz/pi-workflows",
-  "version": "0.17.7",
+  "name": "@hacooke/pi-workflows-parallel",
+  "version": "0.1.0",
   "description": "Workflow and resource manager runtime with a live terminal viewer for the pi coding agent",
   "keywords": [
     "pi-package"
   ],
-  "homepage": "https://github.com/osolmaz/pi-workflows#readme",
+  "homepage": "https://github.com/hacooke/pi-workflows#readme",
   "bugs": {
-    "url": "https://github.com/osolmaz/pi-workflows/issues"
+    "url": "https://github.com/hacooke/pi-workflows/issues"
   },
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/osolmaz/pi-workflows.git"
+    "url": "git+https://github.com/hacooke/pi-workflows.git"
   },
   "bin": {
     "pi-workflows": "dist/viewer/cli.js"
@@ -68,10 +68,13 @@
     "test:coverage": "vitest run --coverage",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "test:e2e:live": "node scripts/live-e2e.mjs",
+    "test:e2e:live:co-agent": "node scripts/live-e2e-co-agent.mjs",
+    "test:e2e:live:multirun": "node scripts/live-e2e-multirun.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "@earendil-works/pi-server": ">=0.85.0",
+    "@hacooke/pi-co-agent": "0.2.0",
     "better-sqlite3": "^13.0.2",
     "jiti": "^2.7.0",
     "tsx": "^4.23.13"

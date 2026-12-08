@@ -111,6 +111,7 @@ describe("Pi package resources", () => {
       "autodoc/SKILL.md",
       "autoimplement/SKILL.md",
       "autoplan/SKILL.md",
+      "co-agent-minimal/SKILL.md",
       "monitor/SKILL.md",
       "pi-workflows/SKILL.md",
       "sanity-check/SKILL.md",
@@ -140,6 +141,7 @@ describe("Pi package resources", () => {
       "autodoc",
       "autoimplement",
       "autoplan",
+      "co-agent-minimal",
       "monitor",
       "sanity-check",
     ] as const;
