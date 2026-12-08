@@ -82,6 +82,11 @@ const TITLE_TIMEOUT_MS = 30_000;
 const TIMEOUT_RESOLUTION_TIMEOUT_MS = 30_000;
 // Covers the shell SIGTERM → SIGKILL escalation (1s) plus stdio close.
 const ABORT_CLEANUP_GRACE_MS = 2_000;
+// A co-agent worker must record interrupt, close, and `co_agent_closed` before
+// the run goes terminal: a terminal run that leaves a live worker would keep
+// mutating after the run cannot see it. Real backends need seconds for that
+// teardown, so the shell escalation bound does not apply.
+const CO_AGENT_ABORT_CLEANUP_GRACE_MS = 60_000;
 const MAX_SETTINGS_ROUTE_RETRIES = 16;
 
 type NodeExecution = {
@@ -128,6 +133,7 @@ export class WorkflowEngine {
   private readonly notificationSink: WorkflowNotificationSink | undefined;
   private readonly store: WorkflowExecutionStore;
   private readonly defaultNodeTimeoutMs: number;
+  private readonly coAgentAbortCleanupGraceMs: number;
   private readonly maxSteps: number;
   private readonly onEvent?: WorkflowEngineOptions["onEvent"];
   private readonly onRunStarted?: WorkflowEngineOptions["onRunStarted"];
@@ -157,6 +163,8 @@ export class WorkflowEngine {
     this.notificationSink = options.notificationSink;
     this.store = options.store ?? new WorkflowRunStore(options.databasePath);
     this.defaultNodeTimeoutMs = options.defaultNodeTimeoutMs ?? DEFAULT_NODE_TIMEOUT_MS;
+    this.coAgentAbortCleanupGraceMs =
+      options.coAgentAbortCleanupGraceMs ?? CO_AGENT_ABORT_CLEANUP_GRACE_MS;
     this.maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
     this.onEvent = options.onEvent;
     this.onRunStarted = options.onRunStarted;
@@ -359,15 +367,22 @@ export class WorkflowEngine {
     const point = this.resumePointFor(workflow, state);
     const interruptedNode =
       state.currentNode !== undefined ? workflow.nodes[state.currentNode] : undefined;
+    // A co-agent attempt keeps its exact attempt id only while that id still
+    // owns recoverable worker state. A row closed without an accepted report
+    // (park or cancel cleanup closed the worker) cannot launch again under the
+    // same id, so the node starts a fresh attempt and a fresh worker name.
+    const keepCoAgentAttempt =
+      interruptedNode?.nodeType === "co-agent" &&
+      state.currentNode !== undefined &&
+      state.currentAttemptId !== undefined &&
+      (await this.coAgentAttemptResumable(runId, state.currentNode, state.currentAttemptId));
     let resumedAttempt: ResumedNodeAttempt | undefined;
     if (
       state.currentNode !== undefined &&
       state.currentAttemptId !== undefined &&
       state.currentNodeStartedAt !== undefined &&
       (interruptedNode?.nodeType === "checkpoint" ||
-        // A co-agent attempt owns a durable worker identity and report, so a
-        // resumed run keeps its exact attempt id instead of relaunching.
-        interruptedNode?.nodeType === "co-agent" ||
+        keepCoAgentAttempt ||
         (interruptedNode?.nodeType === "agent" &&
           (assistantMessageConfig(interruptedNode) !== undefined ||
             options.resumeInteractionAttemptId === state.currentAttemptId)))
@@ -1064,20 +1079,27 @@ export class WorkflowEngine {
       assertJsonSerializable(execution.output, `Node ${nodeId} output`);
       return execution;
     } catch (error) {
-      if (
-        dispatchSettled !== undefined &&
-        (node.nodeType === "co-agent" || (node.nodeType === "action" && "exec" in node))
-      ) {
-        // Give the aborted dispatch a short grace period to finish its cleanup
-        // before the failed attempt persists and the run goes terminal:
-        // a killed shell command closes so its action receipt lands in `meta`,
-        // and a co-agent runtime interrupts and closes its worker and records
-        // `co_agent_closed`. A co-agent worker must never keep mutating after
-        // the run is terminal.
-        await Promise.race([
-          dispatchSettled,
-          new Promise((resolve) => setTimeout(resolve, ABORT_CLEANUP_GRACE_MS)),
-        ]);
+      if (dispatchSettled !== undefined) {
+        const cleanup = abortCleanupPolicy(node, this.coAgentAbortCleanupGraceMs);
+        if (cleanup !== undefined) {
+          // Give the aborted dispatch its bounded grace period to finish
+          // cleanup before the failed attempt persists and the run goes
+          // terminal: a killed shell command closes so its action receipt lands
+          // in `meta`, and a co-agent runtime interrupts and closes its worker
+          // and records `co_agent_closed`. A co-agent worker must never keep
+          // mutating after the run is terminal, so its grace covers a real
+          // backend teardown rather than the shell escalation bound.
+          const settled = await settlesWithin(dispatchSettled, cleanup.graceMs);
+          if (!settled && cleanup.recordsIncompleteCleanup) {
+            // Never pretend the worker closed: the run is still going terminal,
+            // so leave a durable fact that the teardown outran the grace.
+            await this.recordIncompleteCoAgentCleanup(runId, state, {
+              nodeId,
+              attemptId,
+              graceMs: cleanup.graceMs,
+            });
+          }
+        }
       }
       const reason: unknown = abort.signal.aborted ? abort.signal.reason : undefined;
       throw reason instanceof TimeoutError || reason instanceof CancelledError ? reason : error;
@@ -1514,6 +1536,55 @@ export class WorkflowEngine {
     }
   }
 
+  /**
+   * Whether a parked co-agent attempt still owns recoverable worker state.
+   *
+   * Keeping the attempt id is what lets the runtime adopt the worker or replay
+   * an accepted report. When this attempt's row was already closed without a
+   * report there is nothing left to recover and nothing to relaunch under the
+   * same id, so the node must resume as a fresh attempt instead.
+   */
+  private async coAgentAttemptResumable(
+    runId: string,
+    nodeId: string,
+    attemptId: string,
+  ): Promise<boolean> {
+    const rows = await this.store.listCoAgentAttempts(runId);
+    const own = rows.filter((row) => row.nodeId === nodeId && row.attemptId === attemptId);
+    // No row: the attempt never recorded a launch, so the id is still free.
+    if (own.length === 0) return true;
+    if (own.some((row) => row.launchStatus !== "closed")) return true;
+    // A closed row with an accepted report is the answer, not a relaunch.
+    return own.some((row) => row.report !== undefined);
+  }
+
+  /**
+   * Durable fact that a co-agent teardown outran its cleanup grace. The run
+   * still goes terminal, so the missing `co_agent_closed` event must not be the
+   * only evidence: this record names the worker that may still be live.
+   */
+  private async recordIncompleteCoAgentCleanup(
+    runId: string,
+    state: WorkflowRunState,
+    details: { nodeId: string; attemptId: string; graceMs: number },
+  ): Promise<void> {
+    try {
+      await this.persist(runId, state, {
+        scope: "node",
+        type: "co_agent_cleanup_incomplete",
+        nodeId: details.nodeId,
+        attemptId: details.attemptId,
+        payload: {
+          graceMs: details.graceMs,
+          reason: "co-agent worker interrupt and close did not finish within the cleanup grace",
+        },
+      });
+    } catch {
+      // A fenced runner must not write into another runner's run. There the
+      // missing `co_agent_closed` event remains the durable evidence.
+    }
+  }
+
   private async persist(
     runId: string,
     state: WorkflowRunState,
@@ -1852,6 +1923,37 @@ export function workflowIdentityMismatch(
   const currentSources = metadata?.sources ?? [];
   if (!isDeepStrictEqual(state.workflowSources ?? [], currentSources)) return true;
   return state.definitionDigest !== definitionDigest(workflow);
+}
+
+/**
+ * Cleanup grace for an aborted dispatch, or undefined when the node has no
+ * dispatch cleanup to wait for. A shell action is bounded by the SIGTERM →
+ * SIGKILL escalation; a co-agent worker is a real backend interrupt and close.
+ */
+function abortCleanupPolicy(
+  node: WorkflowNodeDefinition,
+  coAgentGraceMs: number,
+): { graceMs: number; recordsIncompleteCleanup: boolean } | undefined {
+  if (node.nodeType === "co-agent") {
+    return { graceMs: coAgentGraceMs, recordsIncompleteCleanup: true };
+  }
+  if (node.nodeType === "action" && "exec" in node) {
+    return { graceMs: ABORT_CLEANUP_GRACE_MS, recordsIncompleteCleanup: false };
+  }
+  return undefined;
+}
+
+/** True when `settled` finishes within `graceMs`, false when the grace expires. */
+async function settlesWithin(settled: Promise<void>, graceMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), graceMs);
+  });
+  try {
+    return await Promise.race([settled.then(() => true), expired]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 function definitionDigest(workflow: WorkflowDefinition): string {

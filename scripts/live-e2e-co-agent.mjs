@@ -395,6 +395,32 @@ function workersFromTrace(store, runId) {
     .filter((backendId) => typeof backendId === "string");
 }
 
+/**
+ * Wait for the runtime's own cancellation cleanup to land durably.
+ *
+ * The engine bounds how long it waits for an aborted co-agent dispatch
+ * (`ABORT_CLEANUP_GRACE_MS`), so a real backend's interrupt plus close can
+ * finish after `engine.run()` already returned the terminal run state. The
+ * harness still requires the durable `co_agent_closed` event and the closed
+ * attempt row; it only stops assuming the close is instantaneous, and it
+ * reports how far behind the run state the cleanup was.
+ */
+async function waitForDurableClose(store, runId, nodeId, timeoutMs = 60_000) {
+  const started = Date.now();
+  for (;;) {
+    const closed = traceTypes(store, runId).includes("co_agent_closed");
+    const open = store.findCoAgentAttempt(runId, nodeId);
+    if (closed && open === undefined) return Date.now() - started;
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(
+        `worker cleanup for ${runId} did not land within ${timeoutMs}ms ` +
+          `(co_agent_closed=${closed}, attemptOpen=${open !== undefined})`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
 function traceTypes(store, runId) {
   return (store.readRun(runId, { includeTrace: true })?.traceEvents ?? []).map(
     (event) => event.type,
@@ -787,6 +813,12 @@ export async function main(argv = process.argv.slice(2)) {
 
         const result = await engine.run(workflows.cancel, {}, { runId });
         clearTimeout(cancelTimer);
+        const cleanupWaitMs = await waitForDurableClose(store, runId, "work");
+        if (cleanupWaitMs > 0) {
+          stage(
+            `cancel: worker interrupt + close landed ${cleanupWaitMs}ms after the run reported cancelled`,
+          );
+        }
         const types = traceTypes(store, runId);
 
         assert.equal(
@@ -801,7 +833,7 @@ export async function main(argv = process.argv.slice(2)) {
           "the attempt row stayed open",
         );
         await assertNoLiveWorkers(client, "cancel", workersOf(store, runId));
-        return { phase: "cancel", runId };
+        return { phase: "cancel", runId, cleanupWaitMs };
       }),
     );
 
@@ -810,22 +842,34 @@ export async function main(argv = process.argv.slice(2)) {
       await runPhase("runner park then resume", async () => {
         const runId = "co-agent-live-resume";
         const store = new WorkflowRunStore(path.join(root, "resume.db"));
+        let launchWatch;
         let parkTimer;
         let parked;
         parked = new WorkflowEngine(
-          engineOptions(runId, {
-            store,
+          engineOptions(store, {
             onEvent: (event) => {
-              if (event.type === "co_agent_launched") {
-                // Park once the worker is live and past its first tool call.
-                parkTimer = setTimeout(() => parked.park(), 4_000);
+              if (event.type === "node_started") {
+                // Park once the live worker exists and has started its turn.
+                // The runtime commits `co_agent_launched` itself, bypassing
+                // `onEvent`, so the durable trace is the only honest signal.
+                launchWatch = watchForLaunch(store, runId, () => {
+                  clearInterval(launchWatch);
+                  parkTimer = setTimeout(() => parked.park(), 4_000);
+                });
               }
             },
           }),
         );
 
         const interrupted = await parked.run(workflows.resume, {}, { runId });
+        clearInterval(launchWatch);
         clearTimeout(parkTimer);
+        const parkCleanupWaitMs = await waitForDurableClose(store, runId, "work");
+        if (parkCleanupWaitMs > 0) {
+          stage(
+            `park: worker interrupt + close landed ${parkCleanupWaitMs}ms after the parked run returned`,
+          );
+        }
         assert.equal(
           interrupted.state.status,
           "running",

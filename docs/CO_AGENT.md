@@ -118,6 +118,12 @@ record cannot use the tool.
 | `message` | terminal states; optional otherwise | String, at most 4 KiB. A terminal report requires a non-empty message. |
 | `data`    | no                                  | Plain JSON, canonical serialisation at most 64 KiB.                    |
 
+`data` is a JSON object or array. A weak model sometimes sends the same value
+as a JSON-encoded string; the child bridge parses that string back into the
+object or array it encodes before validation. Any other string, scalar, or
+unparseable JSON is passed through unchanged, so a node validator still sees
+what the worker actually sent and can reject it.
+
 Unknown fields are rejected. The child bridge validates before sending, and
 the runner parses and validates again; the engine never trusts the child for
 shape or size.
@@ -304,6 +310,15 @@ A worker adopted from an earlier attempt stays bound to its own attempt row:
 reports, reminders, and the close write belong there, while the node result
 belongs to the current attempt. A recovery note records that binding.
 
+A resumed run keeps the interrupted attempt id only while that id still owns
+recoverable worker state: no row yet, an open row, or a closed row with an
+accepted report. A row closed without a report, which is what park or cancel
+cleanup leaves behind, cannot launch again under the same id, so the node
+resumes as a fresh attempt with its own deterministic worker name. A closed row
+that does hold an accepted report is replayed instead of spawning a second
+worker for work already reported; a closed row without one is a blocker, never a
+duplicate launch.
+
 ### Recovery policy
 
 - `manual` (default): a worker that provably no longer exists stops the node
@@ -353,6 +368,15 @@ Node timeout, run cancellation, and engine shutdown all abort the node signal.
 The runtime interrupts and closes the worker according to retention, then
 records the close. A claimed runner that lost its claim stops instead of
 cleaning up another runner's worker.
+
+Before the run goes terminal, the engine waits for that teardown, so a
+`cancelled`, `timed_out`, or `failed` run does not leave a worker the run can no
+longer see. The wait is bounded by `coAgentAbortCleanupGraceMs` (60 seconds by
+default), because a real backend needs seconds to interrupt and close. A shell
+action keeps its own shorter bound. When the grace expires, the run still goes
+terminal and the engine records `co_agent_cleanup_incomplete` with the grace and
+the attempt, so the missing `co_agent_closed` event is never the only evidence
+that a worker may still be live. It never records a close that did not happen.
 
 At the terminal run transition, the runtime probes every open attempt row. It
 purges the run inbox only when no retained worker is still live; a finished or

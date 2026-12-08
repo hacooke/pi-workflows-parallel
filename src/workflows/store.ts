@@ -416,6 +416,15 @@ export interface WorkflowExecutionStore {
    * whether a retained worker can still report.
    */
   findOpenCoAgentAttempts(runId: string): CoAgentAttemptRecord[] | Promise<CoAgentAttemptRecord[]>;
+  /**
+   * Every co-agent attempt of a run, open and closed, newest attempt first.
+   * Resume uses it to decide whether an interrupted attempt still owns
+   * recoverable worker state before it reuses that attempt id.
+   */
+  listCoAgentAttempts(
+    runId: string,
+    options?: { openOnly?: boolean },
+  ): CoAgentAttemptRecord[] | Promise<CoAgentAttemptRecord[]>;
 }
 
 type RunContext = {

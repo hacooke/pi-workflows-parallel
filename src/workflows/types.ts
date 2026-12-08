@@ -1185,6 +1185,14 @@ export type WorkflowEngineOptions = {
   onRunStarted?: (runId: string, state: WorkflowRunState) => MaybePromise<void>;
   /** Default per-node timeout. Defaults to 15 minutes. */
   defaultNodeTimeoutMs?: number;
+  /**
+   * How long an aborted co-agent dispatch may take to interrupt and close its
+   * worker before the run goes terminal without it. Defaults to 60 seconds:
+   * real backends need seconds, and a terminal run must not leave a live
+   * worker behind. When the grace expires the run records
+   * `co_agent_cleanup_incomplete` instead of pretending the worker closed.
+   */
+  coAgentAbortCleanupGraceMs?: number;
   /** Guard against unbounded graph loops. Defaults to 100 executed steps. */
   maxSteps?: number;
   /** Observer invoked after every persisted trace event. */

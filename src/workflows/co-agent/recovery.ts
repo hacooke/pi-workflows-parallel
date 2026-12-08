@@ -118,6 +118,13 @@ export type CoAgentRecoveryOptions = {
    * store's run-level open-attempt read.
    */
   open: CoAgentAttemptRecord[];
+  /**
+   * Every row of this node for this exact attempt id, open or closed. A closed
+   * row with an accepted report is still the answer: the runner can die between
+   * the report commit and the node result, and that attempt must never spawn a
+   * second worker for work already reported.
+   */
+  current: CoAgentAttemptRecord[];
 };
 
 /** Recovery policy with the contract default applied. */
@@ -134,7 +141,7 @@ export async function reconcileCoAgentAttempt(
   options: CoAgentRecoveryOptions,
 ): Promise<CoAgentRecoveryAction> {
   const open = options.open.filter((row) => row.nodeId === options.nodeId);
-  if (open.length === 0) return { action: "spawn" };
+  if (open.length === 0) return await settledOrSpawn(options);
   if (open.length > 1) {
     const listed = open
       .map(
@@ -156,6 +163,39 @@ export async function reconcileCoAgentAttempt(
   // misattributed to the current attempt.
   const crossAttempt = owner.attemptId !== options.attemptId;
   return await recoverOwner(options, owner, crossAttempt);
+}
+
+/**
+ * No open row: either this attempt never launched, or its row is closed.
+ *
+ * A closed row with an accepted report is replayed instead of spawning a second
+ * worker. A closed row without a report cannot launch again under the same
+ * attempt id, because the store records one launch per attempt: resume must give
+ * the node a fresh attempt id, so reaching that state here is a blocker rather
+ * than a duplicate spawn or a silent second worker.
+ */
+async function settledOrSpawn(options: CoAgentRecoveryOptions): Promise<CoAgentRecoveryAction> {
+  const settled = options.current.filter((row) => row.nodeId === options.nodeId);
+  const reported = settled.find((row) => row.report !== undefined);
+  if (reported !== undefined) {
+    const worker = workerFromRecord(reported);
+    return {
+      action: "reported",
+      attemptId: reported.attemptId,
+      report: reported.report as CoAgentReportRecord,
+      terminalName: reported.terminalName,
+      ...(worker === undefined ? {} : { worker }),
+    };
+  }
+  const closed = settled.find((row) => row.launchStatus === "closed");
+  if (closed !== undefined) {
+    return await fail(
+      options,
+      closed,
+      `${describeAttempt(options, closed)} already recorded a launch and was closed without an accepted report, so it cannot launch again under the same attempt id. Nothing was spawned and nothing was killed; resume this node under a fresh attempt id.`,
+    );
+  }
+  return { action: "spawn" };
 }
 
 async function recoverOwner(

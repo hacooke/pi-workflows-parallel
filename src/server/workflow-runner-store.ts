@@ -306,6 +306,17 @@ export class ServerBackedWorkflowStore implements WorkflowExecutionStore {
     );
   }
 
+  async listCoAgentAttempts(
+    runId: string,
+    options: { openOnly?: boolean } = {},
+  ): Promise<CoAgentAttemptRecord[]> {
+    return await this.coAgentCall<CoAgentAttemptRecord[]>(
+      "store.listCoAgentAttempts",
+      runId,
+      options.openOnly === true ? { openOnly: true } : {},
+    );
+  }
+
   /**
    * The server scopes every co-agent operation to the message run, so a call for another run is a
    * local bug: fail before sending instead of silently writing through the runner's own run.

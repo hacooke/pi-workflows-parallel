@@ -4607,6 +4607,12 @@ export class WorkflowServer {
         case "store.findOpenCoAgentAttempts":
           result = await this.runStore.findOpenCoAgentAttempts(message.runId);
           break;
+        case "store.listCoAgentAttempts":
+          result = await this.runStore.listCoAgentAttempts(
+            message.runId,
+            payload.openOnly === true ? { openOnly: true } : {},
+          );
+          break;
         case "store.reserveEffect":
           result = await this.runStore.reserveEffect(payload.options as never);
           if (

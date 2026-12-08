@@ -299,6 +299,51 @@ describe("workflow_status report validation", () => {
     if (!result.ok) expect(result.error).toContain(CO_AGENT_REPORT_DATA_MAX_BYTES.toString());
   });
 
+  it("normalizes a JSON-encoded object in data", () => {
+    const result = buildCoAgentReport({
+      state: "completed",
+      message: "done",
+      data: '  {"checked":["spawn","progress","report"]}  ',
+    });
+    expect(result).toEqual({
+      ok: true,
+      messageType: "report",
+      report: {
+        schema: CO_AGENT_REPORT_SCHEMA,
+        state: "completed",
+        message: "done",
+        data: { checked: ["spawn", "progress", "report"] },
+      },
+    });
+  });
+
+  it("normalizes a JSON-encoded array in data", () => {
+    const result = buildCoAgentReport({
+      state: "completed",
+      message: "done",
+      data: '[{"id":1},{"id":2}]',
+    });
+    expect(result).toMatchObject({ ok: true, report: { data: [{ id: 1 }, { id: 2 }] } });
+  });
+
+  it("keeps data that is already an object or array unchanged", () => {
+    for (const data of [{ ok: 1 }, [{ ok: 1 }]]) {
+      expect(buildCoAgentReport({ state: "completed", message: "done", data })).toMatchObject({
+        ok: true,
+        report: { data },
+      });
+    }
+  });
+
+  it("does not coerce a JSON scalar, plain text, or invalid JSON in data", () => {
+    for (const data of ['"just a string"', "42", "true", "null", "{", "[1,2", "plain summary"]) {
+      expect(buildCoAgentReport({ state: "completed", message: "done", data })).toMatchObject({
+        ok: true,
+        report: { data },
+      });
+    }
+  });
+
   it("rejects data that is not plain JSON", () => {
     expect(
       buildCoAgentReport({ state: "completed", message: "done", data: { total: Number.NaN } }),

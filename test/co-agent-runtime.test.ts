@@ -222,6 +222,13 @@ function createFakeStore(
       return row === undefined ? [] : [row];
     },
     findCoAgentAttempt: () => row,
+    // The real store read: every row of the run, open and closed.
+    listCoAgentAttempts: (_runId, options = {}) => {
+      const rows = row === undefined ? [] : [row];
+      return options.openOnly === true
+        ? rows.filter((item) => item.launchStatus !== "closed")
+        : rows;
+    },
   };
   return { store, calls };
 }
@@ -1413,6 +1420,54 @@ describe("runCoAgentNode wait failures and reminder gating", () => {
 function terminalInfo(address: string, state: string, name: string = CHILD_KEY): TerminalInfo {
   return { address, name, state };
 }
+
+describe("runCoAgentNode settled attempt rows", () => {
+  it("replays a closed row's accepted report instead of spawning a duplicate", async () => {
+    const closed = attemptRecord(
+      { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+      {
+        launchStatus: "closed",
+        backendId: "be-0",
+        inboxKey: CHILD_KEY,
+        report: {
+          attemptId: ATTEMPT_ID,
+          reportId: "report-1",
+          state: "completed",
+          message: "reported before the runner stopped",
+          data: { ok: 1 },
+          recordedAt: 1,
+        },
+      },
+    );
+    const state = await scenario({ existing: closed, open: [] });
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(result.message).toBe("reported before the runner stopped");
+    expect(result.data).toEqual({ ok: 1 });
+    // The report is the answer: no second worker, no launch, no adoption write.
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.begin).toEqual([]);
+    expect(state.storeCalls.adopted).toEqual([]);
+  });
+
+  it("blocks instead of relaunching a closed row without a report", async () => {
+    const closed = attemptRecord(
+      { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+      { launchStatus: "closed", backendId: "be-0", inboxKey: CHILD_KEY },
+    );
+    const state = await scenario({ existing: closed, open: [] });
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(/closed without an accepted report/);
+    expect(error.message).toMatch(/fresh attempt id/);
+    // Nothing was spawned and nothing was killed for a settled row.
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.calls.closes).toEqual([]);
+  });
+});
 
 describe("runCoAgentNode adoption", () => {
   it("adopts a live worker and keeps waiting instead of spawning or killing", async () => {

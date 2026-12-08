@@ -4,10 +4,12 @@ import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
 import { coAgentOrchestratorKey } from "../src/workflows/co-agent/naming.js";
 import { coAgent, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
-import { WorkflowRunStore } from "../src/workflows/store.js";
+import { RUN_STATE_SCHEMA, WorkflowRunStore } from "../src/workflows/store.js";
+import { executionTransition } from "../src/workflows/transitions.js";
 import {
   CO_AGENT_REPORT_SCHEMA,
   CO_AGENT_RESULT_SCHEMA,
+  type WorkflowRunState,
   type WorkflowUpdateRecord,
 } from "../src/workflows/types.js";
 import { createTestInboxStore, resultErr, resultOk } from "./co-agent-helpers.js";
@@ -30,6 +32,7 @@ async function scriptedClient(options: {
   const inbox: InboxStore = await createTestInboxStore("co-agent-engine-inbox");
   const calls = {
     spawns: 0,
+    spawnNames: [] as string[],
     interrupts: [] as string[],
     closes: [] as string[],
     purged: [] as string[],
@@ -50,6 +53,7 @@ async function scriptedClient(options: {
   const client: CoAgentClient = {
     spawn: async (params) => {
       calls.spawns += 1;
+      calls.spawnNames.push(params.name);
       childKey = `co-agent-${params.name}`.slice(0, 32);
       terminals.set("be-1", { address: "be-1", name: childKey, state: "live" });
       return resultOk<CoAgentHandle>({
@@ -253,6 +257,63 @@ describe("WorkflowEngine co-agent dispatch", () => {
   });
 });
 
+/** A single co-agent node workflow, with optional node overrides. */
+function oneNodeCoAgentWorkflow(
+  name: string,
+  overrides: Partial<Parameters<typeof coAgent>[0]> = {},
+) {
+  return defineWorkflow({
+    name,
+    startAt: "review",
+    nodes: {
+      review: coAgent({
+        role: "reviewer",
+        prompt: () => "Review",
+        projectCwd: "/repo",
+        ...overrides,
+      }),
+    },
+    edges: [],
+  });
+}
+
+/** Cancel the run from inside the first worker wait, like a live cancel. */
+async function cancelOnWait(_wait: number, _send: Send): Promise<WaitSnapshot> {
+  cancelRequest?.();
+  return idle();
+}
+
+let cancelRequest: (() => void) | undefined;
+
+/** A one-node co-agent workflow whose worker wait cancels the run. */
+function cancelWorkflow(name: string, engine: WorkflowEngine) {
+  cancelRequest = () => engine.cancel();
+  return defineWorkflow({
+    name,
+    startAt: "review",
+    nodes: {
+      review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: "/repo" }),
+    },
+    edges: [],
+  });
+}
+
+/** Durable trace event types recorded for one run. */
+function traceTypes(store: WorkflowRunStore, runId: string): string[] {
+  return (store.readRun(runId, { includeTrace: true })?.traceEvents ?? []).map(
+    (event) => event.type,
+  );
+}
+
+/** Poll until `predicate` holds; fail the test after a bounded wait. */
+async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error("timed out waiting for a condition");
+    await delay(50);
+  }
+}
+
 describe("WorkflowEngine co-agent cleanup", () => {
   it("awaits interrupt, close, and the closed attempt row on node timeout", async () => {
     const cleanupDelayMs = 250;
@@ -298,6 +359,230 @@ describe("WorkflowEngine co-agent cleanup", () => {
       .map((event) => event.type);
     expect(events).toEqual(["co_agent_launch_requested", "co_agent_launched", "co_agent_closed"]);
   });
+
+  it("waits for a co-agent teardown that outlasts the shell cleanup grace", async () => {
+    // interrupt + close each take 1.3 s, so the full teardown needs ~2.6 s:
+    // more than the 2 s shell escalation bound, and inside the co-agent grace.
+    const harness = await scriptedClient({ onWait: cancelOnWait, cleanupDelayMs: 1_300 });
+    const store = new WorkflowRunStore(
+      await makeStateDatabasePath("pi-workflows-co-agent-slow-close"),
+    );
+    let engine: WorkflowEngine | undefined;
+    engine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    });
+    const workflow = cancelWorkflow("co-agent-slow-close", engine);
+    const runId = `${RUN_ID}-slow-close`;
+
+    const result = await engine.run(workflow, {}, { runId });
+
+    expect(result.state.status).toBe("cancelled");
+    // The run went terminal only after interrupt, close, and the closed row.
+    expect(harness.calls.interrupts).toEqual(["be-1"]);
+    expect(harness.calls.closes).toEqual(["be-1"]);
+    expect(store.findCoAgentAttempt(runId, "review")).toBeUndefined();
+    const types = traceTypes(store, runId);
+    expect(types).toContain("co_agent_closed");
+    expect(types).not.toContain("co_agent_cleanup_incomplete");
+  }, 30_000);
+
+  it("records an incomplete cleanup instead of pretending the worker closed", async () => {
+    const harness = await scriptedClient({ onWait: cancelOnWait, cleanupDelayMs: 400 });
+    const store = new WorkflowRunStore(
+      await makeStateDatabasePath("pi-workflows-co-agent-cleanup-grace"),
+    );
+    let engine: WorkflowEngine | undefined;
+    engine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgentAbortCleanupGraceMs: 25,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    });
+    const workflow = cancelWorkflow("co-agent-cleanup-grace", engine);
+    const runId = `${RUN_ID}-cleanup-grace`;
+
+    const result = await engine.run(workflow, {}, { runId });
+
+    expect(result.state.status).toBe("cancelled");
+    // The grace expired before the backend teardown finished, so the engine
+    // must not claim the worker closed: the row is still open and the durable
+    // trace records the incomplete cleanup.
+    expect(store.findCoAgentAttempt(runId, "review")).toBeDefined();
+    const duringReturn = traceTypes(store, runId);
+    expect(duringReturn).toContain("co_agent_cleanup_incomplete");
+    expect(duringReturn).not.toContain("co_agent_closed");
+
+    // The teardown still finishes on its own and closes the row; the recorded
+    // fact stays as the evidence that it outran the grace.
+    await waitFor(() => store.findCoAgentAttempt(runId, "review") === undefined);
+    expect(traceTypes(store, runId)).toContain("co_agent_closed");
+  }, 30_000);
+
+  it("resumes a parked co-agent attempt as a fresh attempt once its row closed", async () => {
+    let engine: WorkflowEngine | undefined;
+    const harness = await scriptedClient({
+      onWait: async (wait, send) => {
+        if (wait === 1) {
+          engine?.park();
+          return idle();
+        }
+        await send(report("completed", "resumed work"), "report");
+        return idle();
+      },
+    });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("pi-workflows-co-agent-park"));
+    engine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    });
+    const workflow = oneNodeCoAgentWorkflow("co-agent-park");
+
+    const parked = await engine.run(workflow, {}, { runId: RUN_ID });
+
+    expect(parked.state.status).toBe("running");
+    // Park's cleanup closed the worker and the row: nothing is left to adopt.
+    expect(store.findCoAgentAttempt(RUN_ID, "review")).toBeUndefined();
+    const parkedAttemptId = (await store.readRunState(RUN_ID))?.currentAttemptId;
+    expect(parkedAttemptId).toBeDefined();
+
+    const resumed = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    });
+    const result = await resumed.resumeRun(workflow, RUN_ID);
+
+    expect(result.state.status).toBe("completed");
+    // One worker per attempt, and the fresh attempt gets its own worker name.
+    expect(harness.calls.spawns).toBe(2);
+    expect(harness.calls.spawnNames).toHaveLength(2);
+    expect(harness.calls.spawnNames[1]).not.toBe(harness.calls.spawnNames[0]);
+    expect(result.state.steps.at(-1)?.attemptId).not.toBe(parkedAttemptId);
+    expect(
+      traceTypes(store, RUN_ID).filter((type) => type === "co_agent_launch_requested"),
+    ).toHaveLength(2);
+  }, 30_000);
+
+  it("replays a closed attempt's accepted report instead of spawning a duplicate", async () => {
+    const harness = await scriptedClient({ onWait: async () => idle() });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("pi-workflows-co-agent-replay"));
+    const workflow = oneNodeCoAgentWorkflow("co-agent-replay");
+    const runId = `${RUN_ID}-replay`;
+    const attemptId = "attempt-reported-before-crash";
+    const now = new Date().toISOString();
+    const state: WorkflowRunState = {
+      schema: RUN_STATE_SCHEMA,
+      traceSeq: 0,
+      runId,
+      workflowName: workflow.name,
+      startedAt: now,
+      updatedAt: now,
+      status: "running",
+      input: {},
+      outputs: {},
+      results: {},
+      steps: [],
+      updates: [],
+    };
+    await store.initializeRun(workflow, state);
+    state.currentNode = "review";
+    state.currentAttemptId = attemptId;
+    state.currentNodeStartedAt = now;
+    await store.commitTransition(
+      runId,
+      executionTransition(state, {
+        scope: "node",
+        type: "node_started",
+        nodeId: "review",
+        attemptId,
+        payload: { nodeType: "co-agent" },
+      }),
+    );
+    // The runner died after the report commit and the close, before the step.
+    await store.beginCoAgentLaunch(runId, {
+      attemptId,
+      nodeId: "review",
+      terminalName: "co-agent-reported-review",
+      orchestratorKey: coAgentOrchestratorKey(runId),
+    });
+    await store.completeCoAgentLaunch(runId, {
+      attemptId,
+      backendId: "be-1",
+      terminalName: "co-agent-reported-review",
+      inboxKey: "co-agent-reported-review",
+    });
+    await store.recordCoAgentReport(runId, {
+      attemptId,
+      reportId: "report-1",
+      state: "completed",
+      message: "already reported",
+      data: { ok: 1 },
+    });
+    await store.closeCoAgentAttempt(runId, { attemptId });
+
+    const result = await new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    }).resumeRun(workflow, runId);
+
+    expect(result.state.status).toBe("completed");
+    // The accepted report is the answer: no second worker for work already done.
+    expect(harness.calls.spawns).toBe(0);
+    expect(result.state.steps.at(-1)?.attemptId).toBe(attemptId);
+    expect(result.state.outputs.review).toMatchObject({
+      state: "completed",
+      message: "already reported",
+      data: { ok: 1 },
+    });
+  }, 30_000);
+
+  it("adopts the open worker of a parked attempt instead of spawning a second one", async () => {
+    let engine: WorkflowEngine | undefined;
+    const harness = await scriptedClient({
+      onWait: async (wait, send) => {
+        if (wait === 1) {
+          engine?.park();
+          return idle();
+        }
+        await send(report("completed", "adopted work"), "report");
+        return idle();
+      },
+    });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("pi-workflows-co-agent-adopt"));
+    engine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    });
+    const workflow = oneNodeCoAgentWorkflow("co-agent-adopt", { workerRetention: "always" });
+
+    const parked = await engine.run(workflow, {}, { runId: RUN_ID });
+
+    expect(parked.state.status).toBe("running");
+    // Retention kept the worker, so its row is still open and adoptable.
+    expect(store.findCoAgentAttempt(RUN_ID, "review")?.backendId).toBe("be-1");
+    const parkedAttemptId = (await store.readRunState(RUN_ID))?.currentAttemptId;
+
+    const resumed = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    });
+    const result = await resumed.resumeRun(workflow, RUN_ID);
+
+    expect(result.state.status).toBe("completed");
+    // Adoption, not a relaunch: the same worker, the same attempt.
+    expect(harness.calls.spawns).toBe(1);
+    expect(harness.calls.interrupts).toEqual([]);
+    expect(result.state.steps.at(-1)?.attemptId).toBe(parkedAttemptId);
+    expect(
+      traceTypes(store, RUN_ID).filter((type) => type === "co_agent_launch_requested"),
+    ).toHaveLength(1);
+  }, 30_000);
 
   it("keeps the run inbox and the row when a worker is retained", async () => {
     const harness = await scriptedClient({

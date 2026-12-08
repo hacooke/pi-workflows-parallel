@@ -146,6 +146,11 @@ export type CoAgentRuntimeStore = CoAgentRecoveryStore & {
   ): CoAgentAttemptRecord | undefined | Promise<CoAgentAttemptRecord | undefined>;
   /** Every non-closed attempt of the run, for the terminal-run inbox decision. */
   findOpenCoAgentAttempts(runId: string): CoAgentAttemptRecord[] | Promise<CoAgentAttemptRecord[]>;
+  /** Every attempt of the run, open and closed, for settled-report replay. */
+  listCoAgentAttempts(
+    runId: string,
+    options?: { openOnly?: boolean },
+  ): CoAgentAttemptRecord[] | Promise<CoAgentAttemptRecord[]>;
 };
 
 /** Construction seam: injected transport, store, and test knobs. */
@@ -209,6 +214,11 @@ export async function runCoAgentNode(
   // Every open row of this node, newest first: a single row from an earlier
   // attempt is still adoptable, and several rows are ambiguous.
   const open = (await store.findOpenCoAgentAttempts(runId)).filter((row) => row.nodeId === nodeId);
+  // Rows of this exact attempt, open or closed: a closed row with an accepted
+  // report is replayed instead of spawning a duplicate worker.
+  const current = (await store.listCoAgentAttempts(runId)).filter(
+    (row) => row.nodeId === nodeId && row.attemptId === attemptId,
+  );
   const recovered = await reconcileCoAgentAttempt({
     client,
     store,
@@ -218,6 +228,7 @@ export async function runCoAgentNode(
     attemptId,
     orchestratorKey,
     open,
+    current,
   });
   if (recovered.action === "blocked") throw new Error(recovered.error);
   if (recovered.action === "spawn" && recovered.note !== undefined) {

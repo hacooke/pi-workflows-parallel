@@ -539,12 +539,21 @@ export default defineWorkflow({
 });
 ```
 
+Node timeout, cancellation, and parking wait for the worker's interrupt and
+close before the run goes terminal, under `coAgentAbortCleanupGraceMs`
+(60 seconds by default). An expired grace records `co_agent_cleanup_incomplete`
+rather than claiming a close that did not happen.
+
 The worker always receives `workflow_status`, `message_co_agent_parent`, and
 `drain_inbox` on top of `allowedTools`. `validate` checks a `completed` report's
 `data` before it becomes node output. `onMissingReport` defaults to `remind`
 with at most two reminders; `fail` stops immediately. `workerRetention`
 defaults to `never`, and `recovery` defaults to `manual`. The node never creates
 a worktree, and `projectCwd` must already exist.
+
+A parked run resumes its interrupted co-agent node as a fresh attempt once that
+attempt's row was closed without a report, and adopts the worker or replays the
+accepted report when the row still owns one.
 
 An operator can inspect retained, ambiguous, and closed attempts with
 `pi-workflows co-agent list [runId]`, and mark one row closed with

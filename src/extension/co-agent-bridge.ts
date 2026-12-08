@@ -76,7 +76,7 @@ export function buildCoAgentReport(input: unknown): CoAgentReportValidation {
       );
     }
   }
-  const data = fields.data;
+  const data = normalizeCoAgentReportData(fields.data);
   if (data !== undefined) {
     const size = jsonByteLength(data);
     if (size === undefined) {
@@ -239,6 +239,28 @@ function failure(text: string) {
 
 function invalid(error: string): CoAgentReportValidation {
   return { ok: false, error };
+}
+
+/**
+ * Normalize the one structured-data shape a weak model gets wrong: a
+ * JSON-encoded object or array sent as the `data` string argument instead of
+ * as an object value. `data` is a free-form JSON argument, so some models
+ * double-encode it; unwrapping that is the same value the model meant.
+ *
+ * Nothing else is coerced. A string that does not look like JSON, a scalar
+ * string, unparseable JSON, or a JSON scalar stays exactly what the worker sent
+ * so the node validator still sees the truth and can reject it.
+ */
+export function normalizeCoAgentReportData(data: unknown): unknown {
+  if (typeof data !== "string") return data;
+  const trimmed = data.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return data;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === "object" ? parsed : data;
+  } catch {
+    return data;
+  }
 }
 
 function isCoAgentReportState(value: unknown): value is CoAgentReport["state"] {
