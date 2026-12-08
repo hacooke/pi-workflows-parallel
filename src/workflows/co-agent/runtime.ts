@@ -242,6 +242,8 @@ export async function runCoAgentNode(
   // reminders, and the close write belong to that row, while the node result
   // still belongs to this attempt.
   const boundAttemptId = recovered.action === "spawn" ? attemptId : recovered.attemptId;
+  const boundRow = open.find((row) => row.attemptId === boundAttemptId);
+  const initialReminders = boundRow?.reminderCount ?? 0;
   if (boundAttemptId !== attemptId) {
     await publishUpdate(
       recoveryNote(
@@ -336,6 +338,7 @@ export async function runCoAgentNode(
             runId,
             attemptId,
             boundAttemptId,
+            initialReminders,
             store,
             signal,
             waitSliceMs,
@@ -555,6 +558,8 @@ type AwaitReportOptions = {
   attemptId: string;
   /** The attempt row that owns the worker, its report, and its reminders. */
   boundAttemptId: string;
+  /** Reminders already recorded on the bound row before this run (adoption). */
+  initialReminders: number;
   store: CoAgentRuntimeStore;
   signal: AbortSignal;
   waitSliceMs: number;
@@ -577,7 +582,7 @@ type AwaitReportOptions = {
 async function awaitTerminalReport(options: AwaitReportOptions): Promise<CoAgentAcceptedReport> {
   const { client, orchestrator, worker, signal, waitSliceMs } = options;
   const reminderLimit = coAgentReportReminderBudget(options.node);
-  let reminders = 0;
+  let reminders = options.initialReminders;
 
   if (options.drainOnly !== undefined) {
     // Adopted worker that is finished or killed: never steer, never wait. A

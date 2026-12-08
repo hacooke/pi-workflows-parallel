@@ -1362,6 +1362,36 @@ describe("runCoAgentNode adoption", () => {
     expect(state.calls.closes).toEqual([{ backendId: "be-0", inboxKey: CHILD_KEY }]);
   });
 
+  it("seeds the reminder budget from an adopted attempt row", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        {
+          launchStatus: "launched",
+          backendId: "be-0",
+          inboxKey: CHILD_KEY,
+          reminderCount: 1,
+        },
+      ),
+      scripted: {
+        terminal: resultOk(terminalInfo("be-0", "live")),
+        snapshots: [idleSnapshot(), idleSnapshot()],
+        onWait: async (count, inbox) => {
+          if (count === 2) await deliver(inbox, reportBody("completed", "done"));
+        },
+      },
+    });
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.reminders).toHaveLength(1);
+    expect(state.storeCalls.reminders[0]).toMatchObject({
+      attemptId: ATTEMPT_ID,
+      reminderNumber: 2,
+    });
+  });
+
   it("adopts a finished worker only to drain its report", async () => {
     const state = await scenario({
       existing: attemptRecord(
