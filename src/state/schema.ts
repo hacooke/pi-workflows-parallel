@@ -292,8 +292,10 @@ CREATE TABLE run_queue (
 ) STRICT;
 
 CREATE INDEX run_queue_claim_idx ON run_queue(status, available_at, created_at);
-CREATE UNIQUE INDEX run_queue_active_session_idx ON run_queue(origin_session_id)
-WHERE origin_session_id IS NOT NULL AND status IN ('queued', 'starting', 'running', 'parked');
+
+-- A Pi session may hold several active interactive runs. This index serves the session
+-- reads newest first; it is deliberately not unique.
+CREATE INDEX run_queue_session_idx ON run_queue(origin_session_id, created_at DESC);
 
 CREATE TABLE server_commands (
   request_id TEXT PRIMARY KEY,

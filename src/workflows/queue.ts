@@ -14,10 +14,20 @@ import { initializeViewerRun, recordViewerDeltas } from "../state/viewer.js";
 import { WorkflowMessageStore } from "../state/workflow-messages.js";
 
 /**
- * Queue states that hold the one-active-run reservation for a Pi session. Keep this list
- * equal to the `run_queue_active_session_idx` predicate in the state schema.
+ * Queue states that count as active interactive work for a Pi session. A session may hold
+ * several active runs at once, so this list filters session reads and never gates admission.
+ * Keep it equal to the nonterminal statuses of the `run_queue.status` check constraint.
  */
 const ACTIVE_SESSION_QUEUE_STATUSES = ["queued", "starting", "running", "parked"] as const;
+
+const ACTIVE_SESSION_STATUS_FILTER = `q.status IN (${ACTIVE_SESSION_QUEUE_STATUSES.map(
+  () => "?",
+).join(", ")})`;
+
+/** Session queue reads share one filter and order: active interactive runs, newest first. */
+function sessionReservationClause(): string {
+  return `WHERE b.origin_session_id = ? AND b.execution_mode = 'interactive' AND ${ACTIVE_SESSION_STATUS_FILTER} ORDER BY q.created_at DESC, r.run_id DESC`;
+}
 
 export type WorkflowRunLaunchStatus =
   | "queued"
@@ -552,27 +562,9 @@ export class WorkflowRunQueueStore extends ProjectStore {
     } else if (options.restartNumber !== undefined || options.parentRunRevision !== undefined) {
       throw new Error("A root workflow run cannot declare restart metadata");
     }
-    // A headless run does not hold the session reservation, so it may run beside an
-    // interactive run of the same Pi session.
-    const sessionReservation =
-      options.executionMode === "headless" ? undefined : options.originSessionId;
-    if (sessionReservation !== undefined) {
-      const active = this.state.connection
-        .prepare(
-          `SELECT run_id AS runId, status AS status FROM run_queue
-           WHERE origin_session_id = ?
-             AND status IN (${ACTIVE_SESSION_QUEUE_STATUSES.map(() => "?").join(", ")})
-           ORDER BY created_at, run_id LIMIT 1`,
-        )
-        .get(sessionReservation, ...ACTIVE_SESSION_QUEUE_STATUSES) as
-        | { runId: string; status: string }
-        | undefined;
-      if (active !== undefined) {
-        throw new Error(
-          `Pi session ${sessionReservation} already has active workflow run ${active.runId} (${active.status}). Wait for it to finish, inspect it, or cancel it before starting another run.`,
-        );
-      }
-    }
+    // A Pi session may hold several active interactive runs, so admission has no
+    // session-level conflict. A headless run records no session on its queue row, so it
+    // never counts as interactive work of the origin session.
     const resourceId = resourceIdFor("run", options.runId);
     const definitionHash = this.state.putJson(options.definitionSnapshot, now);
     const queuedSource = queuedWorkflowSource(options.workflowSource);
@@ -744,22 +736,36 @@ export class WorkflowRunQueueStore extends ProjectStore {
     return rows.filter(isRunRow).map((row) => this.mapWorkflowRun(row));
   }
 
+  /** Every active interactive run of one Pi session, newest first. */
+  listSessionReservations(sessionId: string): WorkflowRunQueueRecord[] {
+    const rows = this.state.connection
+      .prepare(workflowRunSelect(sessionReservationClause()))
+      .all(sessionId, ...ACTIVE_SESSION_QUEUE_STATUSES);
+    return rows.filter(isRunRow).map((row) => this.mapWorkflowRun(row));
+  }
+
+  /** Every active interactive run of one Pi session, newest first, as view records. */
+  listSessionReservationViews(sessionId: string): WorkflowRunQueueViewRecord[] {
+    return this.workflowRunViewRows(sessionReservationClause(), [
+      sessionId,
+      ...ACTIVE_SESSION_QUEUE_STATUSES,
+    ]).map(workflowRunViewRecord);
+  }
+
+  /** The newest active interactive run of one Pi session, for single-run readers. */
   findSessionReservation(sessionId: string): WorkflowRunQueueRecord | undefined {
     const row = this.state.connection
-      .prepare(
-        workflowRunSelect(
-          "WHERE b.origin_session_id = ? AND b.execution_mode = 'interactive' AND q.status NOT IN ('done', 'failed', 'cancelled') ORDER BY q.created_at DESC LIMIT 1",
-        ),
-      )
-      .get(sessionId);
+      .prepare(workflowRunSelect(`${sessionReservationClause()} LIMIT 1`))
+      .get(sessionId, ...ACTIVE_SESSION_QUEUE_STATUSES);
     return isRunRow(row) ? this.mapWorkflowRun(row) : undefined;
   }
 
+  /** The newest active interactive run of one Pi session, for single-run view readers. */
   findSessionReservationView(sessionId: string): WorkflowRunQueueViewRecord | undefined {
-    const row = this.workflowRunViewRows(
-      "WHERE b.origin_session_id = ? AND b.execution_mode = 'interactive' AND q.status NOT IN ('done', 'failed', 'cancelled') ORDER BY q.created_at DESC LIMIT 1",
-      [sessionId],
-    )[0];
+    const row = this.workflowRunViewRows(`${sessionReservationClause()} LIMIT 1`, [
+      sessionId,
+      ...ACTIVE_SESSION_QUEUE_STATUSES,
+    ])[0];
     return row === undefined ? undefined : workflowRunViewRecord(row);
   }
 
