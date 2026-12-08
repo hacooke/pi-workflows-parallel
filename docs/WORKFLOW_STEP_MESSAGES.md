@@ -222,8 +222,11 @@ copying old steps, changed settings, approvals, or effects. Automatic starts and
 restarts from terminal turns share a two-launch limit per recovery chain. Each
 terminal turn has a 15-minute active-time limit.
 
-Explicit follow-ups wait for successful completion, successful terminal-turn
-settlement, prior follow-up settlement, and release of the session reservation. They remain
+Explicit follow-ups wait for their own run's successful completion, successful
+terminal-turn settlement, and prior follow-up settlement in that run. Another
+active run of the same session does not hold them back: the server selects one
+message at a time, so follow-ups of two completed runs queue one after the other.
+They remain
 normal conversation work. Slash-looking text cannot dispatch an extension
 command. External effects still require saved receipts or explicit recovery of
 an ambiguous outcome. See [terminal workflow messages](DEFERRED_TURNS.md).
@@ -269,7 +272,7 @@ Tests must prove:
 - a branch switch creates one resumed-reason step only when that branch has no entry for the interaction;
 - a missing protected decision creates another decision message, not a step;
 - branch evidence changes a cancelled message to sent;
-- a follow-up-started workflow blocks the next follow-up through its session reservation;
+- a follow-up-started workflow blocks the next follow-up of its own run, while another run of the session keeps its own message order;
 - cancelled owned turns abort once, and delayed acknowledgments cannot abort later ordinary chat;
 - an expired command preserves partial work, stops before recovery, and cannot submit late success;
 - terminal execution leaves an active Pi turn owned until actual settlement;

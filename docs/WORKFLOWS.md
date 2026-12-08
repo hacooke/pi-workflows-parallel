@@ -13,10 +13,14 @@ step contract before submitting an agent result. Report worktree creation or
 implementation progress only after the corresponding recorded steps succeed.
 The status view distinguishes unconfirmed step delivery, active agent work,
 required results, and a durable pause. Waiting uses a different glyph from pause.
-A Pi session holds at most one active interactive run. A start call for a
-session whose reservation is taken fails with the identity of the active run;
-wait for that run, inspect it, or cancel it first. A headless run does not take
-the session reservation, so it can run beside an interactive run.
+A Pi session can hold several active interactive runs at once. Each start call
+creates its own run and session reservation; no per-session limit exists, and a
+start call never fails because another run of the same session is active. The
+session still takes one model turn at a time, so steps of different runs
+interleave turn by turn. See [Several runs in one Pi
+session](#several-runs-in-one-pi-session) for selection, ordering, and fairness.
+A headless run does not take part in the origin session's turns, so it can run
+beside an interactive run.
 
 Resume uses the run's original source and graph, including ordinary workflows
 without included workflows. Source and graph checks run before any durable
@@ -702,6 +706,25 @@ current. Message cards and terminal messages still arrive one at a time: the
 server names one current workflow message per session, and the extension
 delivers only that message, never one run's message for another run.
 
+The server picks the current run by fixed precedence: the run taking the one
+open model turn, then the run of the current workflow message, then the run of
+the current interactive request, then the newest active run, then the retained
+terminal run. The frame carries every active run plus any run a precedence step
+names, even after that run ended, so the current run is always one of the
+carried entries. Message order spans every run of the session: the one open
+model turn first, then the oldest eligible pending message. A terminal result,
+decision, or follow-up waits only for messages that are older or more
+authoritative, never for another run to finish. Each run keeps its own
+pause, resume, cancel, status, and message history; pausing, resuming, or
+cancelling one run never changes another run of the session.
+
+This is an in-place alpha schema change. The single-active-session unique index
+on `run_queue` is gone, replaced by a non-unique `(origin_session_id,
+created_at DESC)` index. A database written by an earlier alpha build fails
+with the standard backup-and-reset instruction and remains untouched; there is
+no migration, compatibility reader, or dual path. See
+[SQLITE_STATE.md](SQLITE_STATE.md).
+
 `status` reports the durable queue projection. A server command succeeds only
 after its transaction commits. The protocol stores request fingerprints and
 receipts, so an exact duplicate adopts the committed result and conflicting
@@ -925,7 +948,7 @@ workflow aborts the timer process immediately. If the owning Pi process or
 standalone server stops during the wait, normal parking rules abort the shell node
 and resume later by running that wait again from the beginning.
 
-A monitor uses the session's single active workflow slot. It does not provide
+A monitor is one interactive run among the session's runs. It does not provide
 cron syntax, calendar scheduling, OS notifications, or a background service.
 
 ### Built-in co-agent examples
@@ -951,7 +974,9 @@ packaging and operator limits.
 
 Workflow runs and resource-manager reconciles share one workflow server scheduler. Start, restart, resume, result validation, and timeout recovery all wait for the same runner capacity. The default is four execution runners; set `PI_WORKFLOWS_MAX_RUNNERS` before starting the workflow server to change it. Waiting and paused requests keep their durable identity without occupying a runner. A submitted candidate stays durable until a runner can validate it. Cancellation does not wait for capacity.
 
-One unfinished interactive run reserves its origin Pi session, including while waiting or paused. Independent headless work does not reserve that session.
+Every interactive run holds its own origin-session reservation while it is queued, starting, running, waiting, or parked, and a session may hold several such reservations at once. Runner capacity is global to the one workflow server: starts, restarts, resumes, result validation, and timeout recovery of every session compete for the same `PI_WORKFLOWS_MAX_RUNNERS` execution slots. A queued, waiting, or paused run keeps its durable row without occupying a runner. Raise `PI_WORKFLOWS_MAX_RUNNERS` before starting the server when several runs should execute at the same time.
+
+A co-agent worker is a separate Pi process that does not share the origin conversation, model history, or tool state. It takes no origin model turn, so a co-agent-heavy run does not block the session's other runs while its worker thinks. The run's own runner still holds one execution slot while it waits for the worker report, so give the server at least one slot per concurrently working co-agent run. Several co-agent-heavy workflows can then run from one session while origin model turns stay serialized: the session delivers one workflow message and takes one model turn at a time across every run, so agent steps and terminal results of different runs interleave turn by turn instead of running in parallel.
 
 ## The step contract
 

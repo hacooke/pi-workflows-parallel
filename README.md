@@ -225,9 +225,11 @@ target again after repair and stops when the same issue and target evidence
 return without progress. Project and global workflows can replace the built-in
 `monitor` by using the same file name.
 
-A monitor occupies the session's one active workflow slot. If its runner or the
-server stops during the shell wait, the run parks and repeats that idempotent wait
-node when the server resumes it.
+A monitor is one interactive run beside every other run of the same Pi session.
+A session may hold several runs at once, but it still takes one model turn at a
+time, so an observing monitor does not reserve the whole conversation. If its
+runner or the server stops during the shell wait, the run parks and repeats that
+idempotent wait node when the server resumes it.
 
 Because interactive agent steps run in the origin conversation, you can have a
 long discussion first and then trigger a workflow that builds on it. The

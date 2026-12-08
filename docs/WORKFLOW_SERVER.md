@@ -125,7 +125,7 @@ One scheduler admits workflow runners and resource-manager reconciles. Start and
 
 The default capacity is four execution runners. Set `PI_WORKFLOWS_MAX_RUNNERS` to a positive integer before starting the workflow server to change it. Embedded test servers can use `WorkflowServer({ maxRunners })`. Capacity includes pending launches and live runners. The scheduler alternates workflow and resource-manager admissions when both have work. Claim renewal, cancellation, and cleanup do not wait for an execution slot.
 
-An interactive run holds its origin-session reservation while queued, running, waiting, or paused. Independent headless runs do not reserve a Pi session. Only terminal completion or explicit cancellation releases an interactive reservation.
+An interactive run holds its own origin-session reservation while queued, starting, running, waiting, or parked. A Pi session may hold several such reservations at once, because it may run several interactive workflows; no index or scheduler slot limits them. Independent headless runs do not reserve a Pi session. Only that run's terminal completion or explicit cancellation releases its reservation.
 
 ## Run lifecycle
 
@@ -573,7 +573,7 @@ The implementation conforms when:
 - pause is stored once on the run and derived for its interaction;
 - resuming an aborted submitted-output step creates one new resumed message and one fresh origin-session model turn;
 - pausing and resuming a protected decision does not invalidate its answer revision or create a duplicate decision message;
-- follow-ups wait for the final continuation outcome, its terminal turn, earlier follow-ups, and release of the origin-session reservation;
+- follow-ups wait for their own run's final continuation outcome, its terminal turn, and earlier follow-ups of that run; another active run of the same session does not hold them back, and the session still selects one message at a time;
 - only the final leaf in a checkpoint continuation chain receives a terminal workflow message;
 - effects are deduplicated or marked ambiguous;
 - external channel delivery and settlement use the same managed-effect and attempt records;
