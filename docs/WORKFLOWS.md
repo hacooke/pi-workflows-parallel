@@ -546,11 +546,17 @@ with at most two reminders; `fail` stops immediately. `workerRetention`
 defaults to `never`, and `recovery` defaults to `manual`. The node never creates
 a worktree, and `projectCwd` must already exist.
 
-The current implementation has no operator command to adopt or close a worker,
-no remote worker target, and no exit-based completion. See
+An operator can inspect retained, ambiguous, and closed attempts with
+`pi-workflows co-agent list [runId]`, and mark one row closed with
+`pi-workflows co-agent close <runId> <nodeId> [attemptId]`. The close writes
+only the durable row and then purges the finished run's participant inbox in the
+operator client when no open row is left; it never kills, interrupts, or adopts a
+worker, and it refuses a running attempt or a claimed run. There is still no
+operator adopt or retry command, no remote worker target, and no exit-based
+completion. See
 [docs/CO_AGENT.md](CO_AGENT.md) for the node fields, report schema, completion
 and reminder rules, recovery and ambiguity behaviour, retention, durable state,
-viewer projection, and the HCO-80 operator limitation.
+viewer projection, and the exact close limits.
 
 ## Edges and routing
 

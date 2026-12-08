@@ -807,7 +807,8 @@ describe("runCoAgentNode terminal reports", () => {
         backendId: "be-1",
       },
     });
-    expect(String(note?.update.data.nextStep)).toContain("tracked as HCO-80");
+    // The operator next step names the shipped command, not a future ticket.
+    expect(String(note?.update.data.nextStep)).toContain("pi-workflows co-agent close");
   });
 
   it("keeps a failed worker when retention is on-failure", async () => {

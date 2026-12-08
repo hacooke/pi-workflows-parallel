@@ -259,9 +259,9 @@ export async function runCoAgentNode(
     if (stopped) return;
     stopped = true;
     if (!shouldCloseWorker(retention, outcome)) {
-      // Retention kept the worker. Say so durably, with the only next step that
-      // exists: this package has no co-agent close command, so an operator
-      // inspects and closes the terminal in their own backend.
+      // Retention kept the worker. Say so durably, with the next steps that
+      // exist: close the worker in its own backend, then mark the attempt row
+      // closed with the operator command so it stops keeping the run inbox.
       await publishUpdate(retentionNote(nodeId, boundAttemptId, worker, outcome, retention));
       return;
     }
@@ -808,7 +808,7 @@ function retentionNote(
       nextStep:
         worker === undefined
           ? `No worker identity was recorded for attempt ${attemptId}, so there is nothing to inspect.`
-          : `Terminal ${terminal} (backend ${worker.backendId}) was kept by workerRetention: ${retention}. Inspect or close it in your terminal backend; a first-class operator close/adopt command is tracked as HCO-80.`,
+          : `Terminal ${terminal} (backend ${worker.backendId}) was kept by workerRetention: ${retention}. Inspect or close it in your terminal backend, then mark attempt ${attemptId} closed with pi-workflows co-agent close <runId> ${nodeId} ${attemptId} so it stops keeping the run inbox. That close writes the durable row only and never kills the worker.`,
     },
   };
 }

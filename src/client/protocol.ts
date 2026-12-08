@@ -26,6 +26,8 @@ export const CLIENT_OPERATIONS = [
   "followUp.queue",
   "followUp.remove",
   "session.record",
+  "coAgent.list",
+  "coAgent.close",
   "channel.status",
   "channel.reload",
   "channel.recover",

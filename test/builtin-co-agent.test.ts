@@ -174,7 +174,8 @@ describe("built-in co-agent-minimal", () => {
 
     expect(markdown).toContain("at most two bounded reminders");
     expect(markdown).toContain("configured co-agent backend");
-    expect(markdown).toContain("HCO-74");
+    // The runtime gate closed with HCO-74; the operator close is documented instead.
+    expect(markdown).toContain("pi-workflows co-agent close");
     expect(markdown.toLowerCase()).not.toContain("herdr");
     expect(markdown).not.toMatch(/\bhc\b/u);
   });

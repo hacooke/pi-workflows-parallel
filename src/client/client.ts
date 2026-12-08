@@ -5,6 +5,12 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import net, { type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
+import {
+  isCoAgentAttemptList,
+  isCoAgentCloseReceipt,
+  type CoAgentAttemptList,
+  type CoAgentCloseReceipt,
+} from "../state/co-agent.js";
 import { workflowStatePath } from "../state/database.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
 import {
@@ -163,6 +169,72 @@ export class WorkflowClient {
     if (response.outcome === "notFound") return null;
     if (response.outcome !== "accepted" || !isWorkflowRunView(response.receipt, runId)) {
       throw new Error(response.error ?? "Workflow server returned an invalid run view");
+    }
+    return response.receipt;
+  }
+
+  /**
+   * Operator read of one run's co-agent attempts (HCO-80): launch status,
+   * terminal and backend identity, accepted report, reminders, last error, and
+   * whether the attempt is retained, ambiguous, or closed. `openOnly` drops
+   * closed rows, which is the question the terminal-run inbox cleanup asks.
+   */
+  async listCoAgentAttempts(
+    runId: string,
+    options: { openOnly?: boolean } = {},
+  ): Promise<CoAgentAttemptList> {
+    const response = await this.request({
+      operation: "coAgent.list",
+      runId,
+      payload: options.openOnly === true ? { openOnly: true } : {},
+    });
+    if (response.outcome === "notFound") {
+      throw new Error(response.error ?? `Workflow run not found: ${runId}`);
+    }
+    if (response.outcome !== "accepted" || !isCoAgentAttemptList(response.receipt, runId)) {
+      throw new Error(
+        response.error ?? "Workflow server returned an invalid co-agent attempt list",
+      );
+    }
+    return response.receipt;
+  }
+
+  /**
+   * Operator close of one co-agent attempt (HCO-80). The server writes only the
+   * durable row, and refuses a live attempt or a claimed run, so this call can
+   * never stop a worker. The request is durable and idempotent, so a retry
+   * reports the same row instead of closing a second attempt.
+   */
+  async closeCoAgentAttempt(options: {
+    runId: string;
+    nodeId: string;
+    attemptId?: string;
+    reason?: string;
+    idempotencyKey?: string;
+  }): Promise<CoAgentCloseReceipt> {
+    const response = await this.requestDurable({
+      operation: "coAgent.close",
+      runId: options.runId,
+      idempotencyKey: options.idempotencyKey ?? `co-agent-close-${randomUUID()}`,
+      payload: {
+        nodeId: options.nodeId,
+        ...(options.attemptId === undefined ? {} : { attemptId: options.attemptId }),
+        ...(options.reason === undefined ? {} : { reason: options.reason }),
+      },
+    });
+    const durable =
+      response.outcome === "accepted" ||
+      // A retried idempotency key returns the receipt the server stored first.
+      response.outcome === "adopted";
+    const expected = {
+      runId: options.runId,
+      nodeId: options.nodeId,
+      ...(options.attemptId === undefined ? {} : { attemptId: options.attemptId }),
+    };
+    if (!durable || !isCoAgentCloseReceipt(response.receipt, expected)) {
+      throw new Error(
+        response.error ?? `Workflow server returned ${response.outcome} for the close`,
+      );
     }
     return response.receipt;
   }

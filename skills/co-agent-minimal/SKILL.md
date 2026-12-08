@@ -46,7 +46,7 @@ Do not start a second `co-agent-minimal` run for the same task while one is acti
 - A `completed` report completes the node. The finish step returns the reported `message` and optional `data` as the run output with state `completed`.
 - A `failed` or `aborted` report fails the attempt and the worker is kept for inspection.
 - A worker that stops without a terminal report gets at most two bounded reminders while it is live, then the node fails with a clear missing-report error. Reminders respect an active turn and stop after cancellation or an accepted report.
-- The worker is removed after success and kept after failure. Retained workers are inspected in the terminal backend; there is no operator close or adopt command yet. Restart the run explicitly when the user asks for a fresh attempt.
+- The worker is removed after success and kept after failure. Retained workers are inspected or closed in the terminal backend, and `pi-workflows co-agent list [runId]` then shows the attempt and `pi-workflows co-agent close <runId> <nodeId> [attemptId]` marks the row closed and purges the finished run's inbox when nothing else can report into it. That close only writes the durable row and refuses a running attempt; it never kills a worker. There is no operator adopt or retry command, so restart the run explicitly when the user asks for a fresh attempt.
 
 ## Second example
 

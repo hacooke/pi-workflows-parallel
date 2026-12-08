@@ -211,7 +211,10 @@ each message carries the child's own inbox key as `taskId`.
 The runner creates the inbox before spawning, so a worker's first report cannot
 race mailbox creation. The key is kept across resume, adoption, and attempt
 changes. It is purged only when the run is terminal and no retained worker can
-still report, as described under [retention](#retention-and-cancellation).
+still report: by the engine at the terminal transition, or by the operator
+command after it closes the last open attempt row, as described under
+[retention](#retention-and-cancellation) and
+[the operator command](#operator-command-for-retained-and-ambiguous-attempts).
 
 ### Drain, commit, ack
 
@@ -345,9 +348,10 @@ with the attempt row and does not hide the node outcome.
 
 A retained worker is a deliberate leftover. The runtime records a
 `co-agent.retention` update that names the terminal, backend id, outcome, and
-retention policy, and says what an operator can do. That next step is currently
-manual inspection or closure in the terminal backend; there is no workflow
-operator command.
+retention policy, and says what an operator can do. That next step is manual
+inspection or closure in the terminal backend, and then
+[`pi-workflows co-agent close`](#operator-command-for-retained-and-ambiguous-attempts)
+to mark the retained row closed and purge the finished run's inbox.
 
 Node timeout, run cancellation, and engine shutdown all abort the node signal.
 The runtime interrupts and closes the worker according to retention, then
@@ -382,28 +386,95 @@ attempt row and no progress renders `pending` rather than a guessed worker.
 sets them today, so the viewer reads `null`; do not claim that backend agent
 status or a turn number is shown.
 
-## Operator limitations and HCO-80
+## Operator command for retained and ambiguous attempts
 
-The current feature has no operator CLI for co-agents. `pi-co-agent` ships no
-CLI either. In particular there is no command to list co-agent attempts, adopt
-a worker, close a retained worker, or resolve an ambiguous attempt.
+`pi-workflows co-agent` is the operator surface for attempt rows. It is a thin
+client of the run protocol: the workflow server reads and writes the
+`co_agent_attempts` row, and no part of this path controls a worker.
 
-What an operator can do today:
+```bash
+pi-workflows co-agent list [runId] [--open] [--json]
+pi-workflows co-agent close <runId> <nodeId> [attemptId] [--reason <text>] [--json]
+```
 
-- Inspect the run, node, worker state, launch status, accepted report,
-  reminders, and retained-terminal state in the viewer or widget.
-- Inspect or close a retained or ambiguous terminal in the terminal backend
-  itself.
-- Retry the run after a recovery blocker closed its row, which gives the node a
-  fresh attempt.
-- Set `recovery: "idempotent"` on a node that is safe to relaunch automatically
-  after its recorded worker provably vanished.
+`list` prints one header per run — run id, run status, open attempt count, and
+whether the terminal run's participant inbox is unblocked — and then one line
+per attempt: node, attempt id, launch status, terminal name, backend id,
+accepted report state, reminder count, and the `retained`, `ambiguous`,
+`closed`, and `closable` facts. The last reminder time, the stored error, and
+the close refusal each get their own indented line. Without `runId` the command
+reads every run and prints only runs that hold a matching attempt; `--open`
+drops closed rows; `--json` prints the receipts exactly as the server returned
+them, as one array with one receipt per run.
 
-A first-class operator close/adopt command is tracked as HCO-80. Do not
-describe one as shipped, and do not tell a user that the workflow can kill,
-adopt, or clean up a specific worker from a command line.
+`close` marks one row `closed`. It requires the run and node, and the attempt id
+when a node has more than one row; without an attempt id it closes the newest
+row of that node. The reason defaults to `closed by operator`, and an earlier
+stored error stays readable inside that reason. The receipt reports whether the
+row was already closed, the open attempt count, whether the inbox is now
+unblocked, the run's participant inbox key, and the terminal and backend
+identity with the limit repeated: if that worker is still live, close it in its
+terminal backend.
 
-Other current limits:
+A close also removes the run's participant inbox when the receipt says nothing
+blocks it any more — the run is terminal and no open row is left. The engine
+purges that inbox only at the run's terminal transition, and a retained row is
+only closable afterwards, so the operator close is the only path that can purge
+a finished run's leftover mailbox. The workflow server never opens the transport
+state root, so the purge runs in the operator's own client through the
+`pi-co-agent` API, and its outcome is part of the output: `purged`, `skipped`
+with the reason, or `failed` with the error. A skip never reads as a purge, and
+a purge never runs while another attempt could still report. `--json` prints one
+`pi-workflows.co-agent-close-output.v1` object: `{ schema, receipt, purge }`.
+
+### Exact safety limits
+
+- A close is refused while any runner owns the run claim. The store checks the
+  lease owner, so the operator path never overrides a claim and cannot race a
+  runner that is still writing attempt rows.
+- A close is refused while the run is not terminal and the row carries a worker
+  (`launching`, `launched`, or `adopted`). Only `launched` and `adopted` record a
+  confirmed worker; `launching` is a launch intent or a crashed spawn. Any of
+  them may still report into the attempt and its node may still accept the
+  report, so closing would silently disable a working node. Finish or cancel the
+  run, or close the worker in its backend, and close the row afterwards.
+- An `ambiguous` row is always closable: the runtime adopted and killed nothing,
+  so the row is evidence that only blocks a later attempt.
+- A row on a terminal run is closable whatever its launch status, including a
+  `launching` row that a crashed runner left behind.
+- Closing an already closed row reports `alreadyClosed` and writes nothing. It is
+  a reported no-op, never a silent one.
+- The command never kills, interrupts, adopts, messages, or retries a worker.
+  `pi-co-agent` ships no CLI, the workflow server never opens its state root, and
+  no backend command is run for an operator close.
+- The close itself writes only the durable row. The inbox purge runs after it in
+  the operator client, and only when the receipt reports the run terminal with no
+  open attempt row left; another open attempt, a non-terminal run, a missing
+  transport package, or a purge error all leave the mailbox in place and say so
+  in the output. The server never opens the transport state root and never runs a
+  backend command, and the engine's terminal-transition cleanup still applies its
+  liveness probe when it runs first.
+
+### HCO-80 review notes
+
+- N1 (a cross-attempt adoption update is labelled `action: "spawn"`): the
+  operator command reads attempt rows, not run events, so it neither shows nor
+  fixes that label. Left open.
+- N2 (`probeOpenAttempt` treats any `getTerminal` error as gone): unchanged. A
+  close removes the row instead of relying on the probe, and the operator purge
+  is an explicit action on a closed row, so an unanswerable probe can neither
+  keep nor purge a mailbox by itself. Telling "absent" from "cannot answer"
+  needs a transport API answer, not a store change.
+- N3 (`coAgentUsed` is process history): unchanged. A run resumed after its
+  co-agent node replayed still skips cleanup in that process. The close removes
+  the blocking row, but it cannot make the engine run a cleanup it does not
+  attempt.
+- N4 (an unknown state is treated as provably gone, and a settled retained row
+  can replay for a new attempt): the close is idempotent per row and reports
+  `alreadyClosed` instead of repeating a write. No operator retry or adopt
+  command is shipped, so no operator path can duplicate an attempt.
+
+## Other current limits
 
 - Workers are local. The node has no remote-target field; the durable inbox
   state root is machine-local, so a remote worker cannot report.
@@ -416,6 +487,8 @@ Other current limits:
   retention deliberately leaves it for inspection. Use `never` when a worker
   must not keep running after its result is accepted.
 - The node never creates a worktree. Choose `projectCwd` explicitly.
+- There is no operator adopt or retry command. A recovery blocker retried the
+  run, or a node with `recovery: "idempotent"`, is still the relaunch path.
 
 ## Built-in examples and skill
 
@@ -440,8 +513,11 @@ every report state, validator rejection, first-report-wins, duplicate delivery,
 malformed reports, missing-report reminders and exhaustion, cancellation,
 timeout, retention policies, adoption of live and finished workers, ambiguity,
 manual and idempotent recovery, cross-attempt adoption, concurrent runs,
-runner-protocol store calls, the child bridge, the viewer projection, and the
-terminal inbox cleanup.
+runner-protocol store calls, the child bridge, the viewer projection, the
+terminal inbox cleanup, and the HCO-80 operator surface: list filters and
+fields, an operator close that unblocks the open-attempt query, a refused close
+for a running attempt and for a claimed run, idempotent close receipts, and the
+text and JSON output.
 
 A real end-to-end run needs a configured `pi-co-agent` backend and an
 authenticated worker model. That live check is a manual validation step, not

@@ -60,6 +60,13 @@ import {
   type WorkflowSchedulerResult,
 } from "../resource-managers/workflows.js";
 import { closeRunTime } from "../state/attempt-time.js";
+import {
+  CO_AGENT_CLOSE_RECEIPT_SCHEMA,
+  coAgentAttemptList,
+  coAgentAttemptSummary,
+  coAgentPurgeUnblocked,
+  type CoAgentAttemptRowInput,
+} from "../state/co-agent.js";
 import { StateDatabase, workflowStatePath } from "../state/database.js";
 import { canonicalJson, type JsonValue } from "../state/json.js";
 import { resourceIdFor } from "../state/mutation.js";
@@ -81,8 +88,10 @@ import {
   type WorkflowSettingsPathRule,
 } from "../workflows/settings.js";
 import {
+  coAgentAttemptRowInput,
   WorkflowRunStore,
   type CoAgentAdoptRequest,
+  type CoAgentAttemptRecord,
   type CoAgentAmbiguousRequest,
   type CoAgentBeginLaunchRequest,
   type CoAgentCloseRequest,
@@ -101,6 +110,7 @@ import type {
   HumanDecisionSettlementRecord,
   WorkflowDefinitionSnapshot,
   WorkflowRunState,
+  WorkflowRunStatus,
   WorkflowSessionBinding,
   WorkflowSessionCapture,
   WorkflowSessionEventRecord,
@@ -947,6 +957,10 @@ export class WorkflowServer {
         case "interaction.assistant":
           this.requireSessionCommand(connection, request);
           return await this.submitInteractionAndWait(request);
+        case "coAgent.list":
+          return this.listCoAgentAttempts(request);
+        case "coAgent.close":
+          return await this.closeCoAgentAttempt(request);
         case "state.status":
           return clientResponse(request.requestId, "accepted", this.stateStatusReceipt());
         case "state.verify": {
@@ -996,6 +1010,156 @@ export class WorkflowServer {
     } catch (error) {
       return clientResponse(request.requestId, "rejected", undefined, errorMessage(error));
     }
+  }
+
+  /**
+   * Operator read of one run's co-agent attempts (HCO-80). Every field comes
+   * from the durable row plus the run's durable status, so the operator sees the
+   * same facts the widget shows, including attempts whose worker was retained.
+   */
+  private listCoAgentAttempts(request: ClientRequest): ClientResponse {
+    const runId = requireRunId(request);
+    const payload = requireRecord(request.payload, "coAgent.list payload");
+    const openOnly =
+      payload.openOnly === undefined ? false : requireBoolean(payload.openOnly, "openOnly");
+    const state = this.runStore.readRunState(runId);
+    if (state === null) {
+      return clientResponse(
+        request.requestId,
+        "notFound",
+        undefined,
+        `Workflow run not found: ${runId}`,
+      );
+    }
+    return clientResponse(
+      request.requestId,
+      "accepted",
+      toJsonValue(
+        coAgentAttemptList({
+          runId,
+          runStatus: state.status,
+          attempts: this.coAgentAttemptRows(runId, openOnly),
+        }),
+      ),
+    );
+  }
+
+  /**
+   * Operator close of one co-agent attempt (HCO-80).
+   *
+   * The close writes only the durable row, never a worker: the server has no
+   * backend command and never opens the transport state root. The safety rule
+   * lives in the shared receipt module, and the store adds the second gate, so a
+   * claimed run or a live attempt is refused instead of silently closed. The
+   * command is durable and idempotent, so a retried close reports the same row.
+   */
+  private async closeCoAgentAttempt(request: ClientRequest): Promise<ClientResponse> {
+    return await this.executeMaintenanceCommand(request, async () => {
+      const runId = requireRunId(request);
+      const payload = requireRecord(request.payload, "coAgent.close payload");
+      const nodeId = requireString(payload.nodeId, "nodeId");
+      const state = this.runStore.readRunState(runId);
+      if (state === null) throw new Error(`Workflow run not found: ${runId}`);
+      const attempt = this.coAgentCloseTarget(runId, nodeId, payload);
+      const summary = coAgentAttemptSummary({
+        ...coAgentAttemptRowInput(attempt),
+        runStatus: state.status,
+      });
+      if (summary.closed) {
+        return toJsonValue({
+          schema: CO_AGENT_CLOSE_RECEIPT_SCHEMA,
+          runId,
+          nodeId,
+          attemptId: summary.attemptId,
+          launchStatus: summary.launchStatus,
+          alreadyClosed: true,
+          reason: null,
+          terminalName: summary.terminalName,
+          backendId: summary.backendId,
+          orchestratorKey: attempt.orchestratorKey,
+          ...this.coAgentOpenFacts(runId, state.status),
+        });
+      }
+      if (summary.closeRefusal !== null) throw new Error(summary.closeRefusal);
+      const reason = this.coAgentCloseReason(payload, attempt.error);
+      const closed = this.runStore.closeCoAgentAttemptAsOperator(runId, {
+        attemptId: attempt.attemptId,
+        error: reason,
+      });
+      return toJsonValue({
+        schema: CO_AGENT_CLOSE_RECEIPT_SCHEMA,
+        runId,
+        nodeId,
+        attemptId: closed.attemptId,
+        launchStatus: closed.launchStatus,
+        alreadyClosed: false,
+        reason,
+        terminalName: closed.terminalName,
+        backendId: closed.backendId ?? null,
+        orchestratorKey: closed.orchestratorKey,
+        ...this.coAgentOpenFacts(runId, state.status),
+      });
+    });
+  }
+
+  /** The attempt an operator named, or the newest attempt of the named node. */
+  private coAgentCloseTarget(
+    runId: string,
+    nodeId: string,
+    payload: Record<string, unknown>,
+  ): CoAgentAttemptRecord {
+    const attemptId =
+      payload.attemptId === undefined ? undefined : requireString(payload.attemptId, "attemptId");
+    const rows = this.runStore.listCoAgentAttempts(runId);
+    const attempt =
+      attemptId === undefined
+        ? rows.find((row) => row.nodeId === nodeId)
+        : rows.find((row) => row.attemptId === attemptId);
+    if (attempt === undefined) {
+      throw new Error(
+        attemptId === undefined
+          ? `Run ${runId} node ${nodeId} has no co-agent attempt`
+          : `Run ${runId} has no co-agent attempt ${attemptId}`,
+      );
+    }
+    if (attempt.nodeId !== nodeId) {
+      throw new Error(
+        `Co-agent attempt ${attempt.attemptId} belongs to node ${attempt.nodeId}, not ${nodeId}`,
+      );
+    }
+    return attempt;
+  }
+
+  /**
+   * Operator reason for the row. The previous error stays readable, because an
+   * operator closing a blocked attempt still needs the failure that blocked it.
+   */
+  private coAgentCloseReason(payload: Record<string, unknown>, error: string | undefined): string {
+    if (payload.reason !== undefined) return requireString(payload.reason, "reason");
+    return error === undefined
+      ? "closed by operator"
+      : `closed by operator; earlier error: ${error}`;
+  }
+
+  /**
+   * What the close leaves behind: the open attempt count of the run, and whether
+   * the terminal run's inbox no longer has an open row to wait for.
+   */
+  private coAgentOpenFacts(
+    runId: string,
+    runStatus: WorkflowRunStatus,
+  ): { openAttemptCount: number; purgeUnblocked: boolean } {
+    const openAttemptCount = this.runStore.listCoAgentAttempts(runId, { openOnly: true }).length;
+    return {
+      openAttemptCount,
+      purgeUnblocked: coAgentPurgeUnblocked(runStatus, openAttemptCount),
+    };
+  }
+
+  private coAgentAttemptRows(runId: string, openOnly: boolean): CoAgentAttemptRowInput[] {
+    return this.runStore
+      .listCoAgentAttempts(runId, { openOnly })
+      .map((attempt) => coAgentAttemptRowInput(attempt));
   }
 
   private async executeMaintenanceCommand(
@@ -1866,6 +2030,8 @@ export class WorkflowServer {
       case "state.verify":
       case "state.backup":
       case "state.prune":
+      case "coAgent.list":
+      case "coAgent.close":
         throw new Error(`${request.operation} must use the live client connection`);
     }
   }

@@ -3,6 +3,8 @@
 Status: implemented  
 Date: 2026-12-07  
 Implemented on: `co-agent-v2` (`55f7480`..`dd7d0ee`)  
+Operator surface (HCO-80): `co-agent-v2-operator`, branched from `co-agent-v2`,
+committed separately from the node-integration range above  
 Supersedes: `.agents/ARCHITECTURE_PLAN.md`, `.agents/PI_CO_AGENT_EXTRACTION_PLAN.md`, `PROJECT_PLAN.md`, and the old `co-agent` section of `docs/WORKFLOWS.md`.
 
 ## Implementation record
@@ -44,9 +46,12 @@ record.
 - A retained worker is not interrupted when its terminal report is accepted.
   `workerRetention` deliberately leaves it for inspection, which also means it
   is not stopped by acceptance. Use `never` when the worker must stop.
-- There is no operator close/adopt/list command, and no remote worker target.
-  These are recorded below and in `docs/CO_AGENT.md`; HCO-80 tracks the operator
-  command.
+- There is no remote worker target. HCO-80 later added the operator
+  `pi-workflows co-agent list`/`close` surface: the server writes only the
+  durable attempt row, and the operator client purges the finished run's inbox
+  afterwards through the co-agent API. Nothing in that path controls a worker,
+  and there is still no operator adopt or retry command. `docs/CO_AGENT.md` is
+  the current reference.
 
 ### Documentation reconciliation record
 
@@ -62,8 +67,9 @@ record.
 - `PROJECT_PLAN.md`, `.agents/ARCHITECTURE_PLAN.md`,
   `.agents/PI_CO_AGENT_EXTRACTION_PLAN.md`, and `BUILD-STATUS-COMPARISON.md`
   are not present in this branch. There is nothing to archive or delete.
-- `docs/SQLITE_STATE.md` already documents `co_agent_attempts` and its
-  transitions; no change was needed.
+- `docs/SQLITE_STATE.md` already documented `co_agent_attempts` and its
+  transitions at HCO-73 time; no change was needed then. HCO-80 later added the
+  operator-close paragraph and the `coAgent.close` command operation.
 - Source comments in the built-in workflow modules and catalog still describe
   the old "runtime gated on HCO-74" state. They are code, not documentation, and
   were left untouched by this no-code-change task.

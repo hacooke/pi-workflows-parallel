@@ -397,10 +397,9 @@ async function closeRow(
 }
 
 /**
- * Operator-visible next step. This package has no co-agent recovery command
- * (`pi-co-agent` ships no CLI either), so the text names only actions that
- * exist: inspect the stored terminal in the backend, then retry the run once the
- * row is closed. The operator close/adopt command is tracked as HCO-80.
+ * Operator-visible next step. `pi-co-agent` ships no CLI, so the text names only
+ * actions that exist: inspect the stored terminal in the backend, mark the
+ * attempt row closed with the operator command, then retry the run.
  */
 function operatorStep(
   options: CoAgentRecoveryOptions,
@@ -426,7 +425,7 @@ function operatorStep(
     error,
     recorded,
     `Affected rows: ${described}.`,
-    `Next step: check the stored terminal in your terminal backend. Nothing here kills it. Then retry the run to give node ${options.nodeId} a fresh attempt, or set recovery: "idempotent" on the node to allow an automatic relaunch next time. A first-class operator close/adopt command is tracked as HCO-80.`,
+    `Next step: check the stored terminal in your terminal backend. Nothing here kills it. Mark the affected attempt rows closed with pi-workflows co-agent close <runId> ${options.nodeId} <attemptId>, which writes the durable row only. Then retry the run to give node ${options.nodeId} a fresh attempt, or set recovery: "idempotent" on the node to allow an automatic relaunch next time. There is no operator adopt command, and no command here kills a worker.`,
   ].join(" ");
 }
 

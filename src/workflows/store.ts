@@ -5,6 +5,7 @@ import {
   isCoAgentAttemptReportState,
   type CoAgentAttemptLaunchStatus,
   type CoAgentAttemptReportState,
+  type CoAgentAttemptRowInput,
 } from "../state/co-agent.js";
 import { StateDatabase, workflowStatePath } from "../state/database.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
@@ -250,6 +251,28 @@ export type CoAgentReportReminderRequest = {
 };
 
 export type CoAgentCloseRequest = { attemptId: string; error?: string };
+
+/**
+ * Operator projection of one attempt row. The server's list and close receipts
+ * and the tests both read through this function, so a column cannot reach one
+ * receipt and not the other, and no caller rebuilds the optional-field shape.
+ */
+export function coAgentAttemptRowInput(record: CoAgentAttemptRecord): CoAgentAttemptRowInput {
+  return {
+    runId: record.runId,
+    attemptId: record.attemptId,
+    nodeId: record.nodeId,
+    launchStatus: record.launchStatus,
+    terminalName: record.terminalName,
+    ...(record.backendId === undefined ? {} : { backendId: record.backendId }),
+    ...(record.report === undefined ? {} : { reportState: record.report.state }),
+    reminderCount: record.reminderCount,
+    ...(record.lastReminderAt === undefined ? {} : { lastReminderAt: record.lastReminderAt }),
+    ...(record.error === undefined ? {} : { error: record.error }),
+    ...(record.spawnedAt === undefined ? {} : { spawnedAt: record.spawnedAt }),
+    updatedAt: record.updatedAt,
+  };
+}
 
 export type WorkflowRunDisplayState = {
   status: WorkflowRunState["status"];
@@ -1345,6 +1368,60 @@ export class WorkflowRunStore {
   }
 
   /**
+   * Operator close (HCO-80): mark an attempt row closed so it stops blocking
+   * the run's participant inbox. This is the one write an operator may make
+   * without a run claim, so it refuses a claimed run instead of overriding it,
+   * and it never touches a worker. A terminal run or an `ambiguous` row is the
+   * operator's case; the caller applies that policy from the receipt module and
+   * the store only enforces the claim and the row guards.
+   */
+  closeCoAgentAttemptAsOperator(runId: string, request: CoAgentCloseRequest): CoAgentAttemptRecord {
+    if (request.error !== undefined) assertCoAgentText(request.error, "co-agent error");
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
+      if (current.launchStatus === "closed") return current;
+      this.commitCoAgentTransition({
+        runId: current.runId,
+        nodeId: current.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_closed",
+        payload: {
+          launchStatus: current.launchStatus,
+          error: request.error ?? null,
+          operator: true,
+        },
+        authority: "operator",
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET launch_status = 'closed', error = ?, updated_at = ?
+               WHERE attempt_id = ? AND launch_status <> 'closed'`,
+            )
+            .run(request.error ?? current.error, now, request.attemptId);
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /**
+   * Operator list (HCO-80): every attempt row of a run, newest attempt first, so
+   * a retained, ambiguous, or closed attempt is visible without SQL. `openOnly`
+   * drops closed rows and answers the question the terminal-run cleanup asks.
+   */
+  listCoAgentAttempts(runId: string, options: { openOnly?: boolean } = {}): CoAgentAttemptRecord[] {
+    const rows = this.state.connection
+      .prepare(
+        `${CO_AGENT_ATTEMPT_SELECT}
+         WHERE ca.run_id = ?${options.openOnly === true ? " AND ca.launch_status <> 'closed'" : ""}
+         ORDER BY na.attempt_number DESC, na.created_at DESC, ca.attempt_id DESC`,
+      )
+      .all(runId);
+    return rows.filter(isCoAgentAttemptRow).map((row) => this.coAgentAttemptRecord(row));
+  }
+
+  /**
    * Latest non-closed attempt for a node, ordered by node attempt number. Attempt ids change across
    * resume, so recovery looks at the node, not only the current attempt. Adoption rewrites
    * `updated_at`, so it must not affect this order. `launchStatus` is returned as-is: an `ambiguous`
@@ -1456,8 +1533,10 @@ export class WorkflowRunStore {
   }
 
   /**
-   * One transaction for the co-agent row, its trace event, and the run resource revision. The write
-   * is fenced by the current run claim, exactly like any other protected run mutation.
+   * One transaction for the co-agent row, its trace event, and the run resource
+   * revision. A runner write is fenced by the current run claim, exactly like
+   * any other protected run mutation. The operator close instead requires the
+   * run to be unclaimed, so neither path can write over the other.
    */
   private commitCoAgentTransition(options: {
     runId: string;
@@ -1465,11 +1544,18 @@ export class WorkflowRunStore {
     attemptId: string;
     type: string;
     payload: Record<string, unknown>;
+    /**
+     * `claim` (default) is the runner path and requires the current run claim.
+     * `operator` is the HCO-80 close path: it requires the run to be unclaimed,
+     * so an operator can never displace a live runner.
+     */
+    authority?: "claim" | "operator";
     apply: (now: number) => void;
   }): void {
     const context = this.contextFor(options.runId);
     const run = this.requireRunRow(options.runId);
-    this.assertWriteAuthority(run, context.revision);
+    if (options.authority === "operator") this.assertUnclaimedRun(run);
+    else this.assertWriteAuthority(run, context.revision);
     const revision = context.revision + 1;
     const now = Date.now();
     const at = new Date(now).toISOString();
@@ -3327,6 +3413,24 @@ export class WorkflowRunStore {
       )
       .run(now, resourceId, expectedRevision);
     if (result.changes !== 1) throw new Error("Resource revision conflict");
+  }
+
+  /**
+   * Operator authority: a run may be changed without its claim only while no
+   * runner owns it. A live owner is a refusal, never an override, so the
+   * operator surface cannot race a runner that is still writing attempt rows.
+   */
+  private assertUnclaimedRun(run: RunRow): void {
+    const lease = this.state.connection
+      .prepare("SELECT owner_id AS ownerId FROM leases WHERE resource_id = ?")
+      .get(run.resourceId);
+    /* istanbul ignore if -- exact schema and internal query shape */
+    if (!isRecord(lease)) throw new Error("Workflow run lease is missing");
+    if (typeof lease.ownerId === "string" && lease.ownerId.length > 0) {
+      throw new Error(
+        `Workflow run ${run.runId} is still claimed by ${lease.ownerId}; the operator close never overrides a run claim`,
+      );
+    }
   }
 
   private assertWriteAuthority(run: RunRow, expectedRevision: number): void {

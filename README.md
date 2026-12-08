@@ -327,9 +327,24 @@ Or ask Pi to use the `co-agent-minimal` skill. `co-agent-reviewed` is a
 non-discoverable reference example with structured validation and a failure
 branch; start it by the exact ref `builtin:co-agent-reviewed`. A worker reports
 progress and its final outcome through the `workflow_status` tool. Missing a
-final report fails the node after bounded reminders. Retained workers are left
-for manual inspection in the terminal backend; there is no operator close or
-adopt command yet.
+final report fails the node after bounded reminders. A retained worker is left
+for manual inspection, or closure, in its terminal backend. Inspect the attempt
+rows without SQL and stop a retained or ambiguous row from blocking the run
+inbox:
+
+```bash
+pi-workflows co-agent list            # every run with an attempt
+pi-workflows co-agent list <runId> --json
+pi-workflows co-agent close <runId> <nodeId> [attemptId]
+```
+
+The close writes only the durable attempt row: it never kills, interrupts, or
+adopts a worker, and it refuses an attempt on a running workflow or a claimed
+run, so a live worker is only ever closed in its own terminal backend. Once the
+last open row of a finished run is closed, the command also purges that run's
+participant inbox through the co-agent API, and it prints `purged`, `skipped`,
+or `failed` with the reason. The workflow server never opens the transport state
+root. There is no operator adopt or retry command.
 
 Co-agent nodes require `@hacooke/pi-co-agent` 0.2.0. Until that version is
 published, the package pins the dependency to the local
