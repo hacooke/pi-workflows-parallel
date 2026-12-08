@@ -69,6 +69,7 @@
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "test:e2e:live": "node scripts/live-e2e.mjs",
     "test:e2e:live:co-agent": "node scripts/live-e2e-co-agent.mjs",
+    "test:e2e:live:multirun": "node scripts/live-e2e-multirun.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
