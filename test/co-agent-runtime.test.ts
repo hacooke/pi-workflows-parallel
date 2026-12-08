@@ -415,7 +415,7 @@ async function scenario(
   options: {
     scripted?: ScriptedClientOptions;
     existing?: CoAgentAttemptRecord;
-    node?: Partial<CoAgentNodeDefinition>;
+    node?: Partial<CoAgentNodeDefinition> | CoAgentNodeDefinition;
     completeError?: string;
     closeError?: string;
     adoptThrow?: Error;
@@ -440,8 +440,18 @@ async function scenario(
     storeCalls: fakeStore.calls,
     updates: [],
     controller: new AbortController(),
-    node: makeNode(options.node),
+    node:
+      options.node !== undefined && isCoAgentNode(options.node)
+        ? options.node
+        : makeNode(options.node),
   };
+}
+
+/** Distinguish a fully built node from a partial override. */
+function isCoAgentNode(
+  node: Partial<CoAgentNodeDefinition> | CoAgentNodeDefinition,
+): node is CoAgentNodeDefinition {
+  return node.nodeType === "co-agent";
 }
 
 function run(
@@ -519,6 +529,44 @@ describe("runCoAgentNode spawn", () => {
     expect(state.calls.interrupts).toEqual(["be-1"]);
     expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
     expect(state.storeCalls.closes).toEqual([{ attemptId: ATTEMPT_ID }]);
+  });
+
+  it("spawns with no skill when the node passes none", async () => {
+    // Omitted skills: the node is built without the field at all.
+    const state = await scenario({
+      node: coAgent({ role: "reviewer", prompt: () => "Review the change", projectCwd: "/repo" }),
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    expect(state.calls.spawns[0]?.skills).toEqual([]);
+  });
+
+  it("forwards every skill in declaration order", async () => {
+    const state = await scenario({ node: { skills: ["reviewer", "python-tests", "coder"] } });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    expect(state.calls.spawns[0]?.skills).toEqual(["reviewer", "python-tests", "coder"]);
+  });
+
+  it("unions the comms tools onto an explicit allowlist without duplicating them", async () => {
+    const state = await scenario({
+      node: { allowedTools: ["read", "bash", "workflow_status"] },
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    expect(state.calls.spawns[0]?.allowedTools).toEqual([
+      "read",
+      "bash",
+      "workflow_status",
+      "message_co_agent_parent",
+      "drain_inbox",
+    ]);
   });
 
   it("adopts an earlier attempt's live worker instead of spawning beside it", async () => {
@@ -902,6 +950,47 @@ describe("runCoAgentNode missing report", () => {
         requireInbox: true,
       },
     ]);
+  });
+
+  it("does not spend the reminder budget before the worker's first turn", async () => {
+    // A real backend wait returns success with turn 0 right after spawn, before
+    // the child has started. That must not count as a stopped worker.
+    const state = await scenario({
+      scripted: {
+        snapshots: [
+          idleSnapshot({ turn: 0 }),
+          idleSnapshot({ turn: 0 }),
+          idleSnapshot({ turn: 1 }),
+        ],
+        onWait: async (count, inbox) => {
+          if (count === 3) await deliver(inbox, reportBody("completed", "done"));
+        },
+      },
+    });
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.reminders).toEqual([]);
+    expect(state.calls.messages).toEqual([]);
+  });
+
+  it("counts a missing report only after the first turn", async () => {
+    const state = await scenario({
+      node: { maxReportReminders: 1 },
+      scripted: {
+        snapshots: [
+          idleSnapshot({ turn: 0 }),
+          idleSnapshot({ turn: 1 }),
+          idleSnapshot({ turn: 1 }),
+        ],
+      },
+    });
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toContain("1 reminder sent");
+    expect(state.storeCalls.reminders).toHaveLength(1);
   });
 
   it("fails after the reminder budget is exhausted", async () => {

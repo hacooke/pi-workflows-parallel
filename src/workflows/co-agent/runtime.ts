@@ -637,6 +637,13 @@ async function awaitTerminalReport(options: AwaitReportOptions): Promise<CoAgent
     // Never steer an agent that is still working: `success` means the observed
     // wait ended, not that the current turn is over. Re-wait instead.
     if (snapshot.value.agentStatus === "working") continue;
+    // A backend wait returns `success` as soon as nothing is working, so a
+    // freshly spawned child reports success with `turn: 0` before it has taken
+    // its first turn. That is startup, not a worker that stopped without a
+    // report: spending reminders here would fail the node while the child is
+    // still booting (observed live in HCO-72). Wait again; the engine's node
+    // deadline remains the bound for a child that never starts.
+    if (snapshot.value.turn === 0) continue;
     if (reminders >= reminderLimit) {
       throw new Error(missingReportError(options, state, reminders));
     }
