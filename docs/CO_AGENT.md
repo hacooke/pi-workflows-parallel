@@ -485,6 +485,13 @@ a purge never runs while another attempt could still report. `--json` prints one
 - The node never creates a worktree. Choose `projectCwd` explicitly.
 - There is no operator adopt or retry command. A recovery blocker retried the
   run, or a node with `recovery: "idempotent"`, is still the relaunch path.
+- An aborted co-agent node gets a bounded cleanup grace (2 s) from the engine
+  before the terminal run is persisted. A backend interrupt plus close that takes
+  longer finishes afterwards: the attempt row stays open in that window, and a
+  caller that closes the store before the late close lands loses the
+  `co_agent_closed` record and its run-inbox purge. The `cancel-timeout` E2E
+  scenario waits for the durable row instead of asserting on the window; see
+  [`examples/co-agent-e2e/README.md`](../examples/co-agent-e2e/README.md).
 
 ## Built-in examples and skill
 
@@ -501,6 +508,33 @@ a purge never runs while another attempt could still report. `--json` prints one
 Both built-ins require the co-agent runtime dependency described above. Their
 worker prompts use `workflow_status`; the node contract and report rules are the
 same for hand-written workflows.
+
+## Interactive E2E scenarios
+
+The manual live suite for this contract lives in
+[`examples/co-agent-e2e/`](../examples/co-agent-e2e/README.md). Eight
+non-discoverable scenario workflows cover the sequential shapes that can run
+today: plan → three sequential developers → reviewer, a valid and an invalid
+report contract, an idle worker with two reminders then failure, cancel and
+timeout mid-run, runner restart with adoption, a retained worker driven through
+`pi-workflows co-agent list/close`, a nested coordinator that spawns its own two
+workers, and two concurrent runs with separate participant inboxes. Parallel
+co-agent fan-out inside one run is listed but blocked by HCO-85: graph execution
+is still sequential.
+
+```bash
+npm run build
+node scripts/live-e2e-co-agent.mjs --list-scenarios
+node scripts/live-e2e-co-agent.mjs --model PROVIDER/MODEL --scenario report-contract
+node scripts/live-e2e-co-agent.mjs --model PROVIDER/MODEL --scenario all
+```
+
+The scenario code is transport-agnostic: the live harness supplies the real
+backend, model, stores, and shipped CLI, while `test/co-agent-e2e-scenarios.test.ts`
+runs the same scenario functions against a scripted fake transport over a real
+`InboxStore` and `WorkflowRunStore`. So the automated suite proves the paths
+without a model or a terminal, and the live run proves the transport. Without
+`--scenario`, the script still runs the four original transport phases.
 
 ## Verification
 

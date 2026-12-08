@@ -23,30 +23,71 @@
  * it exits. The co-agent inbox state root is a temp directory, so no user
  * co-agent state is touched.
  *
+ * The four phases above are the transport probes. The interactive scenario
+ * suite (HCO-84) runs the same style of live check per scenario:
+ *
+ *   node scripts/live-e2e-co-agent.mjs --model PROVIDER/MODEL --scenario all
+ *   node scripts/live-e2e-co-agent.mjs --model PROVIDER/MODEL --scenario plan-devs-review,report-contract
+ *
+ * Scenario workflows live in `examples/co-agent-e2e/` and are non-discoverable.
+ * The scenario code is shared with the automated fake-transport test.
+ *
  * Usage:
  *   npm run test:e2e:live:co-agent -- --model google/gemini-3.6-flash
  *   node scripts/live-e2e-co-agent.mjs --model PROVIDER/MODEL [--keep]
+ *   node scripts/live-e2e-co-agent.mjs --model PROVIDER/MODEL --scenario all
+ *   node scripts/live-e2e-co-agent.mjs --list-scenarios
  */
 
 import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import {
+  SCENARIOS,
+  SCENARIO_DIR,
+  parseScenarioSelection,
+  runScenarios,
+  runnableScenarioNames,
+  waitUntil,
+  workersFromTrace as scenarioWorkersFromTrace,
+} from "./co-agent-e2e-scenarios.mjs";
 
+const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TEMP_PREFIX = "pi-workflows-co-agent-live-";
 const NODE_TIMEOUT_MS = 10 * 60_000;
 const DIAGNOSTIC_CHARS = 8_000;
+const RUNNER_SCRIPT = path.join(REPO_ROOT, "scripts", "co-agent-e2e-runner.mjs");
+const CLI_ENTRY = path.join(REPO_ROOT, "dist", "viewer", "cli.js");
 
 export function parseArgs(argv) {
-  const options = { keep: false, model: undefined, help: false, sharedPi: false };
+  const options = {
+    keep: false,
+    model: undefined,
+    help: false,
+    sharedPi: false,
+    listScenarios: false,
+    scenarios: [],
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--keep") options.keep = true;
     else if (argument === "--shared-pi") options.sharedPi = true;
     else if (argument === "--help" || argument === "-h") options.help = true;
-    else if (argument === "--model") {
+    else if (argument === "--list-scenarios") options.listScenarios = true;
+    else if (argument === "--scenario") {
+      const value = argv[index + 1];
+      if (value === undefined || value.startsWith("--")) {
+        throw new Error("--scenario needs a value: all, or a comma-separated list of names");
+      }
+      options.scenarios.push(parseScenarioSelection(value));
+      index += 1;
+    } else if (argument === "--model") {
       const value = argv[index + 1];
       if (value === undefined || value.startsWith("--")) {
         throw new Error("--model requires an exact provider/model value");
@@ -60,18 +101,33 @@ export function parseArgs(argv) {
       throw new Error(`Unknown option: ${argument}`);
     }
   }
-  if (!options.help && options.model === undefined) {
+  if (!options.help && !options.listScenarios && options.model === undefined) {
     throw new Error("A real-model run requires --model provider/model");
   }
   return options;
 }
 
+function scenarioListText() {
+  const lines = ["Scenarios (run one with --scenario <name>, all with --scenario all):"];
+  for (const [name, scenario] of Object.entries(SCENARIOS)) {
+    const state =
+      typeof scenario.run === "function" ? "runnable" : `blocked by ${scenario.blockedBy}`;
+    lines.push(`  ${name} — ${scenario.description} [${state}]`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 function usage() {
   return `Usage:
   npm run test:e2e:live:co-agent -- --model google/gemini-3.6-flash
+  npm run test:e2e:live:co-agent -- --model PROVIDER/MODEL --scenario all
 
 Options:
   --model PROVIDER/MODEL  Exact Pi provider and model id for the spawned worker.
+  --scenario VALUE        Run interactive scenarios instead of the transport
+                          phases. VALUE is \`all\` or a comma-separated list of
+                          names (see --list-scenarios). Repeatable.
+  --list-scenarios        Print the scenario names, descriptions, and blockers.
   --keep                  Keep the guarded temporary root for diagnosis.
   --shared-pi             Let the child inherit the terminal backend's real Pi
                           profile. Needed when provider auth lives there (for
@@ -311,6 +367,7 @@ async function importLiveModules() {
     coAgent: workflows.coAgent,
     compute: workflows.compute,
     defineWorkflow: workflows.defineWorkflow,
+    loadWorkflowFile: workflows.loadWorkflowFile,
     createCoAgentClient: clientModule.createCoAgentClient,
   };
 }
@@ -360,10 +417,167 @@ async function assertNoLiveWorkers(client, phaseName, backendIds) {
   }
 }
 
+/** Run id one scenario uses; unique per scenario so stores and traces never mix. */
+export function scenarioRunId(key) {
+  return `co-agent-e2e-${key}`;
+}
+
+/**
+ * Durable state path one scenario writes. The retained-worker scenario uses the
+ * state database the shipped operator CLI reads (`$HOME/.pi/agent/workflows`), so
+ * `pi-workflows co-agent list/close` sees the same rows; every other scenario
+ * gets its own file.
+ */
+export function scenarioStorePath(root, key) {
+  return key === "retained-worker"
+    ? path.join(root, "home", ".pi", "agent", "workflows", "state.sqlite")
+    : path.join(root, "scenarios", `${key}.db`);
+}
+
+/** Record every worker a store's runs launched, for best-effort cleanup. */
+function harvestWorkers(store, spawned) {
+  let runs;
+  try {
+    runs = store.listRuns({ includeTrace: true });
+  } catch {
+    return;
+  }
+  for (const run of runs) {
+    for (const event of run.traceEvents ?? []) {
+      const backendId = event.payload?.backendId;
+      if (event.type === "co_agent_launched" && typeof backendId === "string") {
+        spawned.add(backendId);
+      }
+    }
+  }
+}
+
+/** Load the workflow definition a scenario needs, by path, through the loader. */
+async function loadScenarioWorkflow(modules, key) {
+  const scenario = SCENARIOS[key];
+  if (scenario === undefined || typeof scenario.file !== "string") {
+    throw new Error(`Scenario ${JSON.stringify(key)} has no workflow file`);
+  }
+  return await modules.loadWorkflowFile(path.join(SCENARIO_DIR, scenario.file));
+}
+
+/**
+ * The live scenario context: real engine, real store, real transport, a killed
+ * runner child for the restart scenario, and the shipped CLI for the operator
+ * scenario. The scenario module only sees these seams.
+ */
+function createScenarioContext(options) {
+  const { root, workspace, modules, client, spawned, engineOptions, stage: log } = options;
+  const definitions = new Map();
+
+  async function workflow(key) {
+    if (!definitions.has(key)) definitions.set(key, await loadScenarioWorkflow(modules, key));
+    return definitions.get(key);
+  }
+
+  function openStore(key) {
+    const storePath = scenarioStorePath(root, key);
+    const store = new modules.WorkflowRunStore(storePath);
+    const close = store.close.bind(store);
+    store.close = () => {
+      harvestWorkers(store, spawned);
+      close();
+    };
+    return store;
+  }
+
+  async function runOperatorCli(args) {
+    const cliEnv = { ...process.env, HOME: path.join(root, "home") };
+    try {
+      const { stdout } = await execFileAsync(process.execPath, [CLI_ENTRY, ...args], {
+        cwd: workspace,
+        env: cliEnv,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const trimmed = stdout.trim();
+      return trimmed === "" ? null : JSON.parse(trimmed);
+    } catch (error) {
+      const stderr = typeof error?.stderr === "string" ? error.stderr.trim() : "";
+      throw new Error(
+        `pi-workflows ${args.join(" ")} failed: ${tail(stderr === "" ? String(error) : stderr)}`,
+      );
+    }
+  }
+
+  return {
+    stage: log,
+    workspace,
+    modules,
+    client,
+    runId: scenarioRunId,
+    workflow,
+    openStore,
+    engineOptions,
+    runner: {
+      async crash(key) {
+        const runId = scenarioRunId(key);
+        const storePath = scenarioStorePath(root, key);
+        const workflowFile = path.join(SCENARIO_DIR, SCENARIOS[key].file);
+        await fs.mkdir(path.dirname(storePath), { recursive: true });
+        const child = spawn(
+          process.execPath,
+          [RUNNER_SCRIPT, "--workflow", workflowFile, "--run-id", runId, "--database", storePath],
+          { cwd: workspace, env: process.env, stdio: ["ignore", "ignore", "pipe"] },
+        );
+        let stderr = "";
+        child.stderr.on("data", (chunk) => {
+          if (stderr.length < DIAGNOSTIC_CHARS) stderr += String(chunk);
+        });
+        const probe = new modules.WorkflowRunStore(storePath);
+        try {
+          await waitUntil(() => scenarioWorkersFromTrace(probe, runId).length > 0, {
+            timeoutMs: 5 * 60_000,
+            intervalMs: 150,
+            label: `${key}: co-agent launch in the child runner`,
+          });
+          const launchedWorkers = scenarioWorkersFromTrace(probe, runId).length;
+          harvestWorkers(probe, spawned);
+          log(`${key}: killing the runner after ${launchedWorkers} launched worker(s)`);
+          return { launchedWorkers };
+        } finally {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGKILL");
+            await once(child, "exit").catch(() => undefined);
+          }
+          probe.close();
+          if (stderr.trim() !== "") log(`${key}: runner stderr: ${tail(stderr)}`);
+        }
+      },
+      async resume(key) {
+        const runId = scenarioRunId(key);
+        const store = openStore(key);
+        try {
+          const engine = new modules.WorkflowEngine(engineOptions(store));
+          return await engine.resumeRun(await workflow(key), runId);
+        } finally {
+          store.close();
+        }
+      },
+    },
+    operator: {
+      async list(runId) {
+        return await runOperatorCli(["co-agent", "list", runId, "--open", "--json"]);
+      },
+      async close(runId, nodeId) {
+        return await runOperatorCli(["co-agent", "close", runId, nodeId, "--json"]);
+      },
+    },
+  };
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const options = parseArgs(argv);
   if (options.help) {
     process.stdout.write(`${usage()}\n`);
+    return;
+  }
+  if (options.listScenarios) {
+    process.stdout.write(scenarioListText());
     return;
   }
 
@@ -414,6 +628,47 @@ export async function main(argv = process.argv.slice(2)) {
 
   const stories = [];
   try {
+    if (options.scenarios.length > 0) {
+      const names = [...new Set(options.scenarios.flat())];
+      // Scenario workflows read their runtime from these values at load time, so
+      // one command runs one scenario against the same real backend and model.
+      process.env.PI_CO_AGENT_E2E_WORKSPACE = workspace;
+      process.env.PI_CO_AGENT_E2E_MODEL = options.model;
+      process.env.PI_CO_AGENT_E2E_THINKING = "low";
+      process.env.PI_CO_AGENT_E2E_TIMEOUT_MS = String(NODE_TIMEOUT_MS);
+      process.env.PI_CO_AGENT_E2E_TIMEOUT_RUN_MS = String(60_000);
+      process.env.PI_CO_AGENT_E2E_PI_BINARY = piBinary ?? "pi";
+      await fs.mkdir(path.join(root, "home"), { recursive: true });
+      await fs.mkdir(path.join(root, "scenarios"), { recursive: true });
+
+      const context = createScenarioContext({
+        root,
+        workspace,
+        modules,
+        client,
+        spawned,
+        engineOptions,
+        stage,
+      });
+      stage(`scenarios=${names.join(",")} model=${options.model}`);
+      const results = await runScenarios(names, context);
+      const failed = results.filter((result) => result.passed === false);
+      if (failed.length > 0) {
+        throw new Error(
+          `${failed.length} of ${results.length} scenario(s) failed: ${failed
+            .map((result) => result.name)
+            .join(", ")}`,
+        );
+      }
+      stage(
+        `ALL SCENARIOS PASSED model=${options.model} backend=${backend} scenarios=${results.length}`,
+      );
+      for (const result of results) {
+        stage(`  ${result.name}: ${JSON.stringify(result.facts ?? {}).slice(0, 600)}`);
+      }
+      return;
+    }
+
     // ---------------------------------------------------------------- phase 1
     stories.push(
       await runPhase("spawn + working progress + validated report", async () => {
@@ -613,6 +868,22 @@ export async function main(argv = process.argv.slice(2)) {
           stage(`cleanup: terminal ${backendId} could not be closed: ${closed.error}`);
       } catch (error) {
         stage(`cleanup: terminal ${backendId} close threw: ${String(error)}`);
+      }
+    }
+    // The operator scenario starts the shipped workflow server on the temporary
+    // HOME; stop it before the temp root goes away.
+    if (options.scenarios.flat().includes("retained-worker")) {
+      try {
+        await execFileAsync(process.execPath, [CLI_ENTRY, "server", "stop"], {
+          cwd: workspace,
+          env: { ...process.env, HOME: path.join(root, "home") },
+          maxBuffer: 4 * 1024 * 1024,
+        });
+      } catch (error) {
+        // A server that never started has nothing to stop; that is not a leak.
+        if (!String(error).includes("ENOENT")) {
+          stage(`cleanup: workflow server stop failed: ${tail(String(error))}`);
+        }
       }
     }
     if (options.keep) stage(`kept ${root}`);
