@@ -26,7 +26,7 @@ const PI_BIN =
   process.env.PI_WORKFLOWS_E2E_PI_ENTRY ?? path.join(REPO_ROOT, "node_modules", ".bin", "pi");
 const EXTENSION_PATH = path.join(REPO_ROOT, "src", "extension", "index.ts");
 
-const ASSISTANT_WORKFLOW = `import { agent, assistantMessage, compute, defineWorkflow, notify } from "@osolmaz/pi-workflows";
+const ASSISTANT_WORKFLOW = `import { agent, assistantMessage, compute, defineWorkflow, notify } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "assistant-e2e",
@@ -53,7 +53,7 @@ export default defineWorkflow({
 });
 `;
 
-const RESTART_WORKFLOW = `import { agent, compute, defineWorkflow } from "@osolmaz/pi-workflows";
+const RESTART_WORKFLOW = `import { agent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "restart-e2e",
@@ -69,7 +69,7 @@ export default defineWorkflow({
 });
 `;
 
-const PAUSE_RESUME_WORKFLOW = `import { agent, defineWorkflow } from "@osolmaz/pi-workflows";
+const PAUSE_RESUME_WORKFLOW = `import { agent, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "pause-resume-e2e",
@@ -84,7 +84,7 @@ export default defineWorkflow({
 });
 `;
 
-const TIMEOUT_RECOVERY_WORKFLOW = `import { agent, compute, defineWorkflow } from "@osolmaz/pi-workflows";
+const TIMEOUT_RECOVERY_WORKFLOW = `import { agent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 import { existsSync, readFileSync } from "node:fs";
 export default defineWorkflow({
   name: "timeout-recovery-e2e",
@@ -113,7 +113,7 @@ export default defineWorkflow({
 });
 `;
 
-const MULTI_STEP_WIDGET_WORKFLOW = `import { agent, defineWorkflow } from "@osolmaz/pi-workflows";
+const MULTI_STEP_WIDGET_WORKFLOW = `import { agent, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "multi-step-widget-e2e",
@@ -132,7 +132,7 @@ export default defineWorkflow({
 });
 `;
 
-const MODEL_RESUME_WORKFLOW = `import { agent, defineWorkflow } from "@osolmaz/pi-workflows";
+const MODEL_RESUME_WORKFLOW = `import { agent, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "model-resume-e2e",
@@ -151,7 +151,7 @@ export default defineWorkflow({
 });
 `;
 
-const RESOURCE_MANAGER = `import { conditionTrue, defineResourceManager } from "@osolmaz/pi-workflows/resource-managers";
+const RESOURCE_MANAGER = `import { conditionTrue, defineResourceManager } from "@hacooke/pi-workflows-parallel/resource-managers";
 
 export default defineResourceManager({
   name: "server-e2e",

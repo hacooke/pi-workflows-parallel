@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { HERDR_PLUGIN_ID } from "./constants.js";
 
-const PACKAGE_NAME = "@osolmaz/pi-workflows";
+const PACKAGE_NAME = "@hacooke/pi-workflows-parallel";
 const MANIFEST_NAME = "herdr-plugin.toml";
 const VIEWER_PATH = "plugins/herdr/viewer.mjs";
 const RESULT_SCHEMA = "pi-workflows.herdr-sync.v1" as const;

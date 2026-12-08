@@ -1,4 +1,4 @@
-import { compute, defineWorkflow, includeWorkflow } from "@osolmaz/pi-workflows";
+import { compute, defineWorkflow, includeWorkflow } from "@hacooke/pi-workflows-parallel";
 import planChange from "../../src/builtins/plan-change.workflow.js";
 
 export default defineWorkflow({

@@ -12,7 +12,7 @@
  */
 
 import os from "node:os";
-import type { CoAgentThinking } from "@osolmaz/pi-workflows";
+import type { CoAgentThinking } from "@hacooke/pi-workflows-parallel";
 
 /** Environment the scenario runner sets before it loads a scenario workflow. */
 export const SCENARIO_ENV = {

@@ -186,7 +186,7 @@ describe("resource manager discovery", () => {
     await fs.mkdir(projectDir, { recursive: true });
     await fs.mkdir(globalDir, { recursive: true });
     const source = `
-      import { defineResourceManager } from "@osolmaz/pi-workflows/resource-managers";
+      import { defineResourceManager } from "@hacooke/pi-workflows-parallel/resource-managers";
       export default defineResourceManager({
         name: "demo",
         initialStatus: () => ({}),

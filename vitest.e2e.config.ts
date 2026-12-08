@@ -4,11 +4,11 @@ export default defineConfig({
   resolve: {
     alias: [
       {
-        find: "@osolmaz/pi-workflows/resource-managers",
+        find: "@hacooke/pi-workflows-parallel/resource-managers",
         replacement: new URL("./src/resource-managers/index.ts", import.meta.url).pathname,
       },
       {
-        find: "@osolmaz/pi-workflows",
+        find: "@hacooke/pi-workflows-parallel",
         replacement: new URL("./src/workflows/index.ts", import.meta.url).pathname,
       },
     ],

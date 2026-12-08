@@ -83,7 +83,7 @@ import {
   conditionFalse,
   conditionTrue,
   defineResourceManager,
-} from "@osolmaz/pi-workflows/resource-managers";
+} from "@hacooke/pi-workflows-parallel/resource-managers";
 
 export default defineResourceManager<PullRequestSpec, PullRequestStatus>({
   name: "pull-request",
@@ -204,7 +204,7 @@ A production resource manager must follow these rules:
 
 ## Package and Pi integration
 
-The resource manager API is exported from `@osolmaz/pi-workflows/resource-managers`. Resource manager definitions use a `.resource-manager.ts` suffix. Project definitions live under `.pi/resource-managers/`; global definitions live under `~/.pi/agent/resource-managers/`.
+The resource manager API is exported from `@hacooke/pi-workflows-parallel/resource-managers`. Resource manager definitions use a `.resource-manager.ts` suffix. Project definitions live under `.pi/resource-managers/`; global definitions live under `~/.pi/agent/resource-managers/`.
 
 The implementation uses documented Pi extension APIs only. `/resource-manager` lists and inspects resources, applies specs, and requests reconciliation or deletion. There are no extension-local runner start or stop controls.
 

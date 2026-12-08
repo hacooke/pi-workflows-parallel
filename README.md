@@ -1,10 +1,14 @@
-# pi-workflows
+# pi-workflows-parallel
+
+> A fork of [pi-workflows](https://github.com/osolmaz/pi-workflows) by Onur Solmaz, published independently as `@hacooke/pi-workflows-parallel`. This is not the upstream package.
+>
+> This release adds co-agent workflow nodes that run each worker in its own Pi process, and allows one Pi session to run multiple interactive workflows concurrently. The core graph engine and documentation are derived from upstream.
 
 <p align="center">
-  <img src="assets/cover.svg" alt="pi-workflows: a representative multi-step workflow graph with plan, implement, verify, review, a fix loop, and a clean finish" width="880">
+  <img src="assets/cover.svg" alt="pi-workflows-parallel: a representative multi-step workflow graph with plan, implement, verify, review, a fix loop, and a clean finish" width="880">
 </p>
 
-pi-workflows is a workflow extension for the [Pi coding agent](https://pi.dev).
+pi-workflows-parallel is a workflow extension for the [Pi coding agent](https://pi.dev).
 It lets you define multi-step agent workflows as TypeScript graphs and trigger
 them at any point in a Pi conversation with `/workflow`. A standalone terminal
 viewer shows each run live.
@@ -19,19 +23,19 @@ principles behind the engine and its public parts.
 ## Install
 
 ```bash
-pi install npm:@osolmaz/pi-workflows
+pi install npm:@hacooke/pi-workflows-parallel
 ```
 
 You can also install directly from GitHub:
 
 ```bash
-pi install git:github.com/osolmaz/pi-workflows
+pi install git:github.com/hacooke/pi-workflows
 ```
 
 Or try the npm package without installing it:
 
 ```bash
-pi -e npm:@osolmaz/pi-workflows
+pi -e npm:@hacooke/pi-workflows-parallel
 ```
 
 The Pi package includes the extension and seven optional skills:
@@ -52,7 +56,7 @@ settings entry below keeps the extension and disables only `monitor`:
 {
   "packages": [
     {
-      "source": "npm:@osolmaz/pi-workflows",
+      "source": "npm:@hacooke/pi-workflows-parallel",
       "skills": ["-skills/monitor"]
     }
   ]
@@ -99,7 +103,7 @@ Put a workflow file in `.pi/workflows/` (project) or `~/.pi/agent/workflows/`
 
 ```typescript
 // .pi/workflows/echo.workflow.ts
-import { agent, defineWorkflow } from "@osolmaz/pi-workflows";
+import { agent, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "echo",
@@ -162,7 +166,7 @@ default character limit; a workflow can set one explicitly with
 A workflow can import another workflow and connect its named exits without copying its nodes:
 
 ```typescript
-import { compute, defineWorkflow, includeWorkflow } from "@osolmaz/pi-workflows";
+import { compute, defineWorkflow, includeWorkflow } from "@hacooke/pi-workflows-parallel";
 import autoplan from "./autoplan.workflow.js";
 
 export default defineWorkflow({
@@ -369,10 +373,13 @@ and [docs/SQLITE_STATE.md](docs/SQLITE_STATE.md) for the on-disk run format.
 
 Resource managers keep long-running automation aligned with current external state. They store desired state in `spec` and report observed state through conditions and `status`, then reconcile a deduplicated resource key whenever an event or retry makes it ready.
 
-Put `*.resource-manager.ts` files in `.pi/resource-managers/` or `~/.pi/agent/resource-managers/`. Import the API from `@osolmaz/pi-workflows/resource-managers`:
+Put `*.resource-manager.ts` files in `.pi/resource-managers/` or `~/.pi/agent/resource-managers/`. Import the API from `@hacooke/pi-workflows-parallel/resource-managers`:
 
 ```typescript
-import { conditionTrue, defineResourceManager } from "@osolmaz/pi-workflows/resource-managers";
+import {
+  conditionTrue,
+  defineResourceManager,
+} from "@hacooke/pi-workflows-parallel/resource-managers";
 
 export default defineResourceManager({
   name: "example",

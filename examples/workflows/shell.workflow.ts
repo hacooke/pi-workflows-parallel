@@ -1,4 +1,4 @@
-import { compute, defineWorkflow, manualEffect, shell } from "@osolmaz/pi-workflows";
+import { compute, defineWorkflow, manualEffect, shell } from "@hacooke/pi-workflows-parallel";
 
 type ShellInput = {
   text?: string;

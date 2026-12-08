@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/osolmaz/pi-workflows/schemas/human-decision-continuation-v1.schema.json",
+  "$id": "https://github.com/hacooke/pi-workflows/schemas/human-decision-continuation-v1.schema.json",
   "title": "pi-workflows human decision continuation v1",
   "type": "object",
   "additionalProperties": false,

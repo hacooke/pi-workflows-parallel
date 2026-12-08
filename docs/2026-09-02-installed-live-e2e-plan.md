@@ -56,7 +56,7 @@ The runner will:
 
 1. Run `npm pack` into the temporary root.
 2. Install that archive into a temporary consumer project with `npm install --omit=dev`.
-3. Find the resulting `@osolmaz/pi-workflows` package directory.
+3. Find the resulting `@hacooke/pi-workflows-parallel` package directory.
 4. Run base Pi's `install` command against that installed directory.
 5. Start Pi and verify the extension command source paths point into that directory.
 

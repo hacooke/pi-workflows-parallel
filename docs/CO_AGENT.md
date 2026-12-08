@@ -49,7 +49,7 @@ change.
 ## Node contract
 
 ```typescript
-import { coAgent, compute, defineWorkflow } from "@osolmaz/pi-workflows";
+import { coAgent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 const worker = coAgent({
   role: "fixer",

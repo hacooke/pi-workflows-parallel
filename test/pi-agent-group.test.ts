@@ -1415,7 +1415,7 @@ describe("Pi agent groups", () => {
       JSON.stringify({
         name: "fixture-workflows-wrapper",
         type: "module",
-        dependencies: { "@osolmaz/pi-workflows": "0.12.0" },
+        dependencies: { "@hacooke/pi-workflows-parallel": "0.12.0" },
         pi: { extensions: ["./index.ts"] },
       }),
       "utf8",

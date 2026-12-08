@@ -1,4 +1,10 @@
-import { agent, compute, decision, decisionEdge, defineWorkflow } from "@osolmaz/pi-workflows";
+import {
+  agent,
+  compute,
+  decision,
+  decisionEdge,
+  defineWorkflow,
+} from "@hacooke/pi-workflows-parallel";
 
 type AutoresearchInput = {
   /** What to search for, e.g. "a feature separating group A from group B". */

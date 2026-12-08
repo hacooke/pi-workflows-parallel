@@ -96,7 +96,7 @@ CI only after review passes. Record final evidence and clean the task branch aft
 
 ## Completion evidence
 
-Merged by rebase in [PR #86](https://github.com/osolmaz/pi-workflows/pull/86) on 2026-09-07.
+Merged by rebase in [PR #86](https://github.com/hacooke/pi-workflows/pull/86) on 2026-09-07.
 The merged tree matches tested head `243de65ad05b7f25b090c35b5cf63ef99b84bb01`.
 The task branch was removed. No active installation, live workflow, deployment, or remote Job
 was changed.
@@ -130,7 +130,7 @@ credential audit found no credential matches in 17 generated operational files. 
 used in place; it was not copied into a new store.
 
 The final `pi-reviewer --base main` run had no findings. All four jobs in
-[the final PR CI run](https://github.com/osolmaz/pi-workflows/actions/runs/34133462077) passed:
+[the final PR CI run](https://github.com/hacooke/pi-workflows/actions/runs/34133462077) passed:
 `check`, `e2e`, `installed-e2e`, and `tui`. No inline or issue comments required resolution.
 
 Restricted recovery remains origin-session-only. The headless RPC executor rejects restricted

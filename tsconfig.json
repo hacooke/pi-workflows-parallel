@@ -16,9 +16,9 @@
     "noEmit": true,
     "types": ["node"],
     "paths": {
-      "@osolmaz/pi-workflows": ["./src/workflows/index.ts"],
-      "@osolmaz/pi-workflows/builtins": ["./src/builtins/index.ts"],
-      "@osolmaz/pi-workflows/resource-managers": ["./src/resource-managers/index.ts"],
+      "@hacooke/pi-workflows-parallel": ["./src/workflows/index.ts"],
+      "@hacooke/pi-workflows-parallel/builtins": ["./src/builtins/index.ts"],
+      "@hacooke/pi-workflows-parallel/resource-managers": ["./src/resource-managers/index.ts"],
       "pi-workflows/extension": ["./src/extension/index.ts"]
     }
   },

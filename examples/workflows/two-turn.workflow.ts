@@ -1,4 +1,4 @@
-import { agent, compute, defineWorkflow } from "@osolmaz/pi-workflows";
+import { agent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 type TwoTurnInput = {
   topic?: string;

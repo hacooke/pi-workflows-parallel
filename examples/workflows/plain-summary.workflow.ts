@@ -1,1 +1,1 @@
-export { plainSummaryWorkflow as default } from "@osolmaz/pi-workflows/builtins";
+export { plainSummaryWorkflow as default } from "@hacooke/pi-workflows-parallel/builtins";

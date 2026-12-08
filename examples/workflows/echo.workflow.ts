@@ -1,4 +1,4 @@
-import { agent, defineWorkflow } from "@osolmaz/pi-workflows";
+import { agent, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 type EchoInput = {
   task?: string;

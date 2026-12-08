@@ -124,7 +124,7 @@ The workflow uses a high but finite `maxSteps` value as a second safety guard. C
 
 ## Repository changes
 
-Make the feature in `osolmaz/pi-workflows`:
+Make the feature in `hacooke/pi-workflows`:
 
 - Refactor workflow lifecycle operations out of the slash-command handler.
 - Expand the normal Pi `workflow` tool and update its tests.

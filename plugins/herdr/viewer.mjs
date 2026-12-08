@@ -58,7 +58,7 @@ async function loadResolver() {
     return await import(RESOLVER_URL.href);
   } catch (error) {
     await failVisible(
-      `The piw client resolver could not be loaded from ${RESOLVER_PATH}: ${errorMessage(error)}. Reinstall @osolmaz/pi-workflows so the package ships its compiled files.`,
+      `The piw client resolver could not be loaded from ${RESOLVER_PATH}: ${errorMessage(error)}. Reinstall @hacooke/pi-workflows-parallel so the package ships its compiled files.`,
     );
   }
   return undefined;

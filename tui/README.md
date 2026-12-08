@@ -1,6 +1,6 @@
 # piw
 
-piw is the terminal viewer for [pi-workflows](https://github.com/osolmaz/pi-workflows).
+piw is the terminal viewer for [pi-workflows](https://github.com/hacooke/pi-workflows).
 It browses saved workflow runs, follows active runs, and replays recorded workflow and Pi conversation events without rerunning models or tools.
 
 ## Install
@@ -37,4 +37,4 @@ Connect another viewer to that server:
 piw --connect ws://127.0.0.1:9377/ws
 ```
 
-See the [piw viewer guide](https://github.com/osolmaz/pi-workflows/blob/main/docs/TUI_VIEWER.md) for controls, themes, replay behavior, and remote viewing.
+See the [piw viewer guide](https://github.com/hacooke/pi-workflows/blob/main/docs/TUI_VIEWER.md) for controls, themes, replay behavior, and remote viewing.

@@ -6,7 +6,7 @@ import {
   controlLoop,
   defineWorkflow,
   type WorkflowNodeContext,
-} from "@osolmaz/pi-workflows";
+} from "@hacooke/pi-workflows-parallel";
 
 type ControlRoute = "work" | "recover" | "complete";
 

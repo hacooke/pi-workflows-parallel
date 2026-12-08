@@ -63,11 +63,11 @@ identity checks for project and global workflows.
 The workflow's command name is the file stem, so `.pi/workflows/triage.workflow.ts`
 runs as `/workflow triage`. A direct path also works: `/workflow ./somewhere/x.workflow.ts`.
 Files are loaded with [jiti](https://github.com/unjs/jiti), so plain TypeScript
-works without a build step, and `import ... from "@osolmaz/pi-workflows"` resolves to
+works without a build step, and `import ... from "@hacooke/pi-workflows-parallel"` resolves to
 the engine that loaded the file.
 
 ```typescript
-import { agent, compute, defineWorkflow } from "@osolmaz/pi-workflows";
+import { agent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "example",
@@ -359,7 +359,7 @@ Use `idempotentEffect(type)` only when the operation has a stable external
 idempotency key or a read-back check that makes another attempt safe:
 
 ```typescript
-import { action, idempotentEffect } from "@osolmaz/pi-workflows";
+import { action, idempotentEffect } from "@hacooke/pi-workflows-parallel";
 
 action({
   effect: idempotentEffect("preview.deploy"),
@@ -523,7 +523,7 @@ durable inbox; the workflow runtime never runs `hc`, `herdr`, `tmux`, or another
 backend command.
 
 ```typescript
-import { coAgent, compute, defineWorkflow } from "@osolmaz/pi-workflows";
+import { coAgent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
   name: "fix-one-file",
@@ -1215,7 +1215,7 @@ production extension does not use this as a selectable embedded runtime; it
 always sends runs to the global server.
 
 ```typescript
-import { WorkflowEngine, type AgentStepExecutor } from "@osolmaz/pi-workflows";
+import { WorkflowEngine, type AgentStepExecutor } from "@hacooke/pi-workflows-parallel";
 
 const executor: AgentStepExecutor = {
   async runAgentStep(request) {

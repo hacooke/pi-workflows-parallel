@@ -153,14 +153,14 @@ real model is called.
 
 ## Publishing
 
-The npm package is `@osolmaz/pi-workflows`. The crates.io package is
+The npm package is `@hacooke/pi-workflows-parallel`. The crates.io package is
 `pi-workflows`, and it installs the `piw` executable. Keep both package versions
 in sync so one GitHub Release can publish both artifacts.
 
 Trusted publishing uses separate GitHub environments and workflows. Neither
 workflow stores a long-lived registry token:
 
-- npm: repository `osolmaz/pi-workflows`, workflow
+- npm: repository `hacooke/pi-workflows`, workflow
   `.github/workflows/publish.yml`, environment `npm`;
 - crates.io: repository owner `osolmaz`, repository `pi-workflows`, workflow
   `publish-crate.yml`, environment `crates-io`.

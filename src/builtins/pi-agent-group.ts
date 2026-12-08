@@ -660,7 +660,7 @@ async function isPiWorkflowsExtension(
   ) {
     return true;
   }
-  if (resource?.metadata.source.includes("@osolmaz/pi-workflows")) return true;
+  if (resource?.metadata.source.includes("@hacooke/pi-workflows-parallel")) return true;
   let directory = resource?.metadata.baseDir ?? path.dirname(extensionPath);
   for (let depth = 0; depth < 8; depth += 1) {
     signal.throwIfAborted();
@@ -685,9 +685,9 @@ function isPiWorkflowsManifest(
   extensionPath: string,
 ): boolean {
   if (!isRecord(value)) return false;
-  let ownsPiWorkflows = value.name === "@osolmaz/pi-workflows";
+  let ownsPiWorkflows = value.name === "@hacooke/pi-workflows-parallel";
   for (const field of ["dependencies", "peerDependencies", "optionalDependencies"] as const) {
-    if (isRecord(value[field]) && "@osolmaz/pi-workflows" in value[field]) {
+    if (isRecord(value[field]) && "@hacooke/pi-workflows-parallel" in value[field]) {
       ownsPiWorkflows = true;
     }
   }

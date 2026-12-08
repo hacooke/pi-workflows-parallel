@@ -36,7 +36,7 @@ async function makePackage(label = "pi-workflows-herdr-sync", version = "0.11.0"
   await fs.mkdir(path.join(root, "plugins", "herdr"), { recursive: true });
   await fs.writeFile(
     path.join(root, "package.json"),
-    `${JSON.stringify({ name: "@osolmaz/pi-workflows", version }, null, 2)}\n`,
+    `${JSON.stringify({ name: "@hacooke/pi-workflows-parallel", version }, null, 2)}\n`,
   );
   await fs.writeFile(
     path.join(root, "herdr-plugin.toml"),
@@ -341,7 +341,7 @@ describe("syncHerdrPlugin", () => {
     const missingVersion = await makePackage("pi-workflows-missing-version");
     await fs.writeFile(
       path.join(missingVersion, "package.json"),
-      `${JSON.stringify({ name: "@osolmaz/pi-workflows" })}\n`,
+      `${JSON.stringify({ name: "@hacooke/pi-workflows-parallel" })}\n`,
     );
     expect(() => syncHerdrPlugin(missingVersion, () => reply())).toThrow(
       "package version is missing",

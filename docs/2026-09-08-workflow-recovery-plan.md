@@ -13,7 +13,7 @@ When a workflow ends or fails, the regular Pi model must check whether the user'
 
 The user explicitly identified both behaviors as part of the design and required rules against removing them again. A finished workflow does not necessarily mean a finished user task. A workflow is a tool the regular model uses; it does not replace the model's responsibility for the task.
 
-This plan implements [Required recovery behavior](DESIGN_PHILOSOPHY.md#required-recovery-behavior). The runtime restoration and its validation are recorded in [pull request #88](https://github.com/osolmaz/pi-workflows/pull/88).
+This plan implements [Required recovery behavior](DESIGN_PHILOSOPHY.md#required-recovery-behavior). The runtime restoration and its validation are recorded in [pull request #88](https://github.com/hacooke/pi-workflows/pull/88).
 
 ## Required behavior
 
@@ -35,8 +35,8 @@ Do not introduce a second coordinator, separate recovery agent, new service, new
 ## What happened
 
 - The [September 2 restoration plan](2026-09-02-unify-workflow-messages-plan.md) explicitly required terminal recovery turns, missing-submission reminders, and safe restart opportunities.
-- [PR #77](https://github.com/osolmaz/pi-workflows/pull/77), including commit `9056960`, restored those behaviors.
-- [PR #84](https://github.com/osolmaz/pi-workflows/pull/84), including commit `356720c`, removed terminal-triggered turns and reminders under the September 6 explicit-model-work rule. It retained narrower summaries and restart APIs.
+- [PR #77](https://github.com/hacooke/pi-workflows/pull/77), including commit `9056960`, restored those behaviors.
+- [PR #84](https://github.com/hacooke/pi-workflows/pull/84), including commit `356720c`, removed terminal-triggered turns and reminders under the September 6 explicit-model-work rule. It retained narrower summaries and restart APIs.
 - The [September 7 handoff](2026-09-07-workflow-handoff-plan.md) and [verification recovery](2026-09-07-verification-recovery-plan.md) changes fixed specific failures. They did not restore the general post-workflow turn or submission reminders.
 - The user reaffirmed both requirements on September 8. They now appear in the design principles and repository instructions.
 

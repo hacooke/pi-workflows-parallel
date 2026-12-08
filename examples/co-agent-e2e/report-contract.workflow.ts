@@ -9,7 +9,7 @@
  * Non-discoverable: load it by path (`examples/co-agent-e2e/`).
  */
 
-import { coAgent, defineWorkflow } from "@osolmaz/pi-workflows";
+import { coAgent, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 import { reportDataObject, scenarioRuntime, scenarioWorker } from "./config.js";
 
 type ContractInput = { mode?: "valid" | "invalid" };

@@ -166,7 +166,7 @@ describe("Herdr piw plugin launcher", () => {
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("dist/herdr/client.js");
-    expect(result.stderr).toContain("Reinstall @osolmaz/pi-workflows");
+    expect(result.stderr).toContain("Reinstall @hacooke/pi-workflows-parallel");
     const label = (await readJson(herdrArgs)) as string[];
     expect(label[3]?.startsWith("piw · failed · ")).toBe(true);
   });

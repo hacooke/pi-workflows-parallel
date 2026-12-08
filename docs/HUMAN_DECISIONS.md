@@ -33,7 +33,7 @@ import {
   humanDecision,
   humanDecisionEdge,
   textInput,
-} from "@osolmaz/pi-workflows";
+} from "@hacooke/pi-workflows-parallel";
 
 const planChoices = defineHumanChoices({
   continue: choice({ label: "Yes, continue" }),

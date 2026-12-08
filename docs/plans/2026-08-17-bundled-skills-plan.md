@@ -67,7 +67,7 @@ The `workflow` tool description remains the small always-available call contract
 
 ## Acceptance criteria
 
-- A direct Pi installation of `@osolmaz/pi-workflows` discovers the extension and both skills.
+- A direct Pi installation of `@hacooke/pi-workflows-parallel` discovers the extension and both skills.
 - The OnurPi wrapper discovers the same two upstream skills.
 - Users can disable bundled skills or the extension with standard Pi package settings.
 - The model can use the `workflow` tool from the new skill without larger workflow step messages.

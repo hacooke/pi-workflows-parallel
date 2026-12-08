@@ -4,7 +4,7 @@ import {
   conditionUnknown,
   defineResourceManager,
   type ChildWorkflowRecord,
-} from "@osolmaz/pi-workflows/resource-managers";
+} from "@hacooke/pi-workflows-parallel/resource-managers";
 
 type PullRequestSpec = {
   apiBaseUrl: string;
