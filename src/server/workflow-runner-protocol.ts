@@ -52,6 +52,7 @@ export const WORKFLOW_RUNNER_STORE_OPERATIONS = [
   "store.recordCoAgentReportReminder",
   "store.closeCoAgentAttempt",
   "store.findCoAgentAttempt",
+  "store.findOpenCoAgentAttempts",
   "content.read",
   "process.register",
   "process.unregister",

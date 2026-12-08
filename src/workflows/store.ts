@@ -209,6 +209,13 @@ export type CoAgentCompleteLaunchRequest = {
   backendId: string;
   terminalName: string;
   inboxKey?: string;
+  /**
+   * Set only when this launch replaces a worker whose recorded identity vanished
+   * (recovery policy `idempotent`). The store then accepts the result from an
+   * `ambiguous` row, so the invariant is the caller's explicit statement rather
+   * than a status the transition happens to allow.
+   */
+  relaunch?: boolean;
 };
 
 /** An existing worker adopted by a resumed or restarted runner. */
@@ -374,6 +381,11 @@ export interface WorkflowExecutionStore {
     runId: string,
     nodeId: string,
   ): CoAgentAttemptRecord | undefined | Promise<CoAgentAttemptRecord | undefined>;
+  /**
+   * Every non-closed co-agent attempt of a run. Terminal-run inbox cleanup uses it to decide
+   * whether a retained worker can still report.
+   */
+  findOpenCoAgentAttempts(runId: string): CoAgentAttemptRecord[] | Promise<CoAgentAttemptRecord[]>;
 }
 
 type RunContext = {
@@ -1068,7 +1080,21 @@ export class WorkflowRunStore {
     if (request.inboxKey !== undefined) assertCoAgentText(request.inboxKey, "co-agent inbox key");
     return this.state.transaction(() => {
       const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
-      if (current.launchStatus !== "launching") {
+      const relaunch = request.relaunch === true;
+      // Only a vanished recorded identity may be relaunched, and only when the
+      // caller says so: recovery marks the row ambiguous first, and a plain
+      // launch can never overwrite a recorded worker by accident.
+      if (current.launchStatus === "ambiguous" && !relaunch) {
+        throw new Error(
+          `Co-agent attempt is ambiguous; a relaunch must be requested explicitly: ${request.attemptId}`,
+        );
+      }
+      if (current.launchStatus === "launching" && relaunch) {
+        throw new Error(
+          `Co-agent attempt has no vanished identity to relaunch: ${request.attemptId}`,
+        );
+      }
+      if (current.launchStatus !== "launching" && current.launchStatus !== "ambiguous") {
         throw new Error(
           `Co-agent launch cannot complete from ${current.launchStatus}: ${request.attemptId}`,
         );
@@ -1083,6 +1109,7 @@ export class WorkflowRunStore {
           backendId: request.backendId,
           terminalName: request.terminalName,
           inboxKey: request.inboxKey ?? null,
+          ...(relaunch ? { relaunched: true } : {}),
         },
         apply: (now) => {
           this.state.connection
@@ -1090,7 +1117,7 @@ export class WorkflowRunStore {
               `UPDATE co_agent_attempts
                SET backend_id = ?, terminal_name = ?, inbox_key = ?, launch_status = 'launched',
                    error = NULL, spawned_at = ?, updated_at = ?
-               WHERE attempt_id = ? AND launch_status = 'launching'`,
+               WHERE attempt_id = ? AND launch_status IN ('launching', 'ambiguous')`,
             )
             .run(
               request.backendId,
@@ -1326,6 +1353,21 @@ export class WorkflowRunStore {
       )
       .get(runId, nodeId);
     return isCoAgentAttemptRow(row) ? this.coAgentAttemptRecord(row) : undefined;
+  }
+
+  /**
+   * Every non-closed attempt of a run. A run is terminal only once, so this is the read that
+   * decides whether a retained worker can still report into the run inbox.
+   */
+  findOpenCoAgentAttempts(runId: string): CoAgentAttemptRecord[] {
+    const rows = this.state.connection
+      .prepare(
+        `${CO_AGENT_ATTEMPT_SELECT}
+         WHERE ca.run_id = ? AND ca.launch_status <> 'closed'
+         ORDER BY ca.node_id ASC, na.attempt_number DESC, ca.attempt_id DESC`,
+      )
+      .all(runId);
+    return rows.filter(isCoAgentAttemptRow).map((row) => this.coAgentAttemptRecord(row));
   }
 
   private requireNodeAttemptIdentity(attemptId: string): NodeAttemptIdentityRow {

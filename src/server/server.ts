@@ -4438,6 +4438,9 @@ export class WorkflowServer {
             requireString(payload.nodeId, "nodeId"),
           );
           break;
+        case "store.findOpenCoAgentAttempts":
+          result = await this.runStore.findOpenCoAgentAttempts(message.runId);
+          break;
         case "store.reserveEffect":
           result = await this.runStore.reserveEffect(payload.options as never);
           if (

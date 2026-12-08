@@ -37,12 +37,14 @@ type ProbeResults = {
   complete?: unknown;
   adopted?: unknown;
   foundAfterLaunch?: unknown;
+  openAfterLaunch?: unknown;
   report?: unknown;
   duplicateReport?: unknown;
   reminder?: unknown;
   ambiguous?: unknown;
   closed?: unknown;
   foundAfterClose?: unknown;
+  openAfterClose?: unknown[];
   staleRevision?: { error?: string; ok?: boolean };
   claimLost?: { error?: string; isClaimLost?: boolean; name?: string };
   foreignWrite?: { attemptId?: string; error?: string; ok?: boolean };
@@ -136,6 +138,12 @@ class ProbeExecutor implements AgentStepExecutor {
     this.flush();
 
     this.results.foundAfterLaunch = await this.store.findCoAgentAttempt(runId, nodeId);
+    // Run-level open-attempt read: the terminal-run inbox purge depends on it, so the probe drives
+    // the exact wire operation instead of trusting the allowlist.
+    this.results.openAfterLaunch = (await this.store.findOpenCoAgentAttempts(runId)).map((row) => ({
+      attemptId: row.attemptId,
+      launchStatus: row.launchStatus,
+    }));
     this.results.stage = "found";
     this.flush();
 
@@ -171,6 +179,10 @@ class ProbeExecutor implements AgentStepExecutor {
       error: "probe closed the worker",
     });
     this.results.foundAfterClose = await this.store.findCoAgentAttempt(runId, nodeId);
+    this.results.openAfterClose = (await this.store.findOpenCoAgentAttempts(runId)).map((row) => ({
+      attemptId: row.attemptId,
+      launchStatus: row.launchStatus,
+    }));
     this.results.stage = "closed";
     this.flush();
 

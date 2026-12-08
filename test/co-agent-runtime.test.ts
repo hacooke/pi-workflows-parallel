@@ -3,16 +3,30 @@ import type {
   CoAgentResult,
   InboxStore,
   SpawnCoAgentParams,
+  TerminalInfo,
   WaitSnapshot,
 } from "@hacooke/pi-co-agent";
 import { describe, expect, it } from "vitest";
 import { type CoAgentClient } from "../src/workflows/co-agent/client.js";
-import { coAgentOrchestratorKey, coAgentSpawnName } from "../src/workflows/co-agent/naming.js";
 import {
+  coAgentOrchestratorKey,
+  coAgentSpawnHash,
+  coAgentSpawnName,
+} from "../src/workflows/co-agent/naming.js";
+import {
+  CO_AGENT_DRAIN_SCHEMA,
+  CO_AGENT_DRAIN_UPDATE_TYPE,
+  CO_AGENT_RECOVERY_SCHEMA,
+  CO_AGENT_RECOVERY_UPDATE_TYPE,
+  CO_AGENT_RETENTION_SCHEMA,
+  CO_AGENT_RETENTION_UPDATE_TYPE,
+  CO_AGENT_RUN_CLEANUP_SCHEMA,
   CO_AGENT_WAIT_SLICE_MS,
   coAgentAllowedTools,
+  coAgentDrainDiagnostics,
   coAgentReminderMessage,
   coAgentReportReminderBudget,
+  finalizeCoAgentRun,
   runCoAgentNode,
   shouldCloseWorker,
   workflowStatusBridgePath,
@@ -20,8 +34,10 @@ import {
   type CoAgentRuntimeStore,
 } from "../src/workflows/co-agent/runtime.js";
 import { coAgent } from "../src/workflows/definition.js";
-import { CancelledError, TimeoutError } from "../src/workflows/errors.js";
+import { CancelledError, ClaimLostError, TimeoutError } from "../src/workflows/errors.js";
 import type {
+  CoAgentAdoptRequest,
+  CoAgentAmbiguousRequest,
   CoAgentAttemptRecord,
   CoAgentBeginLaunchRequest,
   CoAgentCloseRequest,
@@ -97,6 +113,9 @@ type StoreCalls = {
   reports: CoAgentReportRequest[];
   reminders: CoAgentReportReminderRequest[];
   closes: CoAgentCloseRequest[];
+  adopted: CoAgentAdoptRequest[];
+  ambiguous: CoAgentAmbiguousRequest[];
+  openLookups: string[];
 };
 
 /**
@@ -109,13 +128,32 @@ function createFakeStore(
     existing?: CoAgentAttemptRecord;
     completeError?: string;
     closeError?: string;
+    /** Throw from `markCoAgentAdopted` instead of recording adoption. */
+    adoptThrow?: Error;
+    /** Throw from `markCoAgentAmbiguous` instead of recording ambiguity. */
+    ambiguousThrow?: Error;
+    /** Rows `findOpenCoAgentAttempts` reports for the terminal-run cleanup. */
+    open?: CoAgentAttemptRecord[];
   } = {},
 ) {
-  const calls: StoreCalls = { begin: [], complete: [], reports: [], reminders: [], closes: [] };
+  const calls: StoreCalls = {
+    begin: [],
+    complete: [],
+    reports: [],
+    reminders: [],
+    closes: [],
+    adopted: [],
+    ambiguous: [],
+    openLookups: [],
+  };
   let row: CoAgentAttemptRecord | undefined = options.existing;
   const store: CoAgentRuntimeStore = {
     beginCoAgentLaunch: (_runId, request) => {
       calls.begin.push(request);
+      // Same precondition as the durable store: one launch record per attempt.
+      if (row?.attemptId === request.attemptId) {
+        throw new Error(`Co-agent attempt already recorded a launch: ${request.attemptId}`);
+      }
       row = attemptRecord(request);
       return row;
     },
@@ -155,6 +193,34 @@ function createFakeStore(
       row = undefined;
       return { ...closed, launchStatus: "closed" };
     },
+    markCoAgentAdopted: (_runId, request) => {
+      calls.adopted.push(request);
+      if (options.adoptThrow !== undefined) throw options.adoptThrow;
+      row = {
+        ...(row ?? attemptRecord({ attemptId: request.attemptId, terminalName: CHILD_KEY })),
+        launchStatus: "adopted",
+        ...(request.backendId === undefined ? {} : { backendId: request.backendId }),
+        ...(request.terminalName === undefined ? {} : { terminalName: request.terminalName }),
+        ...(request.inboxKey === undefined ? {} : { inboxKey: request.inboxKey }),
+      };
+      return row;
+    },
+    markCoAgentAmbiguous: (_runId, request) => {
+      calls.ambiguous.push(request);
+      if (options.ambiguousThrow !== undefined) throw options.ambiguousThrow;
+      row = {
+        ...(row ?? attemptRecord({ attemptId: request.attemptId, terminalName: CHILD_KEY })),
+        launchStatus: "ambiguous",
+        error: request.error,
+      };
+      return row;
+    },
+    findOpenCoAgentAttempts: (runId) => {
+      calls.openLookups.push(runId);
+      // The real store read: every non-closed row of the run, newest first.
+      if (options.open !== undefined) return options.open;
+      return row === undefined ? [] : [row];
+    },
     findCoAgentAttempt: () => row,
   };
   return { store, calls };
@@ -166,6 +232,8 @@ type ClientCalls = {
   closes: Array<{ backendId: string; inboxKey?: string }>;
   interrupts: string[];
   waits: Array<{ backendId: string; timeoutMs?: number }>;
+  purged: string[];
+  terminalLookups: string[];
 };
 
 type ScriptedClientOptions = {
@@ -179,6 +247,17 @@ type ScriptedClientOptions = {
   waitError?: string;
   closeError?: string;
   messageError?: string;
+  /** Typed result of `getTerminal`; defaults to "not used". */
+  terminal?: CoAgentResult<TerminalInfo>;
+  /** Terminals `listChildren` reports; a typed error unless overridden. */
+  children?: TerminalInfo[];
+  childrenError?: string;
+  /** Terminals the co-agent list fallback reports. */
+  terminals?: TerminalInfo[];
+  listError?: string;
+  purgeError?: string;
+  /** Make every ack fail, so leased messages keep redelivering. */
+  ackError?: string;
   /** Runs before each wait returns; lets a test deliver a report first. */
   onWait?: (count: number, inbox: InboxStore) => void | Promise<void>;
 };
@@ -206,7 +285,15 @@ function idleSnapshot(overrides: Partial<WaitSnapshot> = {}): WaitSnapshot {
  */
 async function createScriptedClient(options: ScriptedClientOptions = {}) {
   const inbox: InboxStore = await createTestInboxStore("co-agent-runtime-inbox");
-  const calls: ClientCalls = { spawns: [], messages: [], closes: [], interrupts: [], waits: [] };
+  const calls: ClientCalls = {
+    spawns: [],
+    messages: [],
+    closes: [],
+    interrupts: [],
+    waits: [],
+    purged: [],
+    terminalLookups: [],
+  };
   const snapshots = [...(options.snapshots ?? [])];
   let waitCount = 0;
   const client: CoAgentClient = {
@@ -251,15 +338,31 @@ async function createScriptedClient(options: ScriptedClientOptions = {}) {
       calls.interrupts.push(backendId);
       return resultOk(undefined);
     },
-    getTerminal: async () => resultErr("not used"),
-    list: async () => resultOk([]),
-    listChildren: async () => resultOk([]),
+    getTerminal: async (backendId) => {
+      calls.terminalLookups.push(backendId);
+      return options.terminal ?? resultErr("not used");
+    },
+    list: async () =>
+      options.listError === undefined
+        ? resultOk(options.terminals ?? [])
+        : resultErr(options.listError),
+    listChildren: async () =>
+      options.childrenError === undefined
+        ? resultOk(options.children ?? [])
+        : resultErr(options.childrenError),
+    purgeInbox: async (key) => {
+      calls.purged.push(key);
+      if (options.purgeError !== undefined) return resultErr(options.purgeError);
+      await inbox.purge(key);
+      return resultOk(undefined);
+    },
     ensureInbox: async (key) => {
       await inbox.ensureInbox(key);
       return resultOk({ key });
     },
     receive: async (key) => resultOk(await inbox.drain(key)),
     ack: async (key, ids) => {
+      if (options.ackError !== undefined) return resultErr(options.ackError);
       await inbox.ack(key, ids);
       return resultOk(undefined);
     },
@@ -315,6 +418,9 @@ async function scenario(
     node?: Partial<CoAgentNodeDefinition>;
     completeError?: string;
     closeError?: string;
+    adoptThrow?: Error;
+    ambiguousThrow?: Error;
+    open?: CoAgentAttemptRecord[];
   } = {},
 ): Promise<Scenario> {
   const scripted = await createScriptedClient(options.scripted);
@@ -322,6 +428,9 @@ async function scenario(
     ...(options.existing === undefined ? {} : { existing: options.existing }),
     ...(options.completeError === undefined ? {} : { completeError: options.completeError }),
     ...(options.closeError === undefined ? {} : { closeError: options.closeError }),
+    ...(options.adoptThrow === undefined ? {} : { adoptThrow: options.adoptThrow }),
+    ...(options.ambiguousThrow === undefined ? {} : { ambiguousThrow: options.ambiguousThrow }),
+    ...(options.open === undefined ? {} : { open: options.open }),
   });
   return {
     inbox: scripted.inbox,
@@ -412,33 +521,189 @@ describe("runCoAgentNode spawn", () => {
     expect(state.storeCalls.closes).toEqual([{ attemptId: ATTEMPT_ID }]);
   });
 
-  it("blocks instead of spawning when a durable attempt already exists", async () => {
+  it("adopts an earlier attempt's live worker instead of spawning beside it", async () => {
     const state = await scenario({
       existing: attemptRecord(
         { attemptId: "attempt-0", terminalName: "abc123-review" },
-        { launchStatus: "launched", backendId: "be-0" },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: "abc123-review" },
+      ),
+      scripted: { terminal: resultOk(terminalInfo("be-0", "live", "abc123-review")) },
+    });
+    await deliver(state.inbox, reportBody("completed", "done by the earlier worker"), {
+      taskId: "abc123-review",
+    });
+
+    const result = await run(state);
+
+    expect(result).toMatchObject({
+      state: "completed",
+      message: "done by the earlier worker",
+      worker: { backendId: "be-0", terminalName: "abc123-review" },
+    });
+    // No second worker beside the live one, and no second launch record.
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.begin).toEqual([]);
+    expect(state.storeCalls.adopted).toEqual([
+      {
+        attemptId: "attempt-0",
+        backendId: "be-0",
+        terminalName: "abc123-review",
+        inboxKey: "abc123-review",
+      },
+    ]);
+    // The report and the close stay bound to the row that owns the worker.
+    expect(state.storeCalls.reports).toEqual([
+      expect.objectContaining({ attemptId: "attempt-0", message: "done by the earlier worker" }),
+    ]);
+    expect(state.storeCalls.closes).toEqual([{ attemptId: "attempt-0" }]);
+    expect(state.calls.closes).toEqual([{ backendId: "be-0", inboxKey: "abc123-review" }]);
+    // The decision is durable and names the earlier attempt.
+    const note = state.updates.find((entry) => entry.update.type === CO_AGENT_RECOVERY_UPDATE_TYPE);
+    expect(note?.update).toMatchObject({
+      key: "co-agent:recovery:review",
+      data: { schema: CO_AGENT_RECOVERY_SCHEMA, attemptId: ATTEMPT_ID },
+    });
+    expect(String(note?.update.data.note)).toContain("earlier attempt attempt-0");
+  });
+
+  it("reuses an earlier attempt's accepted report without a worker handshake", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: "attempt-0", terminalName: "abc123-review" },
+        {
+          launchStatus: "launched",
+          backendId: "be-0",
+          inboxKey: "abc123-review",
+          report: {
+            attemptId: "attempt-0",
+            reportId: "report-0",
+            state: "completed",
+            message: "earlier result",
+            recordedAt: 0,
+          },
+        },
       ),
     });
 
-    const error = await rejection(run(state));
-    expect(error.message).toMatch(/already has durable worker state from an earlier attempt/);
-    expect(error.message).toContain("attempt-0");
-    expect(error.message).toContain("launch status launched");
+    const result = await run(state);
+
+    expect(result).toMatchObject({ state: "completed", message: "earlier result" });
     expect(state.calls.spawns).toEqual([]);
-    expect(state.storeCalls.begin).toEqual([]);
+    expect(state.calls.terminalLookups).toEqual([]);
+    expect(state.storeCalls.reports).toEqual([]);
+    expect(state.storeCalls.closes).toEqual([{ attemptId: "attempt-0" }]);
   });
 
-  it("names this attempt when the existing row is the same attempt", async () => {
+  it("blocks when an earlier attempt's worker is gone and recovery is manual", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: "attempt-0", terminalName: "abc123-review" },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: "abc123-review" },
+      ),
+      scripted: { terminal: resultErr("unknown terminal: be-0") },
+    });
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(/while earlier attempt attempt-0 is still open/);
+    expect(error.message).toContain("abc123-review");
+    expect(error.message).toContain("be-0");
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.closes).toEqual([
+      { attemptId: "attempt-0", error: expect.stringMatching(/does not know backend id be-0/) },
+    ]);
+  });
+
+  it("settles a dead earlier attempt and spawns when recovery is idempotent", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: "attempt-0", terminalName: "abc123-review" },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: "abc123-review" },
+      ),
+      node: { recovery: "idempotent" },
+      scripted: { terminal: resultErr("unknown terminal: be-0") },
+    });
+    await deliver(state.inbox, reportBody("completed", "fresh worker done"));
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.ambiguous).toEqual([
+      { attemptId: "attempt-0", error: expect.stringMatching(/does not know backend id be-0/) },
+    ]);
+    expect(state.storeCalls.closes).toEqual([
+      { attemptId: "attempt-0", error: expect.stringMatching(/Settled before attempt attempt-1/) },
+      // The fresh worker for this attempt closes through normal retention.
+      { attemptId: ATTEMPT_ID },
+    ]);
+    // The current attempt spawns its own worker; the dead attempt is not relaunched.
+    expect(state.storeCalls.begin).toEqual([
+      {
+        attemptId: ATTEMPT_ID,
+        nodeId: NODE_ID,
+        terminalName: SPAWN_NAME,
+        orchestratorKey: RUN_KEY,
+      },
+    ]);
+    expect(state.storeCalls.complete).toEqual([
+      { attemptId: ATTEMPT_ID, backendId: "be-1", terminalName: CHILD_KEY, inboxKey: CHILD_KEY },
+    ]);
+  });
+
+  it("stops with an ambiguity blocker when two attempt rows are open", async () => {
+    const state = await scenario({
+      open: [
+        attemptRecord(
+          { attemptId: "attempt-0", terminalName: "abc123-review" },
+          { launchStatus: "launched", backendId: "be-0", inboxKey: "abc123-review" },
+        ),
+        attemptRecord(
+          { attemptId: ATTEMPT_ID, terminalName: SPAWN_NAME },
+          { launchStatus: "launched", backendId: "be-1", inboxKey: CHILD_KEY },
+        ),
+      ],
+    });
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(/2 attempt rows for this node are still open/);
+    expect(error.message).toContain("attempt-0");
+    expect(error.message).toContain(ATTEMPT_ID);
+    // Every affected row is marked ambiguous, nothing is adopted or killed.
+    expect(state.storeCalls.ambiguous.map((call) => call.attemptId)).toEqual([
+      "attempt-0",
+      ATTEMPT_ID,
+    ]);
+    expect(state.storeCalls.adopted).toEqual([]);
+    expect(state.storeCalls.closes).toEqual([]);
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.calls.interrupts).toEqual([]);
+  });
+
+  it("blocks loudly when an identical attempt has no worker and recovery is manual", async () => {
     const state = await scenario({
       existing: attemptRecord(
         { attemptId: ATTEMPT_ID, terminalName: "abc123-review" },
         { launchStatus: "launching" },
       ),
+      scripted: { children: [] },
     });
 
     const error = await rejection(run(state));
-    expect(error.message).toMatch(/already has durable worker state from this attempt/);
+
+    // A blocker names run, node, attempt, terminal, and the last observed state.
+    expect(error.message).toContain(`node ${NODE_ID}`);
+    expect(error.message).toContain(`run ${RUN_ID}`);
+    expect(error.message).toContain(`attempt ${ATTEMPT_ID}`);
+    expect(error.message).toContain("abc123-review");
+    expect(error.message).toMatch(/no backend terminal matches attempt hash/);
+    expect(error.message).toMatch(/Recovery policy is manual/);
+    // The row is closed with the reason so a later attempt is not blocked.
+    expect(state.storeCalls.closes).toEqual([
+      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/no backend terminal matches/) },
+    ]);
     expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.begin).toEqual([]);
   });
 
   it("fails clearly and closes the launch row when the spawn fails", async () => {
@@ -527,6 +792,22 @@ describe("runCoAgentNode terminal reports", () => {
     expect(state.calls.closes).toEqual([]);
     expect(state.calls.interrupts).toEqual([]);
     expect(state.storeCalls.closes).toEqual([]);
+    // The deliberate leftover is durable and names the only next step there is.
+    const note = state.updates.find(
+      (entry) => entry.update.type === CO_AGENT_RETENTION_UPDATE_TYPE,
+    );
+    expect(note?.update).toMatchObject({
+      key: "co-agent:retention:review",
+      data: {
+        schema: CO_AGENT_RETENTION_SCHEMA,
+        attemptId: ATTEMPT_ID,
+        outcome: "completed",
+        retention: "always",
+        terminalName: CHILD_KEY,
+        backendId: "be-1",
+      },
+    });
+    expect(String(note?.update.data.nextStep)).toContain("tracked as HCO-80");
   });
 
   it("keeps a failed worker when retention is on-failure", async () => {
@@ -584,7 +865,11 @@ describe("runCoAgentNode progress", () => {
 
     const result = await run(state);
     expect(result.state).toBe("completed");
-    expect(state.updates).toEqual([]);
+    // No progress projection for chat, but the acked non-report is still
+    // recorded as a drain diagnostic instead of vanishing.
+    expect(state.updates.map((entry) => entry.update.type)).toEqual([CO_AGENT_DRAIN_UPDATE_TYPE]);
+    const data = state.updates[0]?.update.data as Record<string, unknown>;
+    expect(data.malformed).toEqual([expect.objectContaining({ reason: "unsupported-text" })]);
   });
 });
 
@@ -977,8 +1262,10 @@ describe("runCoAgentNode report validation and routing", () => {
     };
 
     await run(state);
-    // One preflight read plus at least one in-drain durable read.
-    expect(reads).toBeGreaterThanOrEqual(2);
+    // One recovery read of the run-level open rows plus at least one in-drain
+    // durable read of the bound attempt.
+    expect(state.storeCalls.openLookups).toEqual([RUN_ID]);
+    expect(reads).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -1029,5 +1316,738 @@ describe("runCoAgentNode wait failures and reminder gating", () => {
     await expect(run(state)).rejects.toBeInstanceOf(CancelledError);
     expect(state.calls.messages).toEqual([]);
     expect(state.storeCalls.reminders).toEqual([]);
+  });
+});
+
+/** Backend terminal as `getTerminal`/`listChildren` would report it. */
+function terminalInfo(address: string, state: string, name: string = CHILD_KEY): TerminalInfo {
+  return { address, name, state };
+}
+
+describe("runCoAgentNode adoption", () => {
+  it("adopts a live worker and keeps waiting instead of spawning or killing", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      scripted: {
+        terminal: resultOk(terminalInfo("be-0", "live")),
+        snapshots: [TIMEOUT_SNAPSHOT],
+        onWait: async (_count, inbox) => {
+          await inbox.send(RUN_KEY, {
+            from: CHILD_KEY,
+            fromKey: CHILD_KEY,
+            type: "report",
+            body: reportBody("completed", "adopted and finished"),
+            taskId: CHILD_KEY,
+          });
+        },
+      },
+    });
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(result.worker).toEqual({ backendId: "be-0", terminalName: CHILD_KEY });
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.begin).toEqual([]);
+    expect(state.storeCalls.adopted).toEqual([
+      { attemptId: ATTEMPT_ID, backendId: "be-0", terminalName: CHILD_KEY, inboxKey: CHILD_KEY },
+    ]);
+    expect(state.calls.terminalLookups).toEqual(["be-0"]);
+    // Adoption never interrupts a live worker; the default retention then
+    // closes it exactly like a spawned one.
+    expect(state.calls.interrupts).toEqual(["be-0"]);
+    expect(state.calls.closes).toEqual([{ backendId: "be-0", inboxKey: CHILD_KEY }]);
+  });
+
+  it("adopts a finished worker only to drain its report", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      scripted: { terminal: resultOk(terminalInfo("be-0", "finished")) },
+    });
+    await deliver(state.inbox, reportBody("completed", "reported before exit"));
+
+    const result = await run(state);
+
+    expect(result).toMatchObject({ state: "completed", message: "reported before exit" });
+    // A finished worker is never waited for or steered.
+    expect(state.calls.waits).toEqual([]);
+    expect(state.calls.messages).toEqual([]);
+    expect(state.storeCalls.reminders).toEqual([]);
+    expect(state.calls.spawns).toEqual([]);
+  });
+
+  it("fails with the terminal state when a finished worker left no report", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      scripted: { terminal: resultOk(terminalInfo("be-0", "finished")) },
+    });
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(/adopted in terminal state finished/);
+    expect(error.message).toContain(CHILD_KEY);
+    expect(state.calls.spawns).toEqual([]);
+    // Retention still applies to the adopted worker: the attempt closes.
+    expect(state.storeCalls.closes).toEqual([
+      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/adopted in terminal state finished/) },
+    ]);
+  });
+
+  it("adopts the single terminal that carries the attempt hash", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+        { launchStatus: "launching" },
+      ),
+      scripted: {
+        children: [
+          terminalInfo("be-7", "live", `co-agent-${hash}-review`),
+          terminalInfo("be-8", "live", "co-agent-otherhash-other"),
+        ],
+      },
+    });
+    await deliver(state.inbox, reportBody("completed", "adopted by hash"), {
+      taskId: `co-agent-${hash}-review`.slice(0, 32),
+    });
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.adopted).toEqual([
+      {
+        attemptId: ATTEMPT_ID,
+        backendId: "be-7",
+        terminalName: `co-agent-${hash}-review`,
+        inboxKey: `co-agent-${hash}-review`.slice(0, 32),
+      },
+    ]);
+  });
+
+  it("marks two matching terminals ambiguous, keeps the row, and names both", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+        { launchStatus: "launching" },
+      ),
+      scripted: {
+        children: [
+          terminalInfo("be-7", "live", `co-agent-${hash}-a`),
+          terminalInfo("be-9", "finished", `co-agent-${hash}-b`),
+        ],
+      },
+    });
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(/matches 2 backend terminals/);
+    expect(error.message).toContain(`co-agent-${hash}-a`);
+    expect(error.message).toContain(`co-agent-${hash}-b`);
+    expect(error.message).toMatch(/Next step:/);
+    expect(state.storeCalls.ambiguous).toEqual([
+      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/matches 2 backend terminals/) },
+    ]);
+    // The row stays open as evidence: it still points at the candidates.
+    expect(state.storeCalls.closes).toEqual([]);
+    expect(error.message).toMatch(/recorded as ambiguous/);
+    // Never a blind kill of either candidate, and never a third worker.
+    expect(state.calls.interrupts).toEqual([]);
+    expect(state.calls.closes).toEqual([]);
+    expect(state.calls.spawns).toEqual([]);
+  });
+
+  it("relaunches one worker for a vanished backend id when recovery is idempotent", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      node: { recovery: "idempotent" },
+      scripted: { terminal: resultErr("unknown terminal: be-0") },
+    });
+    await deliver(state.inbox, reportBody("completed", "relaunched and done"));
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.ambiguous).toEqual([
+      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/does not know backend id be-0/) },
+    ]);
+    expect(state.storeCalls.complete).toEqual([
+      {
+        attemptId: ATTEMPT_ID,
+        backendId: "be-1",
+        terminalName: CHILD_KEY,
+        inboxKey: CHILD_KEY,
+        relaunch: true,
+      },
+    ]);
+    // The ambiguous row is reused: one launch record per attempt.
+    expect(state.storeCalls.begin).toEqual([]);
+    expect(state.calls.spawns).toHaveLength(1);
+  });
+
+  it("blocks a vanished backend id when recovery is manual", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      scripted: { terminal: resultErr("unknown terminal: be-0") },
+    });
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(/does not know backend id be-0/);
+    expect(error.message).toMatch(/Recovery policy is manual/);
+    expect(error.message).toContain("be-0");
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.closes).toEqual([
+      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/does not know backend id be-0/) },
+    ]);
+  });
+
+  it("searches the co-agent scope when the children scope answers empty", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    // A crash between the backend spawn and the spawn-record write leaves a live
+    // worker with no child record: an empty children list must not mean "gone".
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+        { launchStatus: "launching" },
+      ),
+      scripted: {
+        children: [],
+        terminals: [terminalInfo("be-7", "live", `co-agent-${hash}-review`)],
+      },
+    });
+    await deliver(state.inbox, reportBody("completed", "adopted despite no spawn record"), {
+      taskId: `co-agent-${hash}-review`.slice(0, 32),
+    });
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.adopted).toEqual([
+      {
+        attemptId: ATTEMPT_ID,
+        backendId: "be-7",
+        terminalName: `co-agent-${hash}-review`,
+        inboxKey: `co-agent-${hash}-review`.slice(0, 32),
+      },
+    ]);
+    // Never a duplicate spawn beside the live orphan.
+    expect(state.calls.spawns).toEqual([]);
+  });
+
+  it("merges both listing scopes and deduplicates the same terminal", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const terminal = terminalInfo("be-7", "live", `co-agent-${hash}-review`);
+    const state = await scenario({
+      open: [
+        attemptRecord(
+          { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+          { launchStatus: "launching" },
+        ),
+      ],
+      scripted: { children: [terminal], terminals: [terminal] },
+    });
+    await deliver(state.inbox, reportBody("completed", "one terminal, two scopes"), {
+      taskId: `co-agent-${hash}-review`.slice(0, 32),
+    });
+
+    await expect(run(state)).resolves.toMatchObject({ state: "completed" });
+    expect(state.storeCalls.adopted).toHaveLength(1);
+  });
+
+  it("fails with an identity-rich blocker when both listing scopes fail", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+        { launchStatus: "launching" },
+      ),
+      scripted: {
+        childrenError: "children scope requires a terminal identity",
+        listError: "backend unavailable",
+      },
+    });
+
+    const error = await rejection(run(state));
+
+    // The blocker names everything, including both listing failures.
+    expect(error.message).toContain(`node ${NODE_ID}`);
+    expect(error.message).toContain(`run ${RUN_ID}`);
+    expect(error.message).toContain(`attempt ${ATTEMPT_ID}`);
+    expect(error.message).toContain(`${hash}-review`);
+    expect(error.message).toMatch(/children scope requires a terminal identity/);
+    expect(error.message).toMatch(/backend unavailable/);
+    // The failure is durable: ambiguous evidence plus a closed row, so no open
+    // row is left behind and no later attempt is blocked.
+    expect(state.storeCalls.ambiguous).toEqual([
+      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/could not list backend terminals/) },
+    ]);
+    expect(state.storeCalls.closes).toEqual([
+      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/could not list backend terminals/) },
+    ]);
+    expect(state.store.findCoAgentAttempt(RUN_ID, NODE_ID)).toBeUndefined();
+    expect(state.calls.spawns).toEqual([]);
+  });
+
+  it("treats an unknown terminal state as a dead worker, not as ambiguity", async () => {
+    const manual = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      scripted: { terminal: resultOk(terminalInfo("be-0", "restarting")) },
+    });
+    const error = await rejection(run(manual));
+    expect(error.message).toMatch(/reports state restarting/);
+    expect(error.message).toMatch(/Recovery policy is manual/);
+    expect(manual.storeCalls.ambiguous).toEqual([]);
+    expect(manual.storeCalls.closes).toEqual([
+      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/reports state restarting/) },
+    ]);
+
+    const idempotent = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      node: { recovery: "idempotent" },
+      scripted: { terminal: resultOk(terminalInfo("be-0", "restarting")) },
+    });
+    await deliver(idempotent.inbox, reportBody("completed", "relaunched after unknown state"));
+
+    await expect(run(idempotent)).resolves.toMatchObject({ state: "completed" });
+    expect(idempotent.storeCalls.begin).toEqual([]);
+    expect(idempotent.storeCalls.complete).toEqual([
+      {
+        attemptId: ATTEMPT_ID,
+        backendId: "be-1",
+        terminalName: CHILD_KEY,
+        inboxKey: CHILD_KEY,
+        relaunch: true,
+      },
+    ]);
+  });
+
+  it("falls back to the co-agent terminal scope when children cannot be listed", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+        { launchStatus: "launching" },
+      ),
+      scripted: {
+        childrenError: "children scope requires a terminal identity",
+        terminals: [terminalInfo("be-7", "live", `co-agent-${hash}-review`)],
+      },
+    });
+    await deliver(state.inbox, reportBody("completed", "adopted from fallback"), {
+      taskId: `co-agent-${hash}-review`.slice(0, 32),
+    });
+
+    await expect(run(state)).resolves.toMatchObject({ state: "completed" });
+    expect(state.storeCalls.adopted).toHaveLength(1);
+  });
+
+  it("reuses an accepted report instead of spawning again", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        {
+          launchStatus: "launched",
+          backendId: "be-0",
+          inboxKey: CHILD_KEY,
+          report: {
+            attemptId: ATTEMPT_ID,
+            reportId: "report-1",
+            state: "completed",
+            message: "already accepted",
+            data: { verdict: "ok" },
+            recordedAt: 0,
+          },
+        },
+      ),
+    });
+
+    const result = await run(state);
+
+    expect(result).toMatchObject({
+      state: "completed",
+      message: "already accepted",
+      data: { verdict: "ok" },
+      worker: { backendId: "be-0", terminalName: CHILD_KEY },
+    });
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.reports).toEqual([]);
+    expect(state.calls.closes).toHaveLength(1);
+  });
+
+  it("reports a retained adopted worker instead of closing it", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      node: { workerRetention: "always" },
+      scripted: { terminal: resultOk(terminalInfo("be-0", "live")) },
+    });
+    await deliver(state.inbox, reportBody("completed", "kept for inspection"));
+
+    await run(state);
+
+    expect(state.calls.interrupts).toEqual([]);
+    expect(state.calls.closes).toEqual([]);
+    expect(state.storeCalls.closes).toEqual([]);
+  });
+
+  it("propagates a lost claim during adoption without touching the worker", async () => {
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      scripted: { terminal: resultOk(terminalInfo("be-0", "live")) },
+      adoptThrow: new ClaimLostError(RUN_ID),
+    });
+
+    await expect(run(state)).rejects.toBeInstanceOf(ClaimLostError);
+    expect(state.calls.interrupts).toEqual([]);
+    expect(state.calls.closes).toEqual([]);
+    expect(state.storeCalls.closes).toEqual([]);
+  });
+
+  it("propagates a lost claim while recording ambiguity", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+        { launchStatus: "launching" },
+      ),
+      scripted: {
+        children: [
+          terminalInfo("be-7", "live", `co-agent-${hash}-a`),
+          terminalInfo("be-9", "live", `co-agent-${hash}-b`),
+        ],
+      },
+      ambiguousThrow: new ClaimLostError(RUN_ID),
+    });
+
+    await expect(run(state)).rejects.toBeInstanceOf(ClaimLostError);
+    expect(state.storeCalls.closes).toEqual([]);
+  });
+});
+
+describe("runCoAgentNode drain diagnostics", () => {
+  it("records stale and malformed inbox messages as a durable update", async () => {
+    const state = await scenario({
+      scripted: {
+        snapshots: [TIMEOUT_SNAPSHOT],
+        onWait: async (_count, inbox) => {
+          await inbox.send(RUN_KEY, {
+            from: "co-agent-stranger",
+            fromKey: "co-agent-stranger",
+            type: "report",
+            body: reportBody("completed", "not mine"),
+            taskId: "co-agent-stranger",
+          });
+          await inbox.send(RUN_KEY, {
+            from: CHILD_KEY,
+            fromKey: CHILD_KEY,
+            type: "steer",
+            body: reportBody("unknown-state", "nonsense"),
+            taskId: CHILD_KEY,
+          });
+          await inbox.send(RUN_KEY, {
+            from: CHILD_KEY,
+            fromKey: CHILD_KEY,
+            type: "report",
+            body: reportBody("completed", "real report"),
+            taskId: CHILD_KEY,
+          });
+        },
+      },
+    });
+
+    const result = await run(state);
+
+    expect(result.message).toBe("real report");
+    const diagnostics = state.updates.filter(
+      (entry) => entry.update.type === CO_AGENT_DRAIN_UPDATE_TYPE,
+    );
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]?.update.key).toBe("co-agent:drain:review");
+    const data = diagnostics[0]?.update.data as Record<string, unknown>;
+    expect(data).toMatchObject({
+      schema: CO_AGENT_DRAIN_SCHEMA,
+      received: 3,
+      omitted: { stale: 0, malformed: 0, duplicates: 0 },
+    });
+    expect(data.stale).toEqual([
+      expect.objectContaining({ reason: "unknown-child", taskId: "co-agent-stranger" }),
+    ]);
+    expect(data.malformed).toEqual([expect.objectContaining({ reason: "unknown-state" })]);
+  });
+
+  it("summarises a clean drain as no diagnostic update", () => {
+    expect(
+      coAgentDrainDiagnostics({
+        received: 1,
+        acked: ["m1"],
+        stale: [],
+        malformed: [],
+        progress: [],
+        terminals: [],
+        rejected: [],
+        duplicates: [],
+      }),
+    ).toBeUndefined();
+  });
+
+  it("records identical diagnostics once instead of every wait slice", async () => {
+    const state = await scenario({
+      node: { onMissingReport: "fail" },
+      scripted: {
+        // A failing ack redelivers the same leased message every drain, so the
+        // same stale id and the same ack error would republish each slice.
+        ackError: "lease store unavailable",
+        snapshots: [TIMEOUT_SNAPSHOT, TIMEOUT_SNAPSHOT, idleSnapshot()],
+      },
+    });
+    await deliver(state.inbox, reportBody("completed", "not mine"), {
+      taskId: "co-agent-stranger",
+    });
+
+    await expect(run(state)).rejects.toThrow(/stopped without a final report/);
+
+    const diagnostics = state.updates.filter(
+      (entry) => entry.update.type === CO_AGENT_DRAIN_UPDATE_TYPE,
+    );
+    // Three drains: the first leases the stale message, and the lease keeps it
+    // from redelivering for the rest of the run. Drains two and three produce
+    // the same payload, and only the first of those is recorded.
+    expect(state.calls.waits).toHaveLength(3);
+    expect(diagnostics).toHaveLength(2);
+    expect(diagnostics[0]?.update.data).toMatchObject({
+      received: 1,
+      ackError: "lease store unavailable",
+      stale: [expect.objectContaining({ reason: "unknown-child" })],
+    });
+    expect(diagnostics[1]?.update.data).toMatchObject({
+      received: 0,
+      ackError: "lease store unavailable",
+      stale: [],
+    });
+    // No two recorded payloads are identical: identical facts are published once.
+    const fingerprints = diagnostics.map((entry) => JSON.stringify(entry.update.data));
+    expect(new Set(fingerprints).size).toBe(fingerprints.length);
+  });
+
+  it("truncates an oversized ack error instead of returning an invalid payload", () => {
+    const data = coAgentDrainDiagnostics({
+      received: 0,
+      acked: [],
+      stale: [],
+      malformed: [],
+      progress: [],
+      terminals: [],
+      rejected: [],
+      duplicates: [],
+      ackError: "x".repeat(200_000),
+    });
+
+    expect(data).toMatchObject({ schema: CO_AGENT_DRAIN_SCHEMA, ackErrorTruncated: true });
+    expect(Buffer.byteLength(JSON.stringify(data), "utf8")).toBeLessThanOrEqual(64 * 1024);
+  });
+
+  it("keeps the complete counts while trimming oversized diagnostic lists", () => {
+    const many = Array.from({ length: 4_000 }, (_value, index) => ({
+      messageId: `message-${String(index).padStart(6, "0")}-${"x".repeat(20)}`,
+      reason: "unknown-child" as const,
+      taskId: CHILD_KEY,
+    }));
+    const data = coAgentDrainDiagnostics({
+      received: many.length,
+      acked: [],
+      stale: many,
+      malformed: [],
+      progress: [],
+      terminals: [],
+      rejected: [],
+      duplicates: [],
+      ackError: "ack failed",
+    });
+
+    expect(data).not.toBeUndefined();
+    expect(Buffer.byteLength(JSON.stringify(data), "utf8")).toBeLessThanOrEqual(64 * 1024);
+    const omitted = data?.omitted as { stale: number };
+    const kept = (data?.stale as unknown[] | undefined) ?? [];
+    expect(kept.length).toBeGreaterThan(0);
+    expect(kept.length + omitted.stale).toBe(many.length);
+    expect(data?.ackError).toBe("ack failed");
+  });
+});
+
+describe("finalizeCoAgentRun", () => {
+  it("purges the run inbox when no retained worker can report", async () => {
+    const state = await scenario({ open: [] });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup).toEqual({ schema: CO_AGENT_RUN_CLEANUP_SCHEMA, purged: true, retained: [] });
+    expect(state.calls.purged).toEqual([RUN_KEY]);
+    await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(false);
+  });
+
+  it("keeps the inbox while a retained worker is still live", async () => {
+    const state = await scenario({
+      scripted: { terminal: resultOk(terminalInfo("be-1", "live")) },
+      open: [
+        attemptRecord(
+          { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+          { launchStatus: "launched", backendId: "be-1", inboxKey: CHILD_KEY },
+        ),
+      ],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup).toEqual({
+      schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
+      purged: false,
+      retained: [`${NODE_ID}:${ATTEMPT_ID}:${CHILD_KEY}:be-1`],
+    });
+    expect(state.calls.purged).toEqual([]);
+    await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(true);
+  });
+
+  it("purges once an open row's worker is provably gone", async () => {
+    const state = await scenario({
+      scripted: { terminal: resultErr("unknown terminal: be-1") },
+      open: [
+        attemptRecord(
+          { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+          { launchStatus: "ambiguous", backendId: "be-1", inboxKey: CHILD_KEY },
+        ),
+      ],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    // An old open row cannot keep the mailbox forever.
+    expect(cleanup).toEqual({ schema: CO_AGENT_RUN_CLEANUP_SCHEMA, purged: true, retained: [] });
+    expect(state.calls.purged).toEqual([RUN_KEY]);
+  });
+
+  it("purges when an identity-less open row has no live hash candidate", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const state = await scenario({
+      scripted: { children: [terminalInfo("be-7", "finished", `co-agent-${hash}-review`)] },
+      open: [
+        attemptRecord(
+          { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+          { launchStatus: "launching" },
+        ),
+      ],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup).toEqual({ schema: CO_AGENT_RUN_CLEANUP_SCHEMA, purged: true, retained: [] });
+  });
+
+  it("keeps the inbox and records the reason when a probe cannot answer", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const state = await scenario({
+      scripted: {
+        childrenError: "children scope failed",
+        listError: "co-agent scope failed",
+      },
+      open: [
+        attemptRecord(
+          { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+          { launchStatus: "launching" },
+        ),
+      ],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup.purged).toBe(false);
+    expect(cleanup.error).toMatch(/probe failed/);
+    await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(true);
+  });
+
+  it("reports a purge failure instead of throwing", async () => {
+    const state = await scenario({ open: [], scripted: { purgeError: "store unavailable" } });
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup.purged).toBe(false);
+    expect(cleanup.error).toMatch(/purge failed: store unavailable/);
+  });
+
+  it("keeps every mailbox when the attempt lookup fails", async () => {
+    const state = await scenario();
+    state.store.findOpenCoAgentAttempts = () => {
+      throw new Error("database is locked");
+    };
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup).toEqual({
+      schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
+      purged: false,
+      retained: [],
+      error: "co-agent attempt lookup failed: database is locked",
+    });
+    expect(state.calls.purged).toEqual([]);
   });
 });

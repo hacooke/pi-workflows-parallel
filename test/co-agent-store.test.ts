@@ -2,12 +2,21 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { canonicalJson } from "../src/state/json.js";
+import { coAgentInboxKeyOf, type CoAgentClient } from "../src/workflows/co-agent/client.js";
+import { coAgentOrchestratorKey, coAgentSpawnHash } from "../src/workflows/co-agent/naming.js";
+import { runCoAgentNode } from "../src/workflows/co-agent/runtime.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
-import { agent, defineWorkflow } from "../src/workflows/definition.js";
+import { agent, coAgent, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { ClaimLostError } from "../src/workflows/errors.js";
 import { WorkflowRunQueueStore } from "../src/workflows/queue.js";
 import { createDefinitionSnapshot, WorkflowRunStore } from "../src/workflows/store.js";
+import {
+  CO_AGENT_REPORT_SCHEMA,
+  CO_AGENT_RESULT_SCHEMA,
+  type WorkflowNodeContext,
+} from "../src/workflows/types.js";
+import { createTestInboxStore, resultOk } from "./co-agent-helpers.js";
 import { ScriptedExecutor, makeTempDir, waitUntil } from "./helpers.js";
 import { claimTestRun } from "./queue-helpers.js";
 
@@ -332,6 +341,84 @@ describe("co-agent attempt store", () => {
     expect(store.findCoAgentAttempt(runId, "other-node")).toBeUndefined();
   });
 
+  it("lists every non-closed attempt of a run for the terminal inbox decision", async () => {
+    const fixture = await parkedAttempt("co-agent-open-rows");
+    const { store, runId, attemptId, nodeId } = fixture;
+    startLaunch(fixture);
+    insertNodeAttempt(store, runId, `${attemptId}-second`, nodeId, 2);
+    startLaunch(fixture, `${attemptId}-second`);
+
+    expect(store.findOpenCoAgentAttempts(runId).map((row) => row.attemptId)).toEqual([
+      `${attemptId}-second`,
+      attemptId,
+    ]);
+
+    store.closeCoAgentAttempt(runId, { attemptId: `${attemptId}-second` });
+    expect(store.findOpenCoAgentAttempts(runId).map((row) => row.attemptId)).toEqual([attemptId]);
+    expect(store.findOpenCoAgentAttempts("another-run")).toEqual([]);
+
+    store.closeCoAgentAttempt(runId, { attemptId });
+    expect(store.findOpenCoAgentAttempts(runId)).toEqual([]);
+  });
+
+  it("accepts a relaunch result only after an idempotent-recovery ambiguity", async () => {
+    const fixture = await parkedAttempt("co-agent-relaunch");
+    const { store, runId, attemptId } = fixture;
+    startLaunch(fixture);
+
+    // A launch result cannot overwrite a recorded identity.
+    store.completeCoAgentLaunch(runId, {
+      attemptId,
+      backendId: "backend-1",
+      terminalName: "co-agent-first",
+    });
+    expect(() =>
+      store.completeCoAgentLaunch(runId, {
+        attemptId,
+        backendId: "backend-2",
+        terminalName: "co-agent-second",
+      }),
+    ).toThrow("cannot complete from launched");
+
+    // A relaunch flag never fits a row that recorded no vanished identity.
+    expect(() =>
+      store.completeCoAgentLaunch(runId, {
+        attemptId,
+        backendId: "backend-2",
+        terminalName: "co-agent-second",
+        relaunch: true,
+      }),
+    ).toThrow("cannot complete from launched");
+
+    store.markCoAgentAmbiguous(runId, { attemptId, error: "worker vanished" });
+    expect(() =>
+      store.completeCoAgentLaunch(runId, {
+        attemptId,
+        backendId: "backend-2",
+        terminalName: "co-agent-second",
+      }),
+    ).toThrow("a relaunch must be requested explicitly");
+    const relaunched = store.completeCoAgentLaunch(runId, {
+      attemptId,
+      backendId: "backend-2",
+      terminalName: "co-agent-second",
+      inboxKey: "co-agent-second",
+      relaunch: true,
+    });
+    expect(relaunched).toMatchObject({
+      launchStatus: "launched",
+      backendId: "backend-2",
+      terminalName: "co-agent-second",
+      inboxKey: "co-agent-second",
+    });
+    expect(relaunched.error).toBeUndefined();
+    const relaunchEvent = store
+      .readRun(runId, { includeTrace: true })
+      ?.traceEvents?.filter((event) => event.type === "co_agent_launched")
+      .at(-1);
+    expect(relaunchEvent?.payload).toMatchObject({ adopted: false, relaunched: true });
+  });
+
   it("cascades the co-agent row with its node attempt and its run", async () => {
     const fixture = await parkedAttempt("co-agent-cascade");
     const { store, runId, attemptId, nodeId } = fixture;
@@ -429,6 +516,245 @@ describe("co-agent attempt store", () => {
     expect(() => store.markCoAgentAmbiguous(runId, { attemptId, error: "late" })).toThrow(
       "Co-agent attempt is closed",
     );
+  });
+
+  it("relaunches one worker through the real store after an idempotent recovery", async () => {
+    const fixture = await parkedAttempt("co-agent-runtime-relaunch");
+    const { store, runId, attemptId, nodeId } = fixture;
+    const orchestratorKey = coAgentOrchestratorKey(runId);
+    const hash = coAgentSpawnHash({ runId, nodeId, attemptId });
+    // The deterministic spawn name the relaunch must reuse for this attempt.
+    const logicalName = `${hash}-work`;
+    const terminalName = `co-agent-${logicalName}`.slice(0, 32);
+    const inbox = await createTestInboxStore("co-agent-relaunch-inbox");
+    await inbox.ensureInbox(orchestratorKey);
+    await inbox.send(orchestratorKey, {
+      from: terminalName,
+      fromKey: terminalName,
+      type: "report",
+      body: JSON.stringify({
+        schema: CO_AGENT_REPORT_SCHEMA,
+        state: "completed",
+        message: "recovered after relaunch",
+      }),
+      taskId: terminalName,
+    });
+    store.beginCoAgentLaunch(runId, {
+      attemptId,
+      nodeId,
+      terminalName: logicalName,
+      orchestratorKey,
+    });
+    // The recorded identity is gone: the backend no longer knows it.
+    store.completeCoAgentLaunch(runId, {
+      attemptId,
+      backendId: "backend-gone",
+      terminalName,
+      inboxKey: terminalName,
+    });
+
+    const spawns: string[] = [];
+    const client: CoAgentClient = {
+      spawn: async (params) => {
+        spawns.push(params.name);
+        return resultOk({
+          backendId: "backend-new",
+          terminalName,
+          inboxKey: terminalName,
+          status: "running" as const,
+        });
+      },
+      message: async () => resultOk("inbox" as const),
+      wait: async () => {
+        throw new Error("a relaunched attempt must not need a wait slice here");
+      },
+      close: async (backendId) =>
+        resultOk({ identity: { backendId, status: "killed" as const }, content: undefined }),
+      interrupt: async () => resultOk(undefined),
+      getTerminal: async () => ({ ok: false, error: "terminal not found" }),
+      list: async () => resultOk([]),
+      listChildren: async () => resultOk([]),
+      ensureInbox: async (key) => {
+        await inbox.ensureInbox(key);
+        return resultOk({ key });
+      },
+      receive: async (key) => resultOk(await inbox.drain(key)),
+      ack: async (key, ids) => {
+        await inbox.ack(key, ids);
+        return resultOk(undefined);
+      },
+      purgeInbox: async (key) => {
+        await inbox.purge(key);
+        return resultOk(undefined);
+      },
+      resolveStateRoot: async () => inbox.rootDir,
+      resolveBackend: () => "herdr",
+    };
+
+    const output = await runCoAgentNode(
+      coAgent({
+        role: "settler",
+        prompt: () => "settle it",
+        projectCwd: "/repo",
+        recovery: "idempotent",
+      }),
+      {
+        input: null,
+        outputs: {},
+        results: {},
+        state: { runId, status: "running" } as WorkflowNodeContext["state"],
+        signal: new AbortController().signal,
+      },
+      runId,
+      nodeId,
+      attemptId,
+      new AbortController().signal,
+      async () => undefined,
+      { store, client, waitSliceMs: 5 },
+    );
+
+    expect(output).toMatchObject({
+      schema: CO_AGENT_RESULT_SCHEMA,
+      state: "completed",
+      message: "recovered after relaunch",
+      worker: { backendId: "backend-new", terminalName },
+    });
+    expect(spawns).toEqual([logicalName]);
+    expect(coAgentEventTypes(store, runId)).toEqual([
+      "co_agent_launch_requested",
+      "co_agent_launched",
+      "co_agent_ambiguous",
+      "co_agent_launched",
+      "co_agent_report",
+      "co_agent_closed",
+    ]);
+    expect(store.findOpenCoAgentAttempts(runId)).toEqual([]);
+    expect(coAgentInboxKeyOf({ address: "backend-new", name: terminalName })).toBe(terminalName);
+  });
+
+  it("rejects a relaunch flag on an attempt that never recorded a worker", async () => {
+    const fixture = await parkedAttempt("co-agent-relaunch-never-launched");
+    const { store, runId, attemptId } = fixture;
+    startLaunch(fixture);
+
+    expect(() =>
+      store.completeCoAgentLaunch(runId, {
+        attemptId,
+        backendId: "backend-1",
+        terminalName: "co-agent-first",
+        relaunch: true,
+      }),
+    ).toThrow("has no vanished identity to relaunch");
+    expect(store.findOpenCoAgentAttempts(runId)[0]?.launchStatus).toBe("launching");
+  });
+
+  it("adopts an earlier attempt's live worker through the real store", async () => {
+    const fixture = await parkedAttempt("co-agent-runtime-cross-attempt");
+    const { store, runId, attemptId, nodeId } = fixture;
+    const orchestratorKey = coAgentOrchestratorKey(runId);
+    // A second attempt of the same node: the current one, with no worker of its own.
+    const currentAttemptId = `${attemptId}-second`;
+    insertNodeAttempt(store, runId, currentAttemptId, nodeId, 2);
+    const hash = coAgentSpawnHash({ runId, nodeId, attemptId });
+    const logicalName = `${hash}-work`;
+    const terminalName = `co-agent-${logicalName}`.slice(0, 32);
+    const inbox = await createTestInboxStore("co-agent-cross-attempt-inbox");
+    await inbox.ensureInbox(orchestratorKey);
+    await inbox.send(orchestratorKey, {
+      from: terminalName,
+      fromKey: terminalName,
+      type: "report",
+      body: JSON.stringify({
+        schema: CO_AGENT_REPORT_SCHEMA,
+        state: "completed",
+        message: "earlier worker finished",
+      }),
+      taskId: terminalName,
+    });
+    store.beginCoAgentLaunch(runId, {
+      attemptId,
+      nodeId,
+      terminalName: logicalName,
+      orchestratorKey,
+    });
+    store.completeCoAgentLaunch(runId, {
+      attemptId,
+      backendId: "backend-live",
+      terminalName,
+      inboxKey: terminalName,
+    });
+
+    const client: CoAgentClient = {
+      spawn: async () => {
+        throw new Error("an adopted worker must never be respawned");
+      },
+      message: async () => resultOk("inbox" as const),
+      wait: async () => {
+        throw new Error("an adopted live worker is drained before it is waited for");
+      },
+      close: async (backendId) =>
+        resultOk({ identity: { backendId, status: "killed" as const }, content: undefined }),
+      interrupt: async () => resultOk(undefined),
+      getTerminal: async () =>
+        resultOk({ address: "backend-live", name: terminalName, state: "live" as const }),
+      list: async () => resultOk([]),
+      listChildren: async () => resultOk([]),
+      ensureInbox: async (key) => {
+        await inbox.ensureInbox(key);
+        return resultOk({ key });
+      },
+      receive: async (key) => resultOk(await inbox.drain(key)),
+      ack: async (key, ids) => {
+        await inbox.ack(key, ids);
+        return resultOk(undefined);
+      },
+      purgeInbox: async (key) => {
+        await inbox.purge(key);
+        return resultOk(undefined);
+      },
+      resolveStateRoot: async () => inbox.rootDir,
+      resolveBackend: () => "herdr",
+    };
+
+    const output = await runCoAgentNode(
+      coAgent({ role: "settler", prompt: () => "settle it", projectCwd: "/repo" }),
+      {
+        input: null,
+        outputs: {},
+        results: {},
+        state: { runId, status: "running" } as WorkflowNodeContext["state"],
+        signal: new AbortController().signal,
+      },
+      runId,
+      nodeId,
+      currentAttemptId,
+      new AbortController().signal,
+      async () => undefined,
+      { store, client, waitSliceMs: 5 },
+    );
+
+    expect(output).toMatchObject({
+      schema: CO_AGENT_RESULT_SCHEMA,
+      state: "completed",
+      message: "earlier worker finished",
+      worker: { backendId: "backend-live", terminalName },
+    });
+    // The report, the adoption, and the close all belong to the earlier attempt;
+    // the current attempt only records the result.
+    const adopted = store.findOpenCoAgentAttempts(runId);
+    expect(adopted).toEqual([]);
+    const events = coAgentEventTypes(store, runId);
+    expect(events).toEqual([
+      "co_agent_launch_requested",
+      "co_agent_launched",
+      "co_agent_launched",
+      "co_agent_report",
+      "co_agent_closed",
+    ]);
+    const reportEvent = (store.readRun(runId, { includeTrace: true })?.traceEvents ?? []).find(
+      (event) => event.type === "co_agent_report",
+    );
+    expect(reportEvent?.attemptId).toBe(attemptId);
   });
 
   it("settles reports that arrive after close instead of throwing", async () => {

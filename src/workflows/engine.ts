@@ -129,6 +129,8 @@ export class WorkflowEngine {
   private readonly onEvent?: WorkflowEngineOptions["onEvent"];
   private readonly onRunStarted?: WorkflowEngineOptions["onRunStarted"];
   private readonly coAgentRuntime: Omit<CoAgentRuntimeOptions, "store">;
+  /** Set once a co-agent node runs, so terminal cleanup never loads its transport. */
+  private coAgentUsed = false;
   private activeAbort: AbortController | null = null;
   private activeAttempt:
     | {
@@ -1207,6 +1209,7 @@ export class WorkflowEngine {
         throw new RunParkedError();
       }
       case "co-agent": {
+        this.coAgentUsed = true;
         // Loaded on demand for the unpublished `file:` transport dependency; a
         // missing module becomes a clear node error instead of a raw
         // ERR_MODULE_NOT_FOUND. Switch to a static import at release.
@@ -1554,6 +1557,9 @@ export class WorkflowEngine {
     delete state.currentSettingsScopeId;
     delete state.currentSettingsChangeNumber;
     delete state.currentSettingsHash;
+    // The co-agent inbox decision is part of the terminal record, so a failed
+    // purge or a retained worker that blocked it is never silent.
+    const coAgentInbox = await this.finalizeCoAgentInbox(runId);
     await this.persist(runId, state, {
       scope: "run",
       type: `run_${status}`,
@@ -1561,8 +1567,43 @@ export class WorkflowEngine {
         status,
         ...(fields.error !== undefined ? { error: fields.error } : {}),
         ...(fields.finalOutput !== undefined ? { finalOutput: fields.finalOutput } : {}),
+        ...(coAgentInbox === undefined ? {} : { coAgentInbox }),
       },
     });
+  }
+
+  /**
+   * Terminal-run co-agent cleanup: remove the run's participant inbox only when
+   * no worker can still report into it. Runs that never used a co-agent node
+   * never load the transport module, so a packed consumer without
+   * `@hacooke/pi-co-agent` keeps working. The result is returned for the
+   * terminal event: this method never throws, because the run is already
+   * terminal and a leftover mailbox must not fail it.
+   *
+   * The purge runs before the terminal event commits so its outcome is durable.
+   * A crash between the two leaves a non-terminal run whose inbox is recreated on
+   * the next attempt, and no retained worker is affected because a retained
+   * worker never purges.
+   */
+  private async finalizeCoAgentInbox(runId: string): Promise<JsonValue | undefined> {
+    if (!this.coAgentUsed) return undefined;
+    try {
+      const { finalizeCoAgentRun } = await loadCoAgentRuntime();
+      return (await finalizeCoAgentRun({
+        ...this.coAgentRuntime,
+        store: this.store,
+        runId,
+      })) as unknown as JsonValue;
+    } catch (error) {
+      // Cleanup is best effort, but the reason is recorded with the terminal
+      // event instead of being dropped.
+      return {
+        schema: "pi-workflows.co-agent-run-cleanup.v1",
+        purged: false,
+        retained: [],
+        error: errorMessage(error),
+      } as unknown as JsonValue;
+    }
   }
 }
 

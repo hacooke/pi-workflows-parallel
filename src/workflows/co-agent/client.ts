@@ -4,11 +4,13 @@ import {
   ensureCoAgentInbox,
   getCoAgentTerminal,
   getResolvedCoAgentConfig,
+  inboxKeyOf,
   initCoAgentApi,
   interruptCoAgent,
   listCoAgentChildren,
   listCoAgentTerminals,
   messageCoAgentTask,
+  purgeCoAgentInbox,
   receiveCoAgentMessages,
   resolveCoAgentStateRoot,
   spawnCoAgentTask,
@@ -72,6 +74,11 @@ export interface CoAgentClient {
   ensureInbox(key: string, meta?: AgentMeta): Promise<CoAgentResult<{ key: string }>>;
   receive(key: string): Promise<CoAgentResult<InboxMessage[]>>;
   ack(key: string, messageIds: string[]): Promise<CoAgentResult<void>>;
+  /**
+   * Remove a participant's whole inbox. Only safe once the owning run is
+   * terminal and no retained worker can still report into it.
+   */
+  purgeInbox(key: string): Promise<CoAgentResult<void>>;
   /** Inbox state root the store actually uses; forwarded to spawned children. */
   resolveStateRoot(): Promise<string>;
   /**
@@ -155,6 +162,7 @@ export function createCoAgentClient(options: CoAgentClientOptions = {}): CoAgent
     ensureInbox: (key, meta) => ensureCoAgentInbox(key, meta, ready()),
     receive: (key) => receiveCoAgentMessages(key, ready()),
     ack: (key, messageIds) => ackCoAgentMessages(key, messageIds, ready()),
+    purgeInbox: (key) => purgeCoAgentInbox(key, ready()),
     resolveStateRoot: () => {
       const apiOptions = ready();
       return resolveCoAgentStateRoot(apiOptions);
@@ -169,6 +177,18 @@ export function createCoAgentClient(options: CoAgentClientOptions = {}): CoAgent
 }
 
 let defaultClient: CoAgentClient | undefined;
+
+/**
+ * Durable inbox key a backend terminal reports under. pi-co-agent owns the
+ * rule (prefixed terminal name, otherwise `inbox-<address>`), so adopting a
+ * terminal uses its own derivation instead of guessing a key.
+ */
+export function coAgentInboxKeyOf(terminal: {
+  address: string;
+  name?: string | undefined;
+}): string {
+  return inboxKeyOf(terminal.address, terminal.name);
+}
 
 /**
  * Process-wide client for the workflow runner. Initialises pi-co-agent from

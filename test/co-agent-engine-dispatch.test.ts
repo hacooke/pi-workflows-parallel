@@ -1,4 +1,4 @@
-import type { CoAgentHandle, InboxStore, WaitSnapshot } from "@hacooke/pi-co-agent";
+import type { CoAgentHandle, InboxStore, TerminalInfo, WaitSnapshot } from "@hacooke/pi-co-agent";
 import { describe, expect, it } from "vitest";
 import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
 import { coAgentOrchestratorKey } from "../src/workflows/co-agent/naming.js";
@@ -28,7 +28,14 @@ async function scriptedClient(options: {
   cleanupDelayMs?: number;
 }) {
   const inbox: InboxStore = await createTestInboxStore("co-agent-engine-inbox");
-  const calls = { spawns: 0, interrupts: [] as string[], closes: [] as string[] };
+  const calls = {
+    spawns: 0,
+    interrupts: [] as string[],
+    closes: [] as string[],
+    purged: [] as string[],
+  };
+  // Backend truth for the run-end liveness probe: spawned workers stay live.
+  const terminals = new Map<string, TerminalInfo>();
   let waits = 0;
   let childKey = "";
   const send: Send = async (body, type) => {
@@ -44,6 +51,7 @@ async function scriptedClient(options: {
     spawn: async (params) => {
       calls.spawns += 1;
       childKey = `co-agent-${params.name}`.slice(0, 32);
+      terminals.set("be-1", { address: "be-1", name: childKey, state: "live" });
       return resultOk<CoAgentHandle>({
         backendId: "be-1",
         terminalName: childKey,
@@ -61,6 +69,7 @@ async function scriptedClient(options: {
     },
     close: async (backendId) => {
       calls.closes.push(backendId);
+      terminals.delete(backendId);
       await delay(options.cleanupDelayMs);
       return resultOk({ identity: { backendId, status: "killed" }, content: undefined });
     },
@@ -69,8 +78,13 @@ async function scriptedClient(options: {
       await delay(options.cleanupDelayMs);
       return resultOk(undefined);
     },
-    getTerminal: async () => resultErr("not used"),
-    list: async () => resultOk([]),
+    getTerminal: async (backendId) => {
+      const terminal = terminals.get(backendId);
+      return terminal === undefined
+        ? resultErr(`unknown terminal: ${backendId}`)
+        : resultOk(terminal);
+    },
+    list: async () => resultOk([...terminals.values()]),
     listChildren: async () => resultOk([]),
     ensureInbox: async (key) => {
       await inbox.ensureInbox(key);
@@ -79,6 +93,11 @@ async function scriptedClient(options: {
     receive: async (key) => resultOk(await inbox.drain(key)),
     ack: async (key, ids) => {
       await inbox.ack(key, ids);
+      return resultOk(undefined);
+    },
+    purgeInbox: async (key) => {
+      calls.purged.push(key);
+      await inbox.purge(key);
       return resultOk(undefined);
     },
     resolveStateRoot: async () => inbox.rootDir,
@@ -187,6 +206,17 @@ describe("WorkflowEngine co-agent dispatch", () => {
     expect(harness.calls.spawns).toBe(1);
     expect(harness.calls.interrupts).toHaveLength(1);
     expect(harness.calls.closes).toHaveLength(1);
+    // Terminal run with no retained worker: the run inbox is purged.
+    expect(harness.calls.purged).toEqual([coAgentOrchestratorKey(RUN_ID)]);
+    expect(store.findOpenCoAgentAttempts(RUN_ID)).toEqual([]);
+    // The decision is part of the terminal record, not a discarded return value.
+    const finished = (store.readRun(RUN_ID, { includeTrace: true })?.traceEvents ?? []).find(
+      (event) => event.type === "run_completed",
+    );
+    expect(finished?.payload).toMatchObject({
+      status: "completed",
+      coAgentInbox: { schema: "pi-workflows.co-agent-run-cleanup.v1", purged: true, retained: [] },
+    });
   });
 
   it("records a failed co-agent node as a node failure", async () => {
@@ -267,5 +297,58 @@ describe("WorkflowEngine co-agent cleanup", () => {
       .filter((event) => event.type.startsWith("co_agent_"))
       .map((event) => event.type);
     expect(events).toEqual(["co_agent_launch_requested", "co_agent_launched", "co_agent_closed"]);
+  });
+
+  it("keeps the run inbox and the row when a worker is retained", async () => {
+    const harness = await scriptedClient({
+      onWait: async (_wait, send) => {
+        await send(report("completed", "kept for inspection"), "report");
+        return idle();
+      },
+    });
+    const store = new WorkflowRunStore(
+      await makeStateDatabasePath("pi-workflows-co-agent-retained"),
+    );
+    const engine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    });
+    const workflow = defineWorkflow({
+      name: "co-agent-retained",
+      startAt: "review",
+      nodes: {
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "Review",
+          projectCwd: "/repo",
+          workerRetention: "always",
+        }),
+      },
+      edges: [],
+    });
+    // The dispatch harness sends reports to the module run key, so reuse it.
+    const runId = RUN_ID;
+
+    const result = await engine.run(workflow, {}, { runId });
+
+    expect(result.state.status).toBe("completed");
+    expect(harness.calls.closes).toEqual([]);
+    // A retained worker can still report, so its mailbox and row survive the
+    // terminal run; the operator decides when to clean up.
+    expect(harness.calls.purged).toEqual([]);
+    expect(store.findOpenCoAgentAttempts(runId).map((row) => row.nodeId)).toEqual(["review"]);
+    // A retained worker blocks the purge visibly: the terminal event names it.
+    const finished = (store.readRun(runId, { includeTrace: true })?.traceEvents ?? []).find(
+      (event) => event.type === "run_completed",
+    );
+    const cleanup = finished?.payload.coAgentInbox as
+      | { purged: boolean; retained: string[] }
+      | undefined;
+    expect(cleanup?.purged).toBe(false);
+    // "node:attempt:terminal:backend" names exactly which worker blocked it.
+    expect(cleanup?.retained).toEqual([
+      expect.stringMatching(/^review:[0-9a-f-]+:co-agent-[0-9a-f]{8}-review:be-1$/),
+    ]);
   });
 });

@@ -1,11 +1,10 @@
 /**
  * Co-agent primitives (HCO-67): the pi-co-agent client seam, worker naming,
- * report parsing, and per-run inbox orchestration, plus the node runtime loop
- * (HCO-74).
+ * report parsing, and per-run inbox orchestration; the node runtime loop
+ * (HCO-74); and restart recovery with retention cleanup (HCO-75).
  *
  * This layer owns only transport-facing primitives and the node runtime. The
- * child bridge lives in `src/extension/co-agent-bridge.ts`; adoption and
- * ambiguous-worker recovery are separate tickets.
+ * child bridge lives in `src/extension/co-agent-bridge.ts`.
  *
  * Dependency note: `package.json` pins `@hacooke/pi-co-agent` to the local
  * `file:../pi-co-agent` checkout because 0.2.0 is not published yet. Release

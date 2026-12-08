@@ -33,14 +33,23 @@ export type CoAgentSpawnNameInput = {
 };
 
 /**
+ * Deterministic attempt hash. It is the token recovery searches for when a
+ * launch row has no backend id, so it travels inside the spawn name and must
+ * never be recomputed from a different input.
+ */
+export function coAgentSpawnHash(input: CoAgentSpawnNameInput): string {
+  return createHash("sha256")
+    .update(`${input.runId}\u0000${input.nodeId}\u0000${input.attemptId}`)
+    .digest("hex")
+    .slice(0, CO_AGENT_NAME_HASH_LENGTH);
+}
+
+/**
  * Deterministic logical spawn name: an attempt hash plus a short readable slug
  * of the node id, sized for the backend prefix.
  */
 export function coAgentSpawnName(input: CoAgentSpawnNameInput): string {
-  const hash = createHash("sha256")
-    .update(`${input.runId}\u0000${input.nodeId}\u0000${input.attemptId}`)
-    .digest("hex")
-    .slice(0, CO_AGENT_NAME_HASH_LENGTH);
+  const hash = coAgentSpawnHash(input);
   const slugBudget = CO_AGENT_LOGICAL_NAME_MAX - hash.length - 1;
   const slug = slugBudget > 0 ? coAgentNameSlug(input.nodeId, slugBudget) : "";
   return slug === "" ? hash : `${hash}-${slug}`;

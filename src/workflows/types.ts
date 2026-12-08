@@ -465,7 +465,16 @@ export type CheckpointNodeDefinition = WorkflowNodeCommon & {
 /** Terminal worker retention after a co-agent node ends. */
 export type CoAgentWorkerRetention = "always" | "never" | "on-success" | "on-failure";
 
-/** How an ambiguous or dead co-agent worker is handled. */
+/**
+ * How a co-agent worker whose recorded identity provably no longer exists is
+ * handled: `idempotent` relaunches one worker under the same attempt, `manual`
+ * stops with a blocker.
+ *
+ * This policy never applies to ambiguity. Several terminals matching one attempt
+ * hash, or several open attempt rows for one node, always stop the node with an
+ * ambiguity blocker: selecting a candidate blindly could adopt the wrong worker,
+ * and a spawn beside unknown workers is not a clean retry.
+ */
 export type CoAgentRecovery = "manual" | "idempotent";
 
 /** What the runtime does when a live worker goes idle without a terminal report. */
@@ -666,7 +675,10 @@ export type CoAgentNodeDefinition = WorkflowNodeCommon & {
   maxReportReminders?: number;
   /** Worker retention after the node ends. Default `never`. */
   workerRetention?: CoAgentWorkerRetention;
-  /** Recovery policy for an ambiguous or dead worker. Default `manual`. */
+  /**
+   * Recovery policy for a worker whose identity is gone. Default `manual`.
+   * Ambiguous matches are never retried; see {@link CoAgentRecovery}.
+   */
   recovery?: CoAgentRecovery;
   /** Backend-specific spawn options, namespaced by backend kind. */
   backendOptions?: Record<string, unknown>;

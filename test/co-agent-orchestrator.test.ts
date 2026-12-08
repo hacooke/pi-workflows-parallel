@@ -78,6 +78,7 @@ function stubClient(overrides: Partial<CoAgentClient>): CoAgentClient {
     ensureInbox: unexpected,
     receive: unexpected,
     ack: unexpected,
+    purgeInbox: unexpected,
     resolveStateRoot: unexpected,
     resolveBackend: () => "herdr",
     ...overrides,

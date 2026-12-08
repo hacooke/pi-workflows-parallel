@@ -27,6 +27,8 @@ type ProbeResults = {
   complete?: Record<string, unknown>;
   adopted?: Record<string, unknown>;
   foundAfterLaunch?: Record<string, unknown> | null;
+  openAfterLaunch?: Array<{ attemptId?: string; launchStatus?: string }>;
+  openAfterClose?: Array<{ attemptId?: string; launchStatus?: string }>;
   report?: Record<string, unknown>;
   duplicateReport?: Record<string, unknown>;
   reminder?: Record<string, unknown>;
@@ -207,6 +209,7 @@ describe("co-agent runner protocol", () => {
       "store.recordCoAgentReportReminder",
       "store.closeCoAgentAttempt",
       "store.findCoAgentAttempt",
+      "store.findOpenCoAgentAttempts",
     ];
     for (const operation of operations) {
       expect(WORKFLOW_RUNNER_STORE_OPERATIONS).toContain(operation);
@@ -269,6 +272,8 @@ describe("co-agent runner protocol", () => {
         attemptId,
         launchStatus: "adopted",
       });
+      // The run-level open-attempt read travels the real protocol path.
+      expect(results.openAfterLaunch).toEqual([{ attemptId, launchStatus: "adopted" }]);
       expect(results.report).toEqual({
         accepted: true,
         report: {
@@ -300,6 +305,7 @@ describe("co-agent runner protocol", () => {
         report: { reportId: "report-1" },
       });
       expect(results.foundAfterClose).toBeUndefined();
+      expect(results.openAfterClose).toEqual([]);
       expect(results.staleRevision?.error).toMatch(/revision conflict/u);
       expect(results.engineError).toBeUndefined();
 

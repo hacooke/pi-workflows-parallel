@@ -142,6 +142,7 @@ export function createFailingClient(error = "co-agent transport unavailable"): C
     ensureInbox: fail,
     receive: fail,
     ack: fail,
+    purgeInbox: fail,
     resolveStateRoot: async () => {
       throw new Error(error);
     },
