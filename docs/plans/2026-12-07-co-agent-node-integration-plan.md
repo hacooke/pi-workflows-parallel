@@ -25,11 +25,9 @@ record.
 
 ### Deliberate deviations from the proposal
 
-- The engine still loads the co-agent runtime lazily. `package.json` pins
-  `@hacooke/pi-co-agent` to `file:../pi-co-agent` while 0.2.0 is unpublished,
-  so a static import would break packed consumers that never use a co-agent
-  node. Release switches the dependency to `^0.2.0`, makes the import static,
-  and deletes `load.ts`.
+- The engine imports the co-agent runtime statically from the published
+  `@hacooke/pi-co-agent` 0.2.0 dependency. The temporary `load.ts` shim was
+  removed when 0.2.0 was published.
 - `completion: "exit"` is not shipped. Completion remains report-only.
 - `role` is a durable progress/viewer label, not a prompt preamble. The worker
   prompt is exactly the node `prompt` output; inserting a role paragraph would

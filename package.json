@@ -73,7 +73,7 @@
   },
   "dependencies": {
     "@earendil-works/pi-server": ">=0.85.0",
-    "@hacooke/pi-co-agent": "file:../pi-co-agent",
+    "@hacooke/pi-co-agent": "0.2.0",
     "better-sqlite3": "^13.0.2",
     "jiti": "^2.7.0",
     "tsx": "^4.23.13"

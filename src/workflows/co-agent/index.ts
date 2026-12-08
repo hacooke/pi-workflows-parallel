@@ -6,13 +6,11 @@
  * This layer owns only transport-facing primitives and the node runtime. The
  * child bridge lives in `src/extension/co-agent-bridge.ts`.
  *
- * Dependency note: `package.json` pins `@hacooke/pi-co-agent` to the local
- * `file:../pi-co-agent` checkout because 0.2.0 is not published yet. Release
- * switches this dependency to the published `^0.2.0`; do not publish the file
- * link.
+ * Dependency note: `package.json` pins `@hacooke/pi-co-agent` to the published
+ * `0.2.0` package. The runtime is imported statically; the transport is a hard
+ * dependency of this package.
  */
 
-export { CoAgentRuntimeUnavailableError, loadCoAgentRuntime } from "./load.js";
 export {
   CO_AGENT_PROGRESS_KEY_PREFIX,
   CO_AGENT_WAIT_SLICE_MS,

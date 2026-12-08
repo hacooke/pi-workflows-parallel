@@ -2,8 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { canonicalJson, type JsonValue } from "../state/json.js";
 import { StaleResourceError } from "../state/mutation.js";
-import { loadCoAgentRuntime } from "./co-agent/load.js";
-import type { CoAgentRuntimeOptions } from "./co-agent/runtime.js";
+import {
+  finalizeCoAgentRun,
+  runCoAgentNode,
+  type CoAgentRuntimeOptions,
+} from "./co-agent/runtime.js";
 import {
   compileWorkflowDefinition,
   compositionMetadata,
@@ -1210,10 +1213,6 @@ export class WorkflowEngine {
       }
       case "co-agent": {
         this.coAgentUsed = true;
-        // Loaded on demand for the unpublished `file:` transport dependency; a
-        // missing module becomes a clear node error instead of a raw
-        // ERR_MODULE_NOT_FOUND. Switch to a static import at release.
-        const { runCoAgentNode } = await loadCoAgentRuntime();
         const output = await runCoAgentNode(
           node,
           context,
@@ -1588,7 +1587,6 @@ export class WorkflowEngine {
   private async finalizeCoAgentInbox(runId: string): Promise<JsonValue | undefined> {
     if (!this.coAgentUsed) return undefined;
     try {
-      const { finalizeCoAgentRun } = await loadCoAgentRuntime();
       return (await finalizeCoAgentRun({
         ...this.coAgentRuntime,
         store: this.store,

@@ -4,9 +4,8 @@
  * The workflow server owns SQLite and the run claim, and it never opens the
  * `pi-co-agent` state root, so the only process that may purge a finished run's
  * participant inbox is the operator's own client. This module loads the
- * co-agent client lazily for the same reason the runtime does: an installation
- * that cannot resolve the unpublished transport package must still be able to
- * list and close attempt rows.
+ * co-agent client lazily so CLI startup for unrelated commands does not import
+ * the transport unless a purge is actually requested.
  *
  * The purge is attempted only after the operator closed the last open row of a
  * terminal run. A retained worker is closed in its own terminal backend first,

@@ -38,16 +38,12 @@ not create a worktree; `projectCwd` must name an existing directory.
 
 ### Runtime dependency
 
-`package.json` currently pins `@hacooke/pi-co-agent` to the local
-`file:../pi-co-agent` checkout because `0.2.0`, the version this contract
-requires, is not published yet. The engine loads the co-agent runtime lazily, so
-installations that never use a co-agent node still load every other node type.
-A co-agent node in an installation that cannot resolve the package fails with a
-`CoAgentRuntimeUnavailableError` instead of a raw module-resolution error.
+`package.json` pins `@hacooke/pi-co-agent` to the published `0.2.0` package.
+The runtime is imported statically; the transport is a hard dependency of this
+package. A missing or incompatible installation fails at module load, before any
+workflow runs.
 
-At release the dependency switches to the published `^0.2.0`, and the runtime
-import becomes static. Do not publish a package that keeps the `file:` link.
-This is a packaging change only; the node contract in this document does not
+This is a packaging contract only; the node contract in this document does not
 change.
 
 ## Node contract

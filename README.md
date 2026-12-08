@@ -346,13 +346,9 @@ participant inbox through the co-agent API, and it prints `purged`, `skipped`,
 or `failed` with the reason. The workflow server never opens the transport state
 root. There is no operator adopt or retry command.
 
-Co-agent nodes require `@hacooke/pi-co-agent` 0.2.0. Until that version is
-published, the package pins the dependency to the local
-`file:../pi-co-agent` checkout, so a packed install cannot resolve it and a
-co-agent node fails with a clear runtime-unavailable error. Other node types do
-not load the co-agent runtime. At release the dependency switches to the
-published `^0.2.0`; the [co-agent reference](docs/CO_AGENT.md) records the
-contract and current limits.
+Co-agent nodes require `@hacooke/pi-co-agent` 0.2.0. The package pins that exact
+published version, and the runtime is imported statically. The
+[co-agent reference](docs/CO_AGENT.md) records the contract and current limits.
 
 Running steps can publish durable [workflow updates](docs/WORKFLOW_UPDATES.md),
 including progress counts and ETA data.

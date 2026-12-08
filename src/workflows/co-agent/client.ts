@@ -39,9 +39,8 @@ import {
  * temp directory through `ApiOpts`, so the whole transport is exercisable
  * without a real terminal.
  *
- * Release note: `package.json` pins `@hacooke/pi-co-agent` to the local
- * `file:../pi-co-agent` checkout only because 0.2.0 is unpublished. Switch that
- * spec to the published `^0.2.0` at release; never publish the file link.
+ * Release note: `package.json` pins `@hacooke/pi-co-agent` to the published
+ * `0.2.0` package. Keep this exact spec; do not reintroduce a local file link.
  */
 
 /** Options for one blocking wait slice. */
