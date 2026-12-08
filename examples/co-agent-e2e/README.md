@@ -127,13 +127,11 @@ default so the files also load on their own (see `config.ts`).
   JSON style. The invalid half of `report-contract` still fails: the field is
   missing after normalisation.
 - `cancel-timeout` waits up to 90 s for the attempt row to close after an
-  aborted node. `WorkflowEngine` gives an aborted co-agent dispatch only 2 s of
-  cleanup grace, while a real backend interrupt + close can take longer; the
-  runtime records the close after that grace, so the row is momentarily still
-  `launched`. If the caller closes the store inside that window the close record
-  is lost and the row stays open. The scenario waits for the durable row and
-  fails if it never closes; this is reported as a runtime cleanup race, not
-  hidden.
+  aborted node. `WorkflowEngine` gives an aborted co-agent dispatch up to 60 s
+  of cleanup grace; a real backend interrupt + close can take several seconds.
+  The scenario waits for the durable row and fails if it never closes. If the
+  grace expires, the engine records `co_agent_cleanup_incomplete` rather than
+  claiming a close that did not happen.
 - `missing-report` asks the worker to send a deliberately malformed report body
   through `message_co_agent_parent` and to never call `workflow_status`, because
   a worker that simply stays quiet may still send a valid final report and end
