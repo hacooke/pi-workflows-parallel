@@ -1,7 +1,7 @@
 ---
 name: co-agent-minimal
 description: Use when the user asks to delegate one bounded task to a single co-agent worker through pi-workflows, to test or demonstrate the co-agent node type, or to run the built-in co-agent-minimal workflow. Starts the workflow with one task string and completes on the worker's terminal report.
-compatibility: Requires pi-workflows with the co-agent node runtime (HCO-74) and a configured co-agent backend. The node contract and this workflow ship before that runtime, so a start currently fails with a clear runtime-not-available error.
+compatibility: Requires pi-workflows with the co-agent node runtime and a configured co-agent backend. The runtime dependency is currently a local file link until @hacooke/pi-co-agent 0.2.0 is published; a co-agent start fails clearly when the package cannot load.
 ---
 
 # Co-agent minimal
@@ -10,7 +10,7 @@ Start the built-in `co-agent-minimal` workflow to run exactly one co-agent worke
 
 This workflow is a minimal demonstration of the co-agent node type. Use it for bounded single-worker delegation, not multi-step engineering work.
 
-Release gate: the co-agent node runtime (HCO-74) does not ship yet. Until it lands, a start fails with `co-agent node and its runtime is not available yet`. Report that blocker to the user instead of retrying, inventing success, or claiming the delegation ran.
+If the co-agent runtime dependency cannot load, the start fails with a runtime-unavailable error. Report that blocker to the user instead of retrying, inventing success, or claiming the delegation ran.
 
 ## Start the workflow
 
@@ -40,19 +40,17 @@ Do not start a second `co-agent-minimal` run for the same task while one is acti
 
 ## How the run behaves
 
-These are the runtime behaviors after HCO-74 lands. Until then the first step fails with the runtime-not-available error above.
-
 - The workflow starts exactly one co-agent worker through the configured co-agent backend and waits for its terminal report. The workflow itself runs no backend command.
 - The worker starts in the workflow's project directory with the default worker tools: `read`, `write`, `edit`, and `bash`, plus `workflow_status`, `message_co_agent_parent`, and `drain_inbox`.
 - The worker is told to do the task completely, report progress with `workflow_status`, and finish with exactly one terminal report: `completed` with a message and optional structured data, or `failed` with the reason.
 - A `completed` report completes the node. The finish step returns the reported `message` and optional `data` as the run output with state `completed`.
 - A `failed` or `aborted` report fails the attempt and the worker is kept for inspection.
 - A worker that stops without a terminal report gets at most two bounded reminders while it is live, then the node fails with a clear missing-report error. Reminders respect an active turn and stop after cancellation or an accepted report.
-- The worker is removed after success and kept after failure. Restart the run explicitly when the user asks for a fresh attempt.
+- The worker is removed after success and kept after failure. Retained workers are inspected in the terminal backend; there is no operator close or adopt command yet. Restart the run explicitly when the user asks for a fresh attempt.
 
 ## Second example
 
-For an example that validates the worker's structured data, fails immediately on a missing report, and routes a failed worker to an explicit failure branch, start the non-discoverable built-in `co-agent-reviewed` by its exact ref. It is not discoverable on purpose: `workflow list` and name resolution skip it, no shipped workflow composes it, and its catalog entry plus revision exist to keep the reference example startable and diffable until the contract docs present it.
+For an example that validates the worker's structured data, fails immediately on a missing report, and routes a failed worker to an explicit failure branch, start the non-discoverable built-in `co-agent-reviewed` by its exact ref. It is not discoverable on purpose: `workflow list` and name resolution skip it, no shipped workflow composes it, and its catalog entry plus revision exist to keep the reference example startable and diffable. The exact ref and its rationale are documented here and in `docs/CO_AGENT.md`.
 
 ```json
 {

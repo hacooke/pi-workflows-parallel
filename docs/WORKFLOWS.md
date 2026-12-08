@@ -3,7 +3,8 @@
 This document is the authoring reference for pi-workflows definitions. It
 covers the file format, every node type, edge routing, the step contract the
 model sees, and how runs behave at runtime. For durable state, see
-[SQLITE_STATE.md](SQLITE_STATE.md).
+[SQLITE_STATE.md](SQLITE_STATE.md); for co-agent workers, see
+[CO_AGENT.md](CO_AGENT.md).
 
 ## Starting and resuming runs
 
@@ -37,7 +38,9 @@ Files are discovered by suffix (`.workflow.ts`, `.workflow.js`, `.workflow.mts`,
 3. Workflows built into Pi Workflows
 
 Pi Workflows includes built-in `plain-summary`, `autoplan`, `autodoc`,
-`autoimplement`, `plan-approval`, `sanity-check`, and `monitor` workflows. `autoplan` is the current name for the
+`autoimplement`, `plan-approval`, `sanity-check`, `monitor`,
+`co-agent-minimal`, and the non-discoverable `co-agent-reviewed` workflows.
+`autoplan` is the current name for the
 planning workflow that was first released as `autodevise`; the old command and
 export are not retained. A project or global file named `monitor.workflow.ts`
 replaces the built-in monitor. Each built-in has a stable reference such as
@@ -506,6 +509,49 @@ a missing case a compile-time error:
 decisionEdge({ from: "compare", choices, cases: { y: "implement", n: "reconcile" } });
 ```
 
+### co-agent
+
+A `co-agent` node runs a separate Pi worker in its own project directory and
+completes only on a terminal report from that worker. It is not an origin
+conversation step, and process exit or an idle terminal is not success. The
+worker reports through the child `workflow_status` tool over the `pi-co-agent`
+durable inbox; the workflow runtime never runs `hc`, `herdr`, `tmux`, or another
+backend command.
+
+```typescript
+import { coAgent, compute, defineWorkflow } from "@osolmaz/pi-workflows";
+
+export default defineWorkflow({
+  name: "fix-one-file",
+  startAt: "work",
+  nodes: {
+    work: coAgent({
+      role: "fixer",
+      prompt: ({ input }) => `Fix the reported defect: ${(input as { task: string }).task}`,
+      projectCwd: "/absolute/path/to/existing/worktree",
+      skills: ["sanity-check"],
+      allowedTools: ["read", "write", "edit", "bash"],
+      workerRetention: "on-failure",
+    }),
+    finish: compute({ run: ({ outputs }) => outputs.work }),
+  },
+  edges: [{ from: "work", to: "finish" }],
+});
+```
+
+The worker always receives `workflow_status`, `message_co_agent_parent`, and
+`drain_inbox` on top of `allowedTools`. `validate` checks a `completed` report's
+`data` before it becomes node output. `onMissingReport` defaults to `remind`
+with at most two reminders; `fail` stops immediately. `workerRetention`
+defaults to `never`, and `recovery` defaults to `manual`. The node never creates
+a worktree, and `projectCwd` must already exist.
+
+The current implementation has no operator command to adopt or close a worker,
+no remote worker target, and no exit-based completion. See
+[docs/CO_AGENT.md](CO_AGENT.md) for the node fields, report schema, completion
+and reminder rules, recovery and ambiguity behaviour, retention, durable state,
+viewer projection, and the HCO-80 operator limitation.
+
 ## Edges and routing
 
 Each node has at most one outgoing edge. A plain edge is unconditional:
@@ -847,6 +893,25 @@ and resume later by running that wait again from the beginning.
 
 A monitor uses the session's single active workflow slot. It does not provide
 cron syntax, calendar scheduling, OS notifications, or a background service.
+
+### Built-in co-agent examples
+
+The built-in `co-agent-minimal` workflow starts one worker on one task in the
+workflow's project directory, waits for a terminal report, and returns the
+reported state, message, and optional data. It passes no skill to the worker
+and uses the default worker tools plus the required comms tools. Start it with
+one `task` input.
+
+The built-in `co-agent-reviewed` workflow is a reference example, not an
+operator workflow. It is non-discoverable, so `workflow list` and ordinary name
+resolution skip it; start it by the exact ref `builtin:co-agent-reviewed`. It
+validates a findings array, uses `onMissingReport: "fail"`, grants only
+`read` and `bash`, and routes a failed or timed-out worker to an explicit
+failure node.
+
+Both examples require the co-agent node runtime and a configured co-agent
+backend. See [docs/CO_AGENT.md](CO_AGENT.md) for the contract and the current
+packaging and operator limits.
 
 ## Runner capacity
 

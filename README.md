@@ -42,7 +42,7 @@ The Pi package includes the extension and seven optional skills:
 - `autodoc` records an existing plan in canonical documentation.
 - `autoimplement` implements an existing plan and verifies the result.
 - `sanity-check` reviews whether a contribution is necessary, and whether it is focused and well supported.
-- `co-agent-minimal` starts the built-in co-agent workflow: one worker on one bounded task. It requires the co-agent node runtime; until that runtime ships, a start fails with a clear runtime-not-available error.
+- `co-agent-minimal` starts the built-in co-agent workflow: one worker on one bounded task. The worker runs in its own Pi process and project directory, and the workflow completes on its terminal report. Co-agent nodes require the `@hacooke/pi-co-agent` runtime; see the [co-agent reference](docs/CO_AGENT.md).
 
 Pi discovers these skills when it loads the package. Use `pi config` to disable
 the extension, all bundled skills, or one skill independently. The equivalent
@@ -310,9 +310,34 @@ TypeScript function. A `notify` node writes a durable message for the Pi
 session that started the run. An `action` or `shell` node must declare an
 `idempotentEffect(...)` or `manualEffect(...)` recovery contract before it can
 perform a side effect. A `checkpoint` node ends the run in a `waiting` state so
-a human can pick it up. On top of `agent`, the `decision` helper asks
+a human can pick it up. A `co-agent` node runs one separate Pi worker in its
+own project directory and completes on that worker's durable terminal report,
+not on process exit or an idle terminal. On top of `agent`, the `decision` helper asks
 the model to pick from a fixed set of choices and validates the answer, and
 `decisionEdge` routes on the result with compile-time case checking.
+
+You can delegate one bounded task to a worker through the built-in
+`co-agent-minimal` workflow:
+
+```text
+/workflow co-agent-minimal Inspect the build configuration and report which checks run on commit. Read-only; do not edit or commit.
+```
+
+Or ask Pi to use the `co-agent-minimal` skill. `co-agent-reviewed` is a
+non-discoverable reference example with structured validation and a failure
+branch; start it by the exact ref `builtin:co-agent-reviewed`. A worker reports
+progress and its final outcome through the `workflow_status` tool. Missing a
+final report fails the node after bounded reminders. Retained workers are left
+for manual inspection in the terminal backend; there is no operator close or
+adopt command yet.
+
+Co-agent nodes require `@hacooke/pi-co-agent` 0.2.0. Until that version is
+published, the package pins the dependency to the local
+`file:../pi-co-agent` checkout, so a packed install cannot resolve it and a
+co-agent node fails with a clear runtime-unavailable error. Other node types do
+not load the co-agent runtime. At release the dependency switches to the
+published `^0.2.0`; the [co-agent reference](docs/CO_AGENT.md) records the
+contract and current limits.
 
 Running steps can publish durable [workflow updates](docs/WORKFLOW_UPDATES.md),
 including progress counts and ETA data.
