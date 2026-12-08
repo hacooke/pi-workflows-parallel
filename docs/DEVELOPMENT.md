@@ -151,6 +151,43 @@ real Pi process while one request is pending and proves that the same request is
 not inserted twice. Nothing outside the temp directories is touched, and no
 real model is called.
 
+## Live E2E
+
+Three manual suites drive a real Pi runtime and a real model. Each one needs the built package, so
+run `npm run build` first. Each one needs an authenticated exact provider and model ID, never a
+default or a fallback. The two co-agent suites also need a configured live terminal backend
+(`herdr` by default).
+
+```bash
+npm run build
+npm run test:e2e:live            # installed package: server, widget, pause/resume, piw
+npm run test:e2e:live:co-agent   # co-agent node over the real terminal backend
+npm run test:e2e:live:multirun   # several interactive runs in one session
+```
+
+`test:e2e:live` keeps its deterministic `--runtime-only` phase and needs `--provider` and `--model`
+for the model phase; [WORKFLOWS.md](WORKFLOWS.md) documents its options. The co-agent suite takes an
+exact `--model PROVIDER/MODEL` and also `--scenario` and `--list-scenarios`. The multirun suite
+takes the same exact `--model` and is currently undocumented beyond its `--help`: it asserts that
+three co-agent runs of one session stay independent while one is paused, resumed, and another is
+cancelled.
+
+Every suite writes only inside one guarded temporary root. A successful run removes that root; a
+failure preserves it for diagnosis, and `--keep` preserves it after a pass.
+
+## Adding a built-in workflow
+
+Registering a built-in workflow touches these places in one change:
+
+1. `src/builtins/<id>.workflow.ts` — the definition.
+2. `src/builtins/catalog.ts` — the catalog entry with its revision, and `discoverable: false` when it
+   must be started only by the exact `builtin:` ref.
+3. `src/builtins/metadata.ts` — the static id and revision the extension reads. Nothing pins this
+   table to the catalog, so keep both in step by hand.
+4. `src/builtins/index.ts` — the public export.
+5. `skills/<id>/SKILL.md` — the start skill, following the built-in workflow skill style.
+6. `README.md` — the built-in list, and the `test/` list tests that assert discovery and revision.
+
 ## Publishing
 
 The npm package is `@hacooke/pi-workflows-parallel`. The crates.io package is

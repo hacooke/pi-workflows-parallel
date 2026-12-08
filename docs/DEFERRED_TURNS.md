@@ -50,10 +50,12 @@ input without copying changed settings, steps, approvals, or effects. Repeated
 commands adopt the same child. Stale revisions and unsettled effects are rejected.
 A later explicit user request can authorize fresh work after recovery stops.
 
-Queued [follow-ups](2026-08-25-workflow-follow-ups.md) wait for their source run's
-successful outcome, successful terminal-turn settlement, earlier follow-up
-settlement, and release of the session reservation. They stay attached to their
-original source rather than moving to a restart descendant. Cancellation or an
+Queued [follow-ups](2026-08-25-workflow-follow-ups.md) wait for their own run's
+successful outcome and successful terminal-turn settlement, and for earlier
+follow-ups in that same run to settle. They stay attached to their original
+source rather than moving to a restart descendant. Another active run in the
+same session does not block them; the session takes one model turn at a time,
+but its other runs neither hold nor reserve delivery. Cancellation or an
 interrupted handoff prevents automatic delivery.
 
 ## Durable state

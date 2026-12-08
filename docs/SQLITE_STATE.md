@@ -44,6 +44,12 @@ Credentials and raw secrets must not enter the database. Channel credential file
 
 The implementation does not create live run directories, artifact files, decision directories, project databases, resource manager databases, or channel databases.
 
+## Schema source
+
+`STATE_SCHEMA_SQL` in `src/state/schema.ts` is the only source of DDL. This document describes the tables in prose. It never carries a second copy of the statements, so a table or column change is one edit in that literal.
+
+`STATE_SCHEMA_DIGEST` is the SHA-256 of that literal. Any edit to it, including a comment inside the string, changes the digest, and an existing database then fails the startup check with the standard reset instruction. Treat a schema edit as a deliberate cutover rather than an incidental cleanup.
+
 ## Database settings
 
 Every writer enables:

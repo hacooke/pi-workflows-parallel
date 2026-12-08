@@ -16,8 +16,8 @@ Use the smallest applicable action:
 
 - `list` discovers available workflows. Use its offset for later pages.
 - `start` starts a discovered workflow name or workflow file path with structured input.
-- `status` reads the active run, or the named run when `runId` is supplied.
-- `pause`, `resume`, and `cancel` control the current active run.
+- `status` lists every run in the session, reads the current run, or reads the exact run named by `runId`.
+- `pause`, `resume`, and `cancel` control the current run, or the exact run named by `runId`.
 - `answer` completes the exact ordinary checkpoint request in the same run. It cannot complete an agent step or satisfy a protected `humanDecision()` gate.
 - `restart` creates fresh work when explicitly requested or when safe recovery is covered by existing user permission. Explicit user cancellation stops automatic recovery. Preserve accepted work and inspect uncertain side effects before deciding to restart; do not blindly repeat them. Supply the exact terminal `runId` and use the view's `runRevision` as `expectedRevision`, not its presentation `revision`. It does not copy old steps, settings changes, approvals, or effects.
 - `update` publishes a non-completing durable update for the active step attempt.

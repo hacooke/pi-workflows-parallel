@@ -440,11 +440,20 @@ A close also removes the run's participant inbox when the receipt says nothing
 blocks it any more — the run is terminal and no open row is left. The engine
 purges that inbox only at the run's terminal transition, and a retained row is
 only closable afterwards, so the operator close is the only path that can purge
-a finished run's leftover mailbox. The workflow server never opens the transport
-state root, so the purge runs in the operator's own client through the
-`pi-co-agent` API, and its outcome is part of the output: `purged`, `skipped`
-with the reason, or `failed` with the error. A skip never reads as a purge, and
-a purge never runs while another attempt could still report. `--json` prints one
+a finished run's leftover mailbox. Repeating `close` on the same row is the
+purge retry: the second call reports `alreadyClosed`, writes nothing to the row,
+and attempts the purge again.
+
+`close` does not stop the worker. It marks a durable row, so a worker that is
+still live keeps running and can recreate the participant inbox after a purge.
+When the receipt says the worker is still live, close it in its terminal backend
+first and then repeat the `close` command to purge the recreated mailbox.
+
+The workflow server never opens the transport state root, so the purge runs in
+the operator's own client through the `pi-co-agent` API, and its outcome is
+part of the output: `purged`, `skipped` with the reason, or `failed` with the
+error. A skip never reads as a purge, and a purge never runs while another
+attempt could still report. `--json` prints one
 `pi-workflows.co-agent-close-output.v1` object: `{ schema, receipt, purge }`.
 
 ### Exact safety limits
@@ -509,13 +518,18 @@ a purge never runs while another attempt could still report. `--json` prints one
 - The node never creates a worktree. Choose `projectCwd` explicitly.
 - There is no operator adopt or retry command. A recovery blocker retried the
   run, or a node with `recovery: "idempotent"`, is still the relaunch path.
-- An aborted co-agent node gets a bounded cleanup grace (2 s) from the engine
-  before the terminal run is persisted. A backend interrupt plus close that takes
-  longer finishes afterwards: the attempt row stays open in that window, and a
-  caller that closes the store before the late close lands loses the
-  `co_agent_closed` record and its run-inbox purge. The `cancel-timeout` E2E
-  scenario waits for the durable row instead of asserting on the window; see
-  [`examples/co-agent-e2e/README.md`](../examples/co-agent-e2e/README.md).
+- An aborted co-agent node gets a bounded cleanup grace,
+  `coAgentAbortCleanupGraceMs`, 60 seconds by default, because a real backend
+  needs seconds to interrupt and close. When it expires, the run still goes
+  terminal and a `co_agent_cleanup_incomplete` update records the grace and the
+  attempt; no close is recorded that did not happen. A backend interrupt plus
+  close that lands after the grace leaves the attempt row open in that window,
+  and a caller that closes the store before the late close arrives loses the
+  `co_agent_closed` record and its run-inbox purge. See
+  [Retention and cancellation](#retention-and-cancellation) for the full rule,
+  and the `cancel-timeout` scenario in
+  [`examples/co-agent-e2e/README.md`](../examples/co-agent-e2e/README.md), which
+  waits for the durable row instead of asserting on the window.
 
 ## Built-in examples and skill
 

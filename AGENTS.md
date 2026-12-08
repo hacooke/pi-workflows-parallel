@@ -14,6 +14,19 @@ an exact provider and model ID. Prefer `gpt-5.6-luna` through `openai` or `opena
 `deepseek/deepseek-v4-flash` through `openrouter`, when available. Do not use a more expensive model
 when a low-cost model can verify the same path.
 
+### Live E2E suites
+
+Three manual suites exist. All three need `npm run build` first, because each drives the built
+package rather than a source extension, and each needs an authenticated exact provider/model ID:
+
+- `npm run test:e2e:live` runs the installed package: server, widget, pause/resume, and `piw`.
+- `npm run test:e2e:live:co-agent` runs the co-agent node over the real terminal backend.
+- `npm run test:e2e:live:multirun` runs several interactive runs in one session over the real
+  terminal backend.
+
+The co-agent and multirun suites also need a configured live terminal backend (`herdr` by default).
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#live-e2e).
+
 Repository rules:
 
 - Use Conventional Commits for commit messages and PR titles.
@@ -26,7 +39,41 @@ Repository rules:
   actions. The required real-model live E2E is a separate manual validation run.
 - Do not add arbitrary limits to user-visible output. Add a limit only when a named external
   interface requires it. Document that requirement and keep the complete result available.
-- New engine features need unit tests and a section in `docs/WORKFLOWS.md`.
+- New engine features need unit tests and documentation: either a section in `docs/WORKFLOWS.md`, or a dedicated document linked from it when the feature has its own contract, storage, and failure modes.
+- Shared persisted vocabularies live in `src/state` as one exported list, one derived type, and one
+  guard function. A test pins every list member to the matching schema `CHECK` constraint, so a
+  vocabulary change reaches the DDL, the stores, and the viewers in one place.
+- A removed authoring field must be rejected, not ignored, and the error must name its replacement.
+- One Pi session may own several workflow runs. The session takes one model turn at a time; do not
+  reintroduce a single-run index, a single-run reader, or a claim that a session has one active run.
+- Release dependency versions come from the registry. Never let a local path dependency such as
+  `file:../pi-co-agent` reach a release or a published `package.json`.
+
+## Documentation routing
+
+Put a durable fact in the one document that owns it, and update every document the change touches in
+the same change:
+
+- A co-agent contract, state, or operator change updates `docs/CO_AGENT.md`,
+  `docs/SQLITE_STATE.md`, and `skills/co-agent-minimal/SKILL.md` together.
+- A feature with its own contract may use a dedicated document, linked from `docs/WORKFLOWS.md`.
+- Do not restate canonical details in two documents. Link to the owner instead.
+
+## Test integrity
+
+- A regression test must fail without its fix. Verify by reverting the production change in a scratch
+  copy and running the test there; keep the real tree read-only during that check.
+- A full `npm run check` can fail an unrelated test that has a 15-second timeout when the machine is
+  loaded. Rerun the failing file alone before diagnosing it. Do not change production code for a
+  load-only failure.
+- Co-agent tests use the scripted fake backend and a temporary `InboxStore`. Never spawn a real
+  terminal in an automated test.
+
+## Plans
+
+A document under `docs/plans/` is a decision record. When the work it describes has landed, set its
+`Status: implemented` and add an implementation record that names what changed and any deviation
+from the approved plan.
 
 ## Required recovery behavior
 
