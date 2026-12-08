@@ -319,10 +319,12 @@ export type WorkflowSessionView = {
   schema: typeof SESSION_VIEW_SCHEMA;
   sessionId: string;
   /**
-   * Every run this frame carries, newest active run first, with the current run
-   * and the retained terminal run included. A frame that carries fewer runs than
-   * the session holds still reports the complete active count in
-   * `activeRunCount`.
+   * Every active run this frame carries, newest first, plus the run each
+   * precedence step names and the retained terminal run. A run that already ended
+   * still travels here while its workflow message, interactive request, or open
+   * turn is current, because `currentRunId` must name one of these entries. A
+   * frame that carries fewer runs than the session holds still reports the
+   * complete active count in `activeRunCount`.
    */
   runs: WorkflowSessionRunView[];
   /**

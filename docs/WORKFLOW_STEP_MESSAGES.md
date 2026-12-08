@@ -47,7 +47,7 @@ The exact Pi content and custom display details remain in the content-addressed 
 
 `kind` determines the custom renderer, whether a model turn starts, and the server eligibility rule. The server does not store duplicate flags or message-to-message pointers for those facts.
 
-`order` is the acceptance order for one origin session. The server marks one pending item as next in the origin-session view. An earlier ineligible or cancelled item does not block unrelated eligible work.
+`order` is the acceptance order for one origin session. The server marks one pending item as next in the origin-session view. An earlier ineligible or cancelled item does not block unrelated eligible work. Because a Pi session can hold several runs at once, that order spans all of them: the one open model turn first, then the oldest eligible pending message. A terminal result or follow-up of one run waits only for messages that are older or more authoritative, never for another run to finish.
 
 A source lifecycle transaction can change `pending` to `cancelled`. Active-branch evidence changes `pending` or `cancelled` to `sent`; evidence wins because Pi already contains the entry. `sent` is terminal. A pending message can be new or uncertain after a process stopped, so the coordinator always checks the active branch before sending it.
 

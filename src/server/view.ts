@@ -11,6 +11,7 @@ import {
   SESSION_RUN_VIEW_SCHEMA,
   SESSION_VIEW_SCHEMA,
   sessionCurrentRunId,
+  type SessionRunPrecedenceFacts,
   type ClientInteractiveRequest,
   type WorkflowDisplay,
   type WorkflowDisplayStatus,
@@ -406,23 +407,52 @@ export class ServerViewStore {
     nodeCursor?: number,
   ): WorkflowSessionView {
     return this.state.readTransaction(() => {
-      const activeQueue = this.queue.findSessionReservationView(sessionId);
+      // Every active interactive run of the session, newest first. A session may
+      // hold several at once, and the frame carries all of them so a reader can
+      // switch between runs and resolve the current one without another lookup.
+      const activeQueue = this.queue.listSessionReservationViews(sessionId);
+      const activeRunIds = activeQueue.map((run) => run.runId);
+      const pendingRunCount = activeQueue.filter(
+        (run) => run.status === "queued" || run.status === "starting",
+      ).length;
+      // The retained terminal run is only the session's view while no run is
+      // active; a newer run supersedes it.
       const retainedRunId =
-        activeQueue === undefined ? this.retainedTerminalRunIdForView(sessionId) : undefined;
-      const runId = activeQueue?.runId ?? retainedRunId;
-      const runFacts = this.sessionRunFacts(sessionId);
+        activeQueue.length === 0 ? this.retainedTerminalRunIdForView(sessionId) : undefined;
       // Selection is one metadata read. The key must name the exact message,
       // because a status or entry change can land in the same millisecond as the
       // write that made it current, and then the aggregate facts stay equal. The
       // message alone identifies the selection, including a session that holds
       // no live or retained run.
       const selected = this.currentWorkflowMessageSummary(sessionId);
-      const version = [
-        runId ?? "-",
-        runId === undefined ? "-" : this.runVersion(runId),
-        [runFacts.activeRunCount, runFacts.pendingRunCount, runFacts.activeRunIds[0] ?? "-"].join(
-          ":",
+      const openTurn = this.workflowMessages.openTurnsForSession(sessionId)[0];
+      const interaction = this.currentInteraction(sessionId);
+      const precedence: SessionRunPrecedenceFacts = {
+        openTurnRunId: openTurn?.runId ?? null,
+        workflowMessageRunId: selected?.runId ?? null,
+        interactionRunId: interaction?.runId ?? null,
+        activeRunIds,
+        retainedRunId: retainedRunId ?? null,
+      };
+      // The frame carries every active run plus any run a precedence step names,
+      // so the winner is always one of the entries it carries. A message,
+      // interaction, or open turn can belong to a run that already finished, as a
+      // terminal or follow-up message does, and that run travels with it.
+      const carriedRunIds = [
+        ...new Set(
+          [
+            ...activeRunIds,
+            precedence.openTurnRunId,
+            precedence.workflowMessageRunId,
+            precedence.interactionRunId,
+            precedence.retainedRunId,
+          ].filter((runId): runId is string => runId !== null),
         ),
+      ];
+      const version = [
+        carriedRunIds.map((runId) => `${runId}:${this.runVersion(runId)}`).join(","),
+        activeRunIds.join(","),
+        `${activeRunIds.length}:${pendingRunCount}`,
         this.pendingSessionRevision(sessionId),
         this.sessionMessageRevision(sessionId),
         selected === undefined
@@ -430,6 +460,9 @@ export class ServerViewStore {
           : [selected.workflowMessageId, selected.status, selected.piSessionEntryId ?? "-"].join(
               ":",
             ),
+        interaction === null
+          ? "-"
+          : [interaction.requestId, interaction.revision, interaction.status].join(":"),
         this.openTurnRevision(sessionId),
         coordinator?.epoch ?? "-",
         coordinator?.active === true ? "active" : "idle",
@@ -443,39 +476,37 @@ export class ServerViewStore {
       }
       const message =
         selected === undefined ? undefined : this.workflowMessages.materialize(selected);
-      const openTurn = this.workflowMessages.openTurnsForSession(sessionId)[0];
-      const interaction = this.currentInteraction(sessionId);
-      const run = runId === undefined ? null : this.sessionRun(runId, nodeCursor);
-      // One frame carries one run for now: the run that owns the session
-      // reservation, or else the retained terminal run. That is also the run at
-      // the head of the documented precedence while a session holds one run, and
-      // the counts below already report how many other active runs it holds once
-      // the queue allows more than one. Widening `runs` to every active run, and
-      // resolving the precedence across them, is the multi-run projection change.
-      const runs = run === null ? [] : [run];
+      // The node window belongs to the run Pi shows, so only the current run
+      // follows the subscription's cursor. Every other entry keeps its default
+      // window and shrinks the frame the same way.
+      const tentativeCurrentRunId = sessionCurrentRunId(precedence, carriedRunIds);
+      const runs: WorkflowSessionRunView[] = [];
+      for (const runId of carriedRunIds) {
+        const projected = this.sessionRun(
+          runId,
+          runId === tentativeCurrentRunId ? nodeCursor : undefined,
+        );
+        if (projected !== null) runs.push(projected);
+      }
+      const currentRunId = sessionCurrentRunId(
+        precedence,
+        runs.map((entry) => entry.runId),
+      );
+      const run = runs.find((entry) => entry.runId === currentRunId) ?? null;
       const view: WorkflowSessionView = {
         schema: SESSION_VIEW_SCHEMA,
         sessionId,
         runs,
-        currentRunId: sessionCurrentRunId(
-          {
-            openTurnRunId: openTurn?.runId ?? null,
-            workflowMessageRunId: message?.runId ?? null,
-            interactionRunId: interaction?.runId ?? null,
-            activeRunIds: runFacts.activeRunIds,
-            retainedRunId: retainedRunId ?? null,
-          },
-          runs.map((entry) => entry.runId),
-        ),
-        activeRunCount: runFacts.activeRunCount,
-        pendingRunCount: runFacts.pendingRunCount,
+        currentRunId,
+        activeRunCount: activeRunIds.length,
+        pendingRunCount,
         run,
         interaction,
         workflowMessage:
           message === undefined
             ? null
             : this.sessionMessage(message, this.hasCancelledSource(message)),
-        openWorkflowTurn: openTurn === undefined ? null : openTurn,
+        openWorkflowTurn: openTurn ?? null,
         coordinatorEpoch: coordinator?.epoch ?? null,
         coordinatorActive: coordinator?.active ?? false,
         branchReportRequired: coordinator?.branchReportRequired ?? false,
@@ -485,42 +516,49 @@ export class ServerViewStore {
     });
   }
 
-  /**
-   * Indexed facts about the session's active runs: their ids newest first, how
-   * many there are, and how many have not started their first attempt yet. The
-   * counts reach the session view as facts of their own, so one frame that
-   * carries a single run still reports how many other runs the session holds.
-   */
-  private sessionRunFacts(sessionId: string): {
-    activeRunIds: string[];
-    activeRunCount: number;
-    pendingRunCount: number;
-  } {
-    const rows = this.state.connection
-      .prepare(
-        `SELECT b.run_id AS runId, q.status AS status
-         FROM run_queue q JOIN run_bindings b ON b.run_id = q.run_id
-         WHERE b.origin_session_id = ? AND b.execution_mode = 'interactive'
-           AND q.status NOT IN ('done', 'failed', 'cancelled')
-         ORDER BY q.created_at DESC, q.run_id DESC`,
-      )
-      .all(sessionId)
-      .filter(
-        (row): row is { runId: string; status: string } =>
-          isObjectRecord(row) && typeof row.runId === "string" && typeof row.status === "string",
-      );
-    return {
-      activeRunIds: rows.map((row) => row.runId),
-      activeRunCount: rows.length,
-      pendingRunCount: rows.filter((row) => row.status === "queued" || row.status === "starting")
-        .length,
-    };
-  }
-
   /** The one workflow message Pi must inspect, add, finish, or confirm next. */
   currentWorkflowMessage(sessionId: string): WorkflowMessage | undefined {
     const selected = this.currentWorkflowMessageSummary(sessionId);
     return selected === undefined ? undefined : this.workflowMessages.materialize(selected);
+  }
+
+  /**
+   * Whether one delivered message is still open for its own model turn.
+   *
+   * The rule is run-scoped, because a session can hold several runs and Pi can
+   * report a turn for a run whose message the session view no longer names as its
+   * one current message. A step stays open while its interaction waits and its run
+   * is not paused. A terminal or follow-up message stays open only until its first
+   * turn ends. A decision or notification never opens a turn.
+   */
+  canStartWorkflowTurn(message: WorkflowMessage): boolean {
+    if (message.status !== "sent") return false;
+    if (message.kind === "step") {
+      const request = this.state.connection
+        .prepare(
+          `SELECT i.status, r.paused, r.status AS runStatus FROM interactive_requests i
+           JOIN runs r ON r.run_id = i.run_id
+           WHERE i.request_id = ? AND i.run_id = ?`,
+        )
+        .get(message.sourceId, message.runId);
+      return (
+        isObjectRecord(request) &&
+        request.status === "pending" &&
+        request.paused === 0 &&
+        !isTerminalStatus(request.runStatus)
+      );
+    }
+    if (message.kind === "terminal") {
+      return (
+        message.content.triggerTurn &&
+        !recoveryStopped(this.state, message.workflowMessageId) &&
+        this.workflowMessages.latestTurnForMessage(message.workflowMessageId) === undefined
+      );
+    }
+    if (message.kind === "followUp") {
+      return this.workflowMessages.latestTurnForMessage(message.workflowMessageId) === undefined;
+    }
+    return false;
   }
 
   /**
@@ -631,26 +669,38 @@ export class ServerViewStore {
   }
 
   /**
-   * The count and state of the session runs. Eligibility also depends on whether a
-   * run is paused and whether its status is terminal, so the selection key covers
-   * those facts without reading any message.
+   * The identity and state of every session run. Eligibility depends on each run's
+   * own paused and terminal state, so the key names every run in stable order
+   * instead of an aggregate that two concurrent changes could leave equal.
    */
   private sessionRunsRevision(sessionId: string): string {
+    const rows = this.state.connection
+      .prepare(
+        `SELECT b.run_id AS runId, r.status AS status, r.paused AS paused
+         FROM run_bindings b JOIN runs r ON r.run_id = b.run_id
+         WHERE b.origin_session_id = ? ORDER BY b.run_id`,
+      )
+      .all(sessionId)
+      .filter(
+        (row): row is { runId: string; status: string; paused: number } =>
+          isObjectRecord(row) &&
+          typeof row.runId === "string" &&
+          typeof row.status === "string" &&
+          typeof row.paused === "number",
+      );
+    return rows.map((row) => `${row.runId}:${row.status}:${row.paused}`).join(",") || "-";
+  }
+
+  /** Whether the session holds any run that still acts. */
+  private hasActiveSessionRun(sessionId: string): boolean {
     const row = this.state.connection
       .prepare(
-        `SELECT count(*) AS runs,
-                coalesce(sum(CASE WHEN r.paused = 1 THEN 1 ELSE 0 END), 0) AS paused,
-                coalesce(sum(CASE WHEN r.status IN ('queued', 'running', 'waiting') THEN 1 ELSE 0 END), 0) AS live
-         FROM run_bindings b JOIN runs r ON r.run_id = b.run_id
-         WHERE b.origin_session_id = ?`,
+        `SELECT 1 AS present FROM run_bindings b JOIN runs r ON r.run_id = b.run_id
+         WHERE b.origin_session_id = ? AND b.execution_mode = 'interactive'
+           AND r.status NOT IN ('completed', 'failed', 'timed_out', 'cancelled') LIMIT 1`,
       )
       .get(sessionId);
-    return isObjectRecord(row) &&
-      typeof row.runs === "number" &&
-      typeof row.paused === "number" &&
-      typeof row.live === "number"
-      ? `${row.runs}:${row.paused}:${row.live}`
-      : "-";
+    return row !== undefined;
   }
 
   /** Walk the session message metadata for the one message Pi must act on. */
@@ -692,7 +742,10 @@ export class ServerViewStore {
       }
       return message;
     }
-    // A retained terminal message stays current until its delivery or first turn finishes.
+    // A retained terminal message stays current until its delivery or first turn
+    // finishes, and only while no run is active: a newer run supersedes the
+    // terminal view, and that run's own messages are the session's work.
+    if (this.hasActiveSessionRun(sessionId)) return undefined;
     const retainedRunId = retention()?.runId;
     if (retainedRunId !== undefined) {
       return this.workflowMessages.readSessionSummaryByRun(sessionId, retainedRunId, "terminal");
@@ -738,15 +791,30 @@ export class ServerViewStore {
     return this.openWorkflowMessage([message]) !== undefined;
   }
 
+  /**
+   * The one interactive request Pi must answer, oldest first across every run of
+   * the session. A request whose run already ended cannot be answered, so it never
+   * becomes current and never blocks another run's request. The model path answers
+   * by request ID, which still resolves against the exact stored request.
+   */
   private currentInteraction(sessionId: string): ClientInteractiveRequest | null {
-    const pending = this.serverState.listPendingInteractions(sessionId);
-    const first = pending[0];
-    if (first === undefined) return null;
-    return this.projectRecordField(
-      first.runId,
-      first,
-      "contract",
-    ) as unknown as ClientInteractiveRequest;
+    for (const candidate of this.serverState.listPendingInteractions(sessionId)) {
+      if (!this.runStillActs(candidate.runId)) continue;
+      return this.projectRecordField(
+        candidate.runId,
+        candidate,
+        "contract",
+      ) as unknown as ClientInteractiveRequest;
+    }
+    return null;
+  }
+
+  /** Whether one run is still nonterminal and can take an answer or a turn. */
+  private runStillActs(runId: string): boolean {
+    const row = this.state.connection
+      .prepare("SELECT status FROM runs WHERE run_id = ?")
+      .get(runId);
+    return isObjectRecord(row) && !isTerminalStatus(row.status);
   }
 
   private sessionMessage(
@@ -793,12 +861,20 @@ export class ServerViewStore {
   private openTurnRevision(sessionId: string): string {
     const row = this.state.connection
       .prepare(
-        `SELECT count(*) AS count, COALESCE(max(started_at), 0) AS startedAt
+        `SELECT count(*) AS count, COALESCE(max(started_at), 0) AS startedAt,
+                COALESCE(group_concat(workflow_turn_id), '') AS turnIds
          FROM workflow_turns WHERE target_session_id = ? AND state = 'started'`,
       )
       .get(sessionId);
-    if (!isObjectRecord(row)) throw new Error("Session turn revision is invalid");
-    return `${row.count}:${row.startedAt}`;
+    if (
+      !isObjectRecord(row) ||
+      typeof row.count !== "number" ||
+      typeof row.startedAt !== "number" ||
+      typeof row.turnIds !== "string"
+    ) {
+      throw new Error("Session turn revision is invalid");
+    }
+    return `${row.count}:${row.startedAt}:${row.turnIds}`;
   }
 
   /**
@@ -1433,23 +1509,26 @@ export class ServerViewStore {
     if (message.kind === "step" || message.kind === "decision") {
       const request = this.state.connection
         .prepare(
-          `SELECT i.status, r.paused FROM interactive_requests i
+          `SELECT i.status, r.paused, r.status AS runStatus FROM interactive_requests i
            JOIN runs r ON r.run_id = i.run_id
            WHERE i.request_id = ? AND i.run_id = ?`,
         )
         .get(message.sourceId, message.runId);
-      if (!isObjectRecord(request) || request.status !== "pending") return false;
+      if (
+        !isObjectRecord(request) ||
+        request.status !== "pending" ||
+        isTerminalStatus(request.runStatus)
+      ) {
+        return false;
+      }
       return message.kind === "decision" || request.paused === 0;
     }
     if (message.kind === "notification") return true;
     if (message.kind === "terminal") {
-      const reservation = this.state.connection
-        .prepare(
-          `SELECT 1 FROM run_bindings b JOIN runs r ON r.run_id = b.run_id
-         WHERE b.origin_session_id = ? AND r.run_id <> ? AND r.status IN ('queued', 'running', 'waiting') LIMIT 1`,
-        )
-        .get(message.targetSessionId, message.runId);
-      if (reservation !== undefined) return false;
+      // A run's terminal message depends on that run only. Another active run of
+      // the session must not hold it back: the session selects one message at a
+      // time, so terminal results and follow-ups queue behind each other instead
+      // of behind an unrelated run.
       const run = this.state.connection
         .prepare("SELECT status FROM runs WHERE run_id = ?")
         .get(message.runId);
@@ -1515,14 +1594,10 @@ export class ServerViewStore {
         return false;
       }
     }
-    const reservation = this.state.connection
-      .prepare(
-        `SELECT 1 AS present FROM run_bindings b JOIN runs r ON r.run_id = b.run_id
-         WHERE b.origin_session_id = ? AND r.run_id <> ?
-           AND r.status IN ('queued', 'running', 'waiting') LIMIT 1`,
-      )
-      .get(message.targetSessionId, message.runId);
-    return reservation === undefined;
+    // A follow-up is eligible on its own run's evidence. The session selects one
+    // message at a time, so two completed runs queue their follow-ups one after
+    // the other rather than waiting for every other run to finish.
+    return true;
   }
 
   private openWorkflowMessage(
@@ -1533,11 +1608,16 @@ export class ServerViewStore {
       if (message.kind === "step") {
         const request = this.state.connection
           .prepare(
-            `SELECT i.status, r.paused FROM interactive_requests i
+            `SELECT i.status, r.paused, r.status AS runStatus FROM interactive_requests i
              JOIN runs r ON r.run_id = i.run_id WHERE i.request_id = ?`,
           )
           .get(message.sourceId);
-        if (isObjectRecord(request) && request.status === "pending" && request.paused === 0) {
+        if (
+          isObjectRecord(request) &&
+          request.status === "pending" &&
+          request.paused === 0 &&
+          !isTerminalStatus(request.runStatus)
+        ) {
           return message;
         }
       } else if (

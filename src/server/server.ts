@@ -1468,14 +1468,13 @@ export class WorkflowServer {
         outcome = "adopted";
         return workflowTurnReceipt(turn.state === "started" ? "active" : "settled", turn);
       }
-      const session = this.views.session(report.targetSessionId, {
-        epoch: coordinator.epoch,
-        active: true,
-        branchReportRequired: false,
-      });
+      // A turn start is judged on the message's own run, never on which of the
+      // session's runs the view currently marks current: another run's message can
+      // become current between the delivery and the start report, and that must
+      // not close the delivered turn. One open turn per session still holds.
       if (
         this.queue.isWorkflowRunPaused(report.runId) ||
-        session.workflowMessage?.workflowMessageId !== report.workflowMessageId
+        !this.views.canStartWorkflowTurn(message)
       ) {
         outcome = "adopted";
         return workflowTurnReceipt("absent", null);
