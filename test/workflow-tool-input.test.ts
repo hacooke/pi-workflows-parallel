@@ -25,7 +25,9 @@ describe("workflow tool input", () => {
     { action: "status" },
     { action: "status", runId: "run-1" },
     { action: "pause" },
+    { action: "pause", runId: "run-1" },
     { action: "resume" },
+    { action: "resume", runId: "run-1" },
     { action: "cancel" },
     { action: "cancel", runId: "run-1" },
     { action: "answer", requestId: "request-1", input: { approved: true } },
@@ -53,7 +55,6 @@ describe("workflow tool input", () => {
     { action: "remove-follow-up" },
     { action: "update", requestId: "request-1" },
     { action: "submit", requestId: "request-1" },
-    { action: "pause", runId: "run-1" },
     { action: "list", workflow: "monitor" },
     {
       action: "update",

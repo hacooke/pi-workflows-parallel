@@ -14,7 +14,7 @@ const inputSchema = Type.Unknown({
 });
 const runIdSchema = Type.String({
   description:
-    "Run id; required for restart and optional for status, cancel, settings, and follow-ups",
+    "Run id; required for restart and optional for status, pause, resume, cancel, settings, and follow-ups",
 });
 const requestIdSchema = Type.String({
   minLength: 1,
@@ -87,8 +87,14 @@ export const WorkflowActionSchemas = {
     { action: Type.Literal("status"), runId: Type.Optional(runIdSchema) },
     noExtraProperties,
   ),
-  pause: Type.Object({ action: Type.Literal("pause") }, noExtraProperties),
-  resume: Type.Object({ action: Type.Literal("resume") }, noExtraProperties),
+  pause: Type.Object(
+    { action: Type.Literal("pause"), runId: Type.Optional(runIdSchema) },
+    noExtraProperties,
+  ),
+  resume: Type.Object(
+    { action: Type.Literal("resume"), runId: Type.Optional(runIdSchema) },
+    noExtraProperties,
+  ),
   cancel: Type.Object(
     { action: Type.Literal("cancel"), runId: Type.Optional(runIdSchema) },
     noExtraProperties,

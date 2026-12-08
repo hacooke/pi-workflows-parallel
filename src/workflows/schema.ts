@@ -457,6 +457,7 @@ const RESERVED_WORKFLOW_NAMES = new Set([
   "queue-follow-up",
   "remove-follow-up",
   "resume",
+  "select",
   "status",
 ]);
 

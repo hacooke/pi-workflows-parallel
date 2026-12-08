@@ -127,9 +127,16 @@ stops the active run; `/workflow cancel <run-id>` can also cancel a named stale
 run when no live owner holds it. A checkpoint waits until `/workflow answer
 <json-or-text>` supplies its input.
 
+One Pi session can own several runs. The widget shows the current run plus the
+active-run count, and `/workflow status` lists every run of the session with its
+state. `/workflow select <run-id>` chooses the run the widget shows, and
+`/workflow select` follows the current run again. `pause`, `resume`, `cancel`,
+and `status` accept a run id; without one they act on the selected or current
+run and say which run they used when the session holds more than one.
+
 Trailing text becomes `{ task: "..." }`, and `--input-json {"key": "value"}`
 passes arbitrary input. The names `answer`, `cancel`, `list`, `pause`, `resume`,
-and `status` are reserved and rejected as workflow names.
+`select`, and `status` are reserved and rejected as workflow names.
 
 A workflow can also expose [settings that change during a
 run](docs/2026-08-25-workflow-settings.md) and queue [normal follow-up work

@@ -561,6 +561,92 @@ function sessionSnapshotEvent(revision: number, payload: WorkflowSessionView): C
   };
 }
 
+/** Two runs in one Pi session: a running current run and a paused older one. */
+function multiRunSessionSnapshot(): WorkflowSessionView {
+  const at = "2026-09-11T00:00:00.000Z";
+  const runView = (
+    runId: string,
+    workflowName: string,
+    displayStatus: WorkflowDisplayStatus,
+    prefix: string,
+  ): WorkflowSessionRunView => ({
+    schema: "pi-workflows.session-run-view.v1",
+    runId,
+    revision: 1,
+    runRevision: 1,
+    display: { status: displayStatus, activity: null, controls: [], reason: null },
+    workflowName,
+    runTitle: null,
+    paused: displayStatus === "paused",
+    currentNode: displayStatus === "running" ? `${prefix}-work` : null,
+    waitingOn: null,
+    error: null,
+    nodes: [`${prefix}-start`, `${prefix}-work`].map((nodeId, index) => ({
+      nodeId,
+      nodeType: "compute",
+      actionExecution: null,
+      state: index === 0 ? "ok" : displayStatus === "running" ? "running" : "pending",
+      attempts: index === 0 ? 1 : 0,
+      settingsChangeNumber: null,
+      statusDetail: null,
+      startedAt: null,
+      durationMs: null,
+      error: null,
+      humanDecision: null,
+      summary: null,
+      coAgent: null,
+      assistantResponse: false,
+      outcome: index === 0 ? "ok" : null,
+    })),
+    nodeStart: 0,
+    nodeTotal: 2,
+    progressUpdates: [],
+    monitorEstimate: null,
+    monitorSchedule: null,
+    live: true,
+    possiblyInterrupted: false,
+    queue: {
+      runId,
+      workflowName,
+      workflowSourceRef: `builtin:${workflowName}`,
+      initialized: true,
+      definitionDigest: "digest",
+      status: displayStatus === "paused" ? "parked" : "running",
+      originSessionId: "session-one",
+      executionMode: "interactive",
+      parentRunId: null,
+      rootRunId: runId,
+      lineageKind: null,
+      restartNumber: 0,
+      parentRunRevision: null,
+      errorCode: null,
+      createdAt: at,
+      updatedAt: at,
+      startedAt: at,
+      finishedAt: null,
+    },
+  });
+  const runs = [
+    runView("run-a", "workflow-run-a", "running", "a"),
+    runView("run-b", "workflow-run-b", "paused", "b"),
+  ];
+  return {
+    schema: "pi-workflows.session-view.v1",
+    sessionId: "session-one",
+    runs,
+    currentRunId: "run-a",
+    activeRunCount: 2,
+    pendingRunCount: 0,
+    run: runs[0] ?? null,
+    interaction: null,
+    workflowMessage: null,
+    openWorkflowTurn: null,
+    coordinatorEpoch: "test-epoch",
+    coordinatorActive: true,
+    branchReportRequired: false,
+  };
+}
+
 describe("pi-workflows workflow server extension", () => {
   it("reports channel status through the workflow client", async () => {
     const { cwd } = await setupProject();
@@ -670,6 +756,77 @@ describe("pi-workflows workflow server extension", () => {
     }).render(80);
     expect(rendered.join("\n")).toContain("runReview");
     expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "view.page" }));
+
+    await fake.emit("session_shutdown");
+  }, 30_000);
+
+  it("lists, selects, and targets multiple session runs", async () => {
+    const { cwd } = await setupProject();
+    let listener: ((event: ClientEvent) => void) | undefined;
+    vi.spyOn(WorkflowClient.prototype, "ensureAvailable").mockResolvedValue({
+      schema: "pi-workflows.client.v1",
+      type: "hello",
+      connectionId: "multi-run-connection",
+      packageVersion: "test",
+    });
+    vi.spyOn(WorkflowClient.prototype, "watchSession").mockImplementation(
+      async (_sessionId, next) => {
+        listener = next;
+        return async () => {};
+      },
+    );
+    const request = vi.spyOn(WorkflowClient.prototype, "request").mockImplementation((options) => {
+      if (options.operation === "workflowMessage.reportBranch")
+        return Promise.resolve({ outcome: "accepted" } as never);
+      if (options.operation === "view.page") return new Promise<never>(() => {});
+      return Promise.reject(new Error(`Unexpected request: ${options.operation}`));
+    });
+    const durable = vi
+      .spyOn(WorkflowClient.prototype, "requestDurable")
+      .mockImplementation((options) => {
+        if (options.operation === "run.pause")
+          return Promise.resolve({ outcome: "accepted", receipt: null } as never);
+        return Promise.reject(new Error(`Unexpected durable request: ${options.operation}`));
+      });
+    const fake = makePi({ cwd });
+
+    await fake.emit("session_start");
+    await waitUntil(() => listener !== undefined, 5_000);
+    listener?.(sessionSnapshotEvent(1, multiRunSessionSnapshot()));
+    await waitUntil(() => fake.statuses.at(-1)?.includes("workflow-run-a") === true, 5_000);
+    expect(renderedWidget(fake)).toContain("2 runs");
+
+    // Status lists every run of the session instead of guessing one.
+    await fake.runCommand("status");
+    const statusMessage = fake.notifications.at(-1)?.message ?? "";
+    expect(statusMessage).toContain("run-a [running] at a-work (current)");
+    expect(statusMessage).toContain("run-b [paused]");
+
+    // Pause targets the current run and warns that the session holds several.
+    await fake.runCommand("pause");
+    expect(durable).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "run.pause", runId: "run-a" }),
+    );
+    expect(fake.notifications.at(-1)?.level).toBe("warning");
+    expect(fake.notifications.at(-1)?.message).toContain("This session holds 2 active runs.");
+
+    // A named run targets exactly that run without the ambiguity warning.
+    await fake.runCommand("pause run-b");
+    expect(durable).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "run.pause", runId: "run-b" }),
+    );
+    expect(fake.notifications.at(-1)?.level).toBe("info");
+    expect(fake.notifications.at(-1)?.message).toContain("Workflow run-b pause request accepted.");
+
+    // A selected run drives the widget until the selection is cleared.
+    await fake.runCommand("select run-b");
+    await waitUntil(() => fake.statuses.at(-1)?.includes("workflow-run-b") === true, 5_000);
+    expect(renderedWidget(fake)).toContain("b-work");
+    expect(renderedWidget(fake)).not.toContain("a-work");
+
+    await fake.runCommand("select");
+    await waitUntil(() => fake.statuses.at(-1)?.includes("workflow-run-a") === true, 5_000);
+    expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "run.status" }));
 
     await fake.emit("session_shutdown");
   }, 30_000);

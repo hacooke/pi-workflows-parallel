@@ -641,8 +641,8 @@ The model sees one `workflow` tool. Its `action` field supports:
 
 - `list` for discovered workflow names and sources;
 - `start` with a workflow name or path and structured input;
-- `status` for the active run or a supplied run ID;
-- `pause` and `resume` for the active session run;
+- `status` for every run of the session or a supplied run ID;
+- `pause` and `resume` for the selected or current run, or a supplied run ID;
 - `cancel` for the active run or a supplied run ID;
 - `answer` with an exact checkpoint `requestId` and input;
 - `update` with an exact agent `requestId` and a non-completing update;
@@ -673,8 +673,8 @@ The extension remembers the window the user scrolled to, so a
 subscription it has to arm again after a connection loss returns that window
 instead of the default one. `Shift+Up` and
 `Shift+Down` scroll the widget by default; see
-[Widget scroll shortcuts](#widget-scroll-shortcuts) to remap or remove them. A
-sent step message is open only while its
+[Widget scroll shortcuts](#widget-scroll-shortcuts) to remap or remove them.
+A sent step message is open only while its
 interaction is pending and its run is not paused. Because public `agent_start`
 has no message payload, any model turn that starts in that state is workflow
 work. If Escape ends that turn with Pi's public `aborted` stop reason, one
@@ -682,6 +682,25 @@ turn-end report atomically sets the run pause and cancels the interaction's
 pending step messages. A turn that starts while the run is paused does not bind
 to the workflow. The paused run does not accept updates, submissions, or
 decision answers until `resume`.
+
+### Several runs in one Pi session
+
+One Pi session can own several runs. The session view carries the runs it
+knows plus the run the server marks current, and the extension shows one run at
+a time: the current run, or the run the user selected. A session that carries
+more than one run adds the active-run count to the widget header and one compact
+selector line listing each run and its state; a single run keeps the previous
+layout. `/workflow status` lists every run of the session with its state, pause
+fact, and waiting node, and `/workflow select <run-id>` chooses the run the
+widget shows. `/workflow select` follows the current run again. `pause`,
+`resume`, `cancel`, and `status` accept a run id; without one they act on the
+selected or current run, and a command that names no run while the session
+carries several says which run it used so the user can target another one. A
+selection survives snapshot refreshes and is dropped only when the frame no
+longer carries that run, which then falls back to the run the server marks
+current. Message cards and terminal messages still arrive one at a time: the
+server names one current workflow message per session, and the extension
+delivers only that message, never one run's message for another run.
 
 `status` reports the durable queue projection. A server command succeeds only
 after its transaction commits. The protocol stores request fingerprints and
