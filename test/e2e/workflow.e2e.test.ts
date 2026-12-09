@@ -132,6 +132,36 @@ export default defineWorkflow({
 });
 `;
 
+/**
+ * Three compute-only workflows of one session. Each run blocks inside its own
+ * compute node until its gate file appears, so all three stay active at once and
+ * a test can open one gate at a time to show they finish independently.
+ */
+const MULTIRUN_GATED_NAMES = ["multirun-gated-a", "multirun-gated-b", "multirun-gated-c"];
+
+function multirunGatedWorkflow(name: string): string {
+  return `import { existsSync } from "node:fs";
+import { compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
+
+export default defineWorkflow({
+  name: "${name}",
+  startAt: "wait",
+  nodes: {
+    wait: compute({
+      run: async ({ input, signal }) => {
+        while (!existsSync(input.gate)) {
+          signal.throwIfAborted();
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        return { gate: input.gate, task: input.task };
+      },
+    }),
+  },
+  edges: [],
+});
+`;
+}
+
 const MODEL_RESUME_WORKFLOW = `import { agent, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 export default defineWorkflow({
@@ -414,6 +444,33 @@ function customEntriesForRun(
   );
 }
 
+/**
+ * The details of every `workflow` status tool result the extension returned in
+ * this session. A session that carries several runs answers with the whole
+ * session view, so the count and every carried run stay readable here.
+ */
+async function readWorkflowStatusDetails(pi: RpcHandle): Promise<Array<Record<string, unknown>>> {
+  const entries = await readRpcEntries(pi);
+  return entries.flatMap((entry) => {
+    const message = entry.type === "message" ? entry.message : undefined;
+    if (!isRecord(message) || message.role !== "toolResult" || message.toolName !== "workflow") {
+      return [];
+    }
+    const details = message.details;
+    return isRecord(details) && details.action === "status" ? [details] : [];
+  });
+}
+
+/** Durable state of one run, read through its store instead of a server view. */
+function readRunState(databasePath: string, runId: string): WorkflowRunState | null {
+  const store = new WorkflowRunStore(databasePath, { readOnly: true });
+  try {
+    return store.readRun(runId)?.state ?? null;
+  } finally {
+    store.close();
+  }
+}
+
 async function waitForRequestEntry(pi: RpcHandle, requestId: string): Promise<void> {
   await waitForCondition(
     async () => requestEntryKeys(await readRpcEntries(pi), requestId).length > 0,
@@ -515,7 +572,7 @@ describe.sequential("out-of-process workflow server end to end", () => {
 
   beforeAll(async () => {
     mock = await startMockOpenAiServer(
-      ({ messages, lastRole }) => {
+      ({ messages, lastRole, lastUserText }) => {
         const contract = latestStepContract(messages);
         if (
           JSON.stringify(messages.at(-1)?.content).includes(
@@ -568,6 +625,9 @@ describe.sequential("out-of-process workflow server end to end", () => {
         }
         if (JSON.stringify(messages.at(-1)?.content).includes("RESUME_WORKFLOW_FROM_MODEL_TURN")) {
           return { kind: "tool", toolName: "workflow", args: { action: "resume" } };
+        }
+        if (lastUserText.includes("MULTIRUN_SESSION_VIEW_TEST")) {
+          return { kind: "tool", toolName: "workflow", args: { action: "status" } };
         }
         if (contract === null) return { kind: "text", text: "No workflow step is pending." };
         if (contract.workflow === "autoimplement") {
@@ -757,6 +817,12 @@ describe.sequential("out-of-process workflow server end to end", () => {
       path.join(projectDir, ".pi", "workflows", "multi-step-widget-e2e.workflow.ts"),
       MULTI_STEP_WIDGET_WORKFLOW,
     );
+    for (const name of MULTIRUN_GATED_NAMES) {
+      await fs.writeFile(
+        path.join(projectDir, ".pi", "workflows", `${name}.workflow.ts`),
+        multirunGatedWorkflow(name),
+      );
+    }
     await fs.writeFile(
       path.join(projectDir, ".pi", "resource-managers", "server-e2e.resource-manager.ts"),
       RESOURCE_MANAGER,
@@ -1581,4 +1647,110 @@ describe.sequential("out-of-process workflow server end to end", () => {
     expect(stdout).toContain("present");
     expect(stdout).toContain("✓ completed");
   }, 30_000);
+
+  it("keeps three workflow runs of one session active and finishing independently", async () => {
+    await waitForPiIdle(pi);
+    const gatePath = (name: string): string => path.join(projectDir, `${name}.gate`);
+
+    // One Pi session, three normal workflow starts. Each run blocks in its own
+    // compute node, so nothing but the session's own concurrency decides whether
+    // all three are active at the same time.
+    for (const name of MULTIRUN_GATED_NAMES) {
+      pi.send({
+        id: `multirun-start-${name}`,
+        type: "prompt",
+        message: `/workflow ${name} --input-json ${JSON.stringify({ gate: gatePath(name), task: name })}`,
+      });
+    }
+    const started: string[] = [];
+    for (const name of MULTIRUN_GATED_NAMES) {
+      const run = await waitForRun(
+        databasePath,
+        name,
+        (state) => state.status === "running",
+        () => rpcDiagnostic(pi),
+        60_000,
+      );
+      started.push(run.runId);
+    }
+    // Three distinct runs are running now. A single-run session cannot reach this
+    // point: the second or third start would never become running.
+    expect(started).toHaveLength(3);
+    expect(new Set(started).size).toBe(3);
+    for (const runId of started) expect(readRunState(databasePath, runId)?.status).toBe("running");
+
+    // The session view the extension hands to the model carries all three runs.
+    const statusesBefore = (await readWorkflowStatusDetails(pi)).length;
+    pi.send({ id: "multirun-session-view", type: "prompt", message: "MULTIRUN_SESSION_VIEW_TEST" });
+    let sessionStatus: Record<string, unknown> | undefined;
+    await waitForCondition(
+      async () => {
+        const found = (await readWorkflowStatusDetails(pi)).slice(statusesBefore).at(-1);
+        sessionStatus = found;
+        return found !== undefined;
+      },
+      () => rpcDiagnostic(pi),
+      30_000,
+    );
+    if (sessionStatus === undefined) throw new Error("Session view status result disappeared");
+    const status = sessionStatus;
+    expect(status.activeRunCount).toBe(3);
+    const carried = Array.isArray(status.runs) ? status.runs.filter(isRecord) : [];
+    const carriedIds = carried.flatMap((run) => (typeof run.runId === "string" ? [run.runId] : []));
+    for (const runId of started) expect(carriedIds).toContain(runId);
+    expect(carriedIds.filter((runId) => started.includes(runId))).toHaveLength(3);
+    expect(
+      carried
+        .filter((run) => typeof run.runId === "string" && started.includes(run.runId))
+        .every((run) => run.status === "running" || run.status === "waiting"),
+    ).toBe(true);
+
+    // The human command path reports the same three runs of one session.
+    const notifyStart = pi.stdoutLines.length;
+    pi.send({ id: "multirun-status-command", type: "prompt", message: "/workflow status" });
+    await waitForCondition(
+      () =>
+        pi.stdoutLines.slice(notifyStart).some((line) => line.includes("3 runs in this session")),
+      () => rpcDiagnostic(pi),
+      30_000,
+    );
+    const sessionLine = pi.stdoutLines
+      .slice(notifyStart)
+      .find((line) => line.includes("3 runs in this session"));
+    for (const runId of started) expect(sessionLine).toContain(runId);
+
+    // Open one gate at a time: every run finishes on its own gate only.
+    for (const [index, name] of MULTIRUN_GATED_NAMES.entries()) {
+      const runId = started[index];
+      if (runId === undefined) throw new Error(`Missing run for ${name}`);
+      await fs.writeFile(gatePath(name), "open\n");
+      const completed = await waitForRun(
+        databasePath,
+        name,
+        (state) => state.status === "completed",
+        () => rpcDiagnostic(pi),
+        60_000,
+      );
+      expect(completed.runId).toBe(runId);
+      expect(completed.state.finalOutput).toEqual({ gate: gatePath(name), task: name });
+      // Later gates are still closed, so their runs must still be running.
+      for (const later of MULTIRUN_GATED_NAMES.slice(index + 1)) {
+        const laterRunId = started[MULTIRUN_GATED_NAMES.indexOf(later)];
+        if (laterRunId === undefined) throw new Error(`Missing run for ${later}`);
+        const state = readRunState(databasePath, laterRunId);
+        expect(state?.status).toBe("running");
+        expect(state?.steps.every((step) => step.nodeId !== "wait" || step.outcome !== "ok")).toBe(
+          true,
+        );
+      }
+    }
+
+    // All three started, stayed active together, and completed independently.
+    for (const runId of started) {
+      const state = readRunState(databasePath, runId);
+      expect(state?.status).toBe("completed");
+      expect(state?.steps.filter((step) => step.nodeId === "wait")).toHaveLength(1);
+    }
+    await waitForPiIdle(pi);
+  }, 180_000);
 });
