@@ -26,6 +26,16 @@ import probeWorkflow from "./co-agent-probe.workflow.js";
  * server. A `.go` handshake file in the same location lets the test act between probe steps.
  */
 
+/**
+ * The server stops this runner as soon as it answers a lost-claim request, and the stop can reach
+ * the process before the response reaches the pending store call. Node's default SIGTERM action
+ * would end the probe without its claim-loss evidence, so the probe keeps the signal from the
+ * default action and records the outcome it is already waiting for.
+ */
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.on(signal, () => undefined);
+}
+
 type ProbeMode = "lifecycle" | "claim-loss" | "cross-run";
 
 type ProbeResults = {

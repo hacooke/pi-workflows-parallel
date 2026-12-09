@@ -899,6 +899,8 @@ Serial mode still uses two child sessions, and parallel mode still uses five. Re
 
 The CLI, JSON or RPC stream, temporary prompt file, standard-output cap, subprocess fallback, shared child runtime, and blanket child-extension ban are not retained. See [the Sanity Check plan](plans/2026-08-21-sanity-check-plan.md) for the selected implementation and test boundaries.
 
+The child runner imports `pi-agent-group` lazily when the review or verification action starts, so the builtin catalog and every workflow that does not spawn child sessions load in an installed package that has no physical copy of the Pi host packages. When that import fails, the action reports which host packages are missing instead of an unresolved module error.
+
 ### Built-in monitor
 
 The built-in `monitor` workflow turns a plain request to finish and monitor an

@@ -12,12 +12,14 @@ import {
   includeWorkflow,
   manualEffect,
 } from "../workflows/definition.js";
+import { errorMessage } from "../workflows/errors.js";
 import { extractJsonValue } from "../workflows/json.js";
 import type { WorkflowActionContext, WorkflowProgressStatus } from "../workflows/types.js";
-import {
-  runPiAgentGroup,
-  type PiAgentLifecycleEvent,
-  type PiAgentRequest,
+import type {
+  PiAgentGroupOptions,
+  PiAgentLifecycleEvent,
+  PiAgentRequest,
+  PiAgentResult,
 } from "./pi-agent-group.js";
 import plainSummaryWorkflow, { type PlainSummaryInput } from "./plain-summary.workflow.js";
 
@@ -370,6 +372,28 @@ export function buildSanityCheckSummaryInput(
     maxSentences: 5,
     format: "mixed",
   };
+}
+
+/**
+ * Pi host packages are peer dependencies, so an installed Pi package may have no
+ * physical copy of them. Importing `pi-agent-group` lazily keeps this workflow
+ * definition loadable without them: the builtin catalog and every workflow that
+ * does not spawn Pi agents must load before any host package is available.
+ */
+async function runPiAgentGroup(
+  requests: PiAgentRequest[],
+  options: PiAgentGroupOptions,
+): Promise<PiAgentResult[]> {
+  let module: typeof import("./pi-agent-group.js");
+  try {
+    module = await import("./pi-agent-group.js");
+  } catch (error) {
+    throw new Error(
+      `Sanity Check cannot start Pi agents because the Pi host packages are unavailable (${errorMessage(error)}). Run the workflow from a Pi runtime that supplies @earendil-works/pi-ai and @earendil-works/pi-coding-agent.`,
+      { cause: error },
+    );
+  }
+  return await module.runPiAgentGroup(requests, options);
 }
 
 async function runReviews(context: WorkflowActionContext): Promise<SanityCheckReview[]> {

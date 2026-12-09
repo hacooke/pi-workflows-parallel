@@ -75,6 +75,16 @@ local protocol and uses the public session branch only to adopt the exact
 visible entry for a durable interaction request. Tests can still use scripted
 executors through the Pi-agnostic engine API.
 
+Pi supplies `@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`,
+`@earendil-works/pi-tui`, and `typebox` only to the extension it loads in
+process, so they stay `peerDependencies`. A managed npm or git install
+suppresses peer installation, and the resolver and runner children are plain
+Node processes without that mapping. Every module reachable from
+`src/builtins/catalog.ts` therefore loads in an installed package with none of
+those packages present: a builtin that needs one imports it lazily at the action
+that uses it, never at module scope. `test/builtin-catalog-managed-install.test.ts`
+loads the built catalog and resolves a builtin with all host packages denied.
+
 `src/viewer/session-reducer.ts` and `tui/src/session.rs` implement the same
 sequence-ordered fold. Shared fixtures in `fixtures/session-events/` pin their
 output. Seeking uses viewer-only checkpoints every 256 events and an in-memory
