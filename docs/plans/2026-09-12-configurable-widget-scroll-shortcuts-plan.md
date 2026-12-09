@@ -11,7 +11,7 @@ status: approved
 
 Let a user who installs both `@hacooke/pi-workflows-parallel` and `pi-background-tasks` keep, move, or turn off the workflow widget scroll shortcuts through one documented mechanism, without patching `node_modules`. Keep today's defaults when no configuration exists. Register no shortcut for a direction that fails validation, instead of silently falling back. Show the effective keys in the widget hint. Cover the default, remapped, disabled, and invalid paths with tests, and document the mechanism and the conflict.
 
-Tracked as `hacooke/pi-workflows#90`.
+Tracked as `hacooke/pi-workflows-parallel#90`.
 
 ## Observed failure
 
@@ -94,7 +94,7 @@ Only `/home/onur/repos/pi-workflows`. The change may edit the extension source, 
 - Do not add arbitrary limits to user-visible output.
 - Automated tests must not call a real model and must not write outside temp directories. Every test that loads the extension stubs `PI_WORKFLOWS_CONFIG_DIR` to a temp directory through the existing `makeTempDir` helper.
 - Respect the dependency boundaries in `slophammer.yml`. `src/workflows` never imports pi or the other layers, and `src/extension` and `src/viewer` may import `src/workflows` and never each other.
-- Use Conventional Commits for commit messages and the pull request title, and cite `hacooke/pi-workflows#90` in the pull request body. Add no coding-agent branding.
+- Use Conventional Commits for commit messages and the pull request title, and cite `hacooke/pi-workflows-parallel#90` in the pull request body. Add no coding-agent branding.
 
 ## Verification
 

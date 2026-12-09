@@ -197,7 +197,7 @@ in sync so one GitHub Release can publish both artifacts.
 Trusted publishing uses separate GitHub environments and workflows. Neither
 workflow stores a long-lived registry token:
 
-- npm: repository `hacooke/pi-workflows`, workflow
+- npm: repository `hacooke/pi-workflows-parallel`, workflow
   `.github/workflows/publish.yml`, environment `npm`;
 - crates.io: repository owner `osolmaz`, repository `pi-workflows`, workflow
   `publish-crate.yml`, environment `crates-io`.

@@ -65,7 +65,7 @@ jobs:
               --retry-all-errors \
               --output /tmp/crates-io-version.json \
               --write-out '%{http_code}' \
-              --user-agent 'pi-workflows-release-workflow (https://github.com/hacooke/pi-workflows)' \
+              --user-agent 'pi-workflows-release-workflow (https://github.com/hacooke/pi-workflows-parallel)' \
               "https://crates.io/api/v1/crates/${package_name}/${version}"
           )"
           case "$registry_status" in
@@ -107,7 +107,7 @@ jobs:
                 --show-error \
                 --output /tmp/crates-io-version.json \
                 --write-out '%{http_code}' \
-                --user-agent 'pi-workflows-release-workflow (https://github.com/hacooke/pi-workflows)' \
+                --user-agent 'pi-workflows-release-workflow (https://github.com/hacooke/pi-workflows-parallel)' \
                 "https://crates.io/api/v1/crates/pi-workflows/${version}"
             )"
             if [[ "$status" == "200" ]]; then

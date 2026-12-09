@@ -5,14 +5,14 @@
   "keywords": [
     "pi-package"
   ],
-  "homepage": "https://github.com/hacooke/pi-workflows#readme",
+  "homepage": "https://github.com/hacooke/pi-workflows-parallel#readme",
   "bugs": {
-    "url": "https://github.com/hacooke/pi-workflows/issues"
+    "url": "https://github.com/hacooke/pi-workflows-parallel/issues"
   },
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hacooke/pi-workflows.git"
+    "url": "git+https://github.com/hacooke/pi-workflows-parallel.git"
   },
   "bin": {
     "pi-workflows": "dist/viewer/cli.js"

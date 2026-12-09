@@ -29,7 +29,7 @@ pi install npm:@hacooke/pi-workflows-parallel
 You can also install directly from GitHub:
 
 ```bash
-pi install git:github.com/hacooke/pi-workflows
+pi install git:github.com/hacooke/pi-workflows-parallel
 ```
 
 Or try the npm package without installing it:
