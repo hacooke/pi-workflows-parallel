@@ -38,7 +38,7 @@ not create a worktree; `projectCwd` must name an existing directory.
 
 ### Runtime dependency
 
-`package.json` pins `@hacooke/pi-co-agent` to the published `0.2.0` package.
+`package.json` pins `@hacooke/pi-co-agent` to the published `0.3.0` package.
 The runtime is imported statically; the transport is a hard dependency of this
 package. A missing or incompatible installation fails at module load, before any
 workflow runs.

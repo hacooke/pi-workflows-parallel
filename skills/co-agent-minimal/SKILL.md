@@ -1,7 +1,7 @@
 ---
 name: co-agent-minimal
 description: Use when the user asks to delegate one bounded task to a single co-agent worker through pi-workflows, to test or demonstrate the co-agent node type, or to run the built-in co-agent-minimal workflow. Starts the workflow with one task string and completes on the worker's terminal report.
-compatibility: Requires pi-workflows with the co-agent node runtime and a configured co-agent backend. The runtime dependency is currently a local file link until @hacooke/pi-co-agent 0.2.0 is published; a co-agent start fails clearly when the package cannot load.
+compatibility: Requires pi-workflows with the co-agent node runtime and a configured co-agent backend. The runtime dependency is published as @hacooke/pi-co-agent 0.3.0; a co-agent start fails clearly when the package cannot load.
 ---
 
 # Co-agent minimal

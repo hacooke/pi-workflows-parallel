@@ -359,7 +359,7 @@ participant inbox through the co-agent API, and it prints `purged`, `skipped`,
 or `failed` with the reason. The workflow server never opens the transport state
 root. There is no operator adopt or retry command.
 
-Co-agent nodes require `@hacooke/pi-co-agent` 0.2.0. The package pins that exact
+Co-agent nodes require `@hacooke/pi-co-agent` 0.3.0. The package pins that exact
 published version, and the runtime is imported statically. The
 [co-agent reference](docs/CO_AGENT.md) records the contract and current limits.
 
