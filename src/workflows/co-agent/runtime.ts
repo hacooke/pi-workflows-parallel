@@ -37,6 +37,7 @@ import {
   resolveCoAgentEnvironmentExtensions,
   resolveCoAgentExtensions,
 } from "./extensions.js";
+import { assertUsableCoAgentModel } from "./model.js";
 import { coAgentOrchestratorKey, coAgentSpawnName } from "./naming.js";
 import {
   CoAgentOrchestrator,
@@ -516,6 +517,26 @@ async function resolveProjectCwd(
 }
 
 /**
+ * Exact worker model for one attempt, resolved before the launch intent.
+ *
+ * A `model` resolver sees the normal node context, like `prompt`, and runs once
+ * per attempt. Its value is not trusted: definition-time validation only ever
+ * sees a static string, and a worker started on a mistyped model bills and
+ * attributes the work to the wrong place. Nothing is pinned durably, so a retry
+ * or a resumed attempt derives the model again from live run state.
+ */
+async function resolveWorkerModel(
+  node: CoAgentNodeDefinition,
+  context: WorkflowNodeContext,
+  nodeId: string,
+): Promise<string | undefined> {
+  const authored = node.model;
+  const resolved = typeof authored === "function" ? await authored(context) : authored;
+  assertUsableCoAgentModel(resolved, nodeId);
+  return resolved;
+}
+
+/**
  * Exact `extensions` list for one worker, computed before the launch intent.
  *
  * Order: the workflow bridge, then the environment allowlist, then the node's
@@ -554,6 +575,9 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   // recorded, so a throw or an abort here cannot leave an orphaned `launching`
   // row that blocks the node.
   const projectCwd = await resolveProjectCwd(node, context, nodeId);
+  // The model is resolved here too: a bad value must fail before any launch
+  // row or spawn, and an omitted one stays omitted.
+  const model = await resolveWorkerModel(node, context, nodeId);
   // Skills are filesystem paths relative to the resolved worker directory. A
   // missing or unusable path fails here, before any launch row or spawn.
   const skills = resolveCoAgentSkills(node, projectCwd, nodeId);
@@ -615,6 +639,7 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
         orchestratorKey: init.orchestratorKey,
         prompt,
         projectCwd,
+        model,
         skills,
         extensions,
         stateRoot,
@@ -1328,6 +1353,11 @@ type SpawnParamsOptions = {
   prompt: string;
   /** Resolved and validated worker directory for this attempt. */
   projectCwd: string;
+  /**
+   * Resolved and validated worker model, or `undefined` when the node passes
+   * none and the worker keeps its own default.
+   */
+  model: string | undefined;
   /** Resolved absolute skill paths, validated before the launch intent. */
   skills: string[];
   /**
@@ -1357,6 +1387,7 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     orchestratorKey,
     prompt,
     projectCwd,
+    model,
     skills,
     extensions,
     stateRoot,
@@ -1392,7 +1423,7 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
       // rejects that node before any launch.
       ...coAgentReportSchemaEnv(node),
     },
-    ...(node.model === undefined ? {} : { model: node.model }),
+    ...(model === undefined ? {} : { model }),
     ...(node.thinking === undefined ? {} : { thinking: node.thinking }),
     ...(node.backendOptions === undefined ? {} : { backendOptions: node.backendOptions }),
   };

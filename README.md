@@ -275,7 +275,10 @@ verification or a change request repairs the same working tree within a bounded
 number of rounds. V1 is local-only: it never creates a worktree or branch, and it
 never pushes, opens a pull request, merges, releases, or deploys. A local commit
 happens only when `authority.commit` is true and a person accepted the change;
-the unattended mode rejects commit authority.
+the unattended mode rejects commit authority. An optional `model` input
+(`"<provider>/<model-id>"`) pins all four workers to one exact identity; when it
+is omitted, each worker resolves its own default and the result records
+`workerModel: null`.
 Separate concurrent builds need separate project directories. See
 [docs/WORKFLOWS.md](docs/WORKFLOWS.md#built-in-build) and the `build` skill.
 

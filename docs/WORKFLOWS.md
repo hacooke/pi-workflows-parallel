@@ -807,6 +807,13 @@ does not appear in the definition snapshot, which records
 resolved directory must already exist. See
 [the co-agent reference](CO_AGENT.md#dynamic-worker-directory-projectcwd).
 
+`model` accepts the same kind of resolver, so one run input can pin every worker
+the run starts. It runs in the same pre-launch step, is re-validated as one exact
+`provider/model` identity, and an `undefined` result passes no model at all. A
+resolver does not appear in the definition snapshot, which records
+`modelDynamic: true` instead. See
+[the co-agent reference](CO_AGENT.md#worker-model-model).
+
 A parked run resumes its interrupted co-agent node as a fresh attempt once that
 attempt's row was closed without a report, and adopts the worker or replays the
 accepted report when the row still owns one.
@@ -1166,6 +1173,18 @@ declared budget, shared by the plan gate's replan rounds and by each of the
 verification and review loops, so a gate that keeps asking for more work
 completes with a report instead of the step budget.
 `nodeTimeoutMinutes` is an integer from 1 through 480 and defaults to 30.
+`model` is optional and pins every worker of the run — planner, implementer,
+tester, and reviewer — to one exact `"<provider>/<model-id>"` identity, applied
+through one resolver so the four nodes cannot disagree. Omit it and each worker
+resolves its own default, exactly as before: in a child process that default is
+the first entry of `settings.enabledModels`, so a run with a free-tier probe
+model first in that list fails on that model's rate limit instead of the model
+the operator selected in the parent session. Omitting the field is therefore the
+right choice only when the worker default is already the intended model; send
+the exact identity whenever the user named one. An empty value, a value with
+whitespace, or anything that is not exactly one `provider/model` pair is
+rejected at start with a message naming the expected shape, because a near miss
+would silently become the fallback model again.
 Unknown input fields are rejected.
 
 `approvalMode` is `"human"` (default) or `"none"`. `"human"` keeps both
@@ -1244,12 +1263,19 @@ The graph:
 9. Every worker directory is a `projectCwd` resolver with the normal node
    context shape. The definition snapshot records `projectCwdDynamic` instead of
    a guessed path, and every attempt re-derives and re-validates the directory.
+   Every worker model comes from one resolver over the run input as well, so all
+   four nodes carry the run's `model` when it supplied one and none of them can
+   drift to a hardcoded identity.
 
 The accepted result uses `schema: "pi-workflows.build-report.v1"`,
 `status: "accepted"`, `approvalMode: "human"`, `accepted: true`, and
 `acceptedBy: "human"`, and carries the task, project directory, base branch,
-scope, authority, validated plan, implementation, verification, review, both
-human decisions, the commit outcome, and per-step round counts. The unaccepted
+scope, authority, `workerModel`, validated plan, implementation, verification,
+review, both human decisions, the commit outcome, and per-step round counts.
+`workerModel` is the model the run requested for its workers: the input value
+when it supplied one, and `null` when it did not, which means each worker
+resolved its own default. It is required in all four results so a reader can
+always tell which model produced the evidence they are reading. The unaccepted
 result uses the same schema with `status: "unaccepted"`, `approvalMode: "none"`, a `note` that
 states the independent reviewing agent approved the change and no person accepted it,
 `accepted: false`, `acceptedBy: null`, the same reviewed evidence, a commit

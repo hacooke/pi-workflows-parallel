@@ -691,8 +691,14 @@ export type CoAgentNodeDefinition = WorkflowNodeCommon & {
   projectCwd: string | ((context: WorkflowNodeContext) => MaybePromise<string>);
   /** Exact worker tool allowlist; defaults to `DEFAULT_CO_AGENT_ALLOWED_TOOLS`. */
   allowedTools?: string[];
-  /** Exact provider/model identity for the worker. */
-  model?: string;
+  /**
+   * Exact `provider/model` identity for the worker: a static string, or a
+   * resolver evaluated once per attempt with the normal node context, so one run
+   * input can pin every worker it starts. The resolved value is re-validated
+   * before any launch intent is recorded, and `undefined` means no model is
+   * passed, so the worker keeps its own default.
+   */
+  model?: string | ((context: WorkflowNodeContext) => MaybePromise<string | undefined>);
   /** Worker reasoning effort. */
   thinking?: CoAgentThinking;
   /** Optional validator for the accepted report's structured data. */
@@ -1013,7 +1019,13 @@ export type WorkflowNodeSnapshot = {
    * allowlist are computed at spawn time and are not part of this snapshot.
    */
   extensions?: string[];
+  /** Co-agent authored worker model; a resolver value stays live-only. */
   model?: string;
+  /**
+   * True when `model` is a resolver. The snapshot then omits the value, so a
+   * durable record never stores a model that only a run input can choose.
+   */
+  modelDynamic?: boolean;
   thinking?: AgentThinkingLevel;
   workerRetention?: CoAgentWorkerRetention;
   recovery?: CoAgentRecovery;

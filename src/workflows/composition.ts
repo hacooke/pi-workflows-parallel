@@ -625,6 +625,9 @@ function wrapNode(
         ...(node.allowedTools === undefined ? {} : { allowedTools: [...node.allowedTools] }),
       };
       const projectCwd = node.projectCwd;
+      // A resolver is projected exactly like `projectCwd`: it sees the included
+      // workflow's own input, outputs, and settings, not the parent scope.
+      const model = node.model;
       return {
         ...coAgentCommon,
         nodeType: "co-agent",
@@ -638,7 +641,14 @@ function wrapNode(
         prompt: (context: WorkflowNodeContext) => node.prompt(project(context)),
         ...(node.skills === undefined ? {} : { skills: [...node.skills] }),
         ...(node.extensions === undefined ? {} : { extensions: [...node.extensions] }),
-        ...(node.model === undefined ? {} : { model: node.model }),
+        ...(model === undefined
+          ? {}
+          : {
+              model:
+                typeof model === "function"
+                  ? (context: WorkflowNodeContext) => model(project(context))
+                  : model,
+            }),
         ...(node.thinking === undefined ? {} : { thinking: node.thinking }),
         ...(node.validate !== undefined
           ? {
