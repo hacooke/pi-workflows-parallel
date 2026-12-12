@@ -8,9 +8,11 @@
  * the transport unless a purge is actually requested.
  *
  * The purge is attempted only after the operator closed the last open row of a
- * terminal run. A retained worker is closed in its own terminal backend first,
- * and a closed row is the operator's statement that it will not report again, so
- * removing the mailbox cannot lose a result the run would still accept.
+ * terminal run. Terminal-run cleanup normally settles every row itself; this
+ * path exists for a row whose worker could not be closed there. Such a worker is
+ * closed in its own terminal backend first, and a closed row is the operator's
+ * statement that it will not report again, so removing the mailbox cannot lose a
+ * result the run would still accept.
  */
 import type { CoAgentInboxPurgeOutcome } from "../state/co-agent.js";
 import { errorMessage } from "../workflows/errors.js";

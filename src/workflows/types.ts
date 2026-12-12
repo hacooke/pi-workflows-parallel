@@ -715,7 +715,12 @@ export type CoAgentNodeDefinition = WorkflowNodeCommon & {
    * terminal report fails the node immediately, with the missing-report error.
    */
   maxReportReminders?: number;
-  /** Worker retention after the node ends. Default `never`. */
+  /**
+   * Worker retention while the run is active. Default `never`. The node closes
+   * the worker when the node ends, unless this value keeps it for inspection for
+   * the rest of the run. It never keeps a worker past the run: terminal-run
+   * cleanup closes every worker the run owns.
+   */
   workerRetention?: CoAgentWorkerRetention;
   /**
    * Recovery policy for a worker whose identity is gone. Default `manual`.

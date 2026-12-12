@@ -97,7 +97,7 @@ const worker = coAgent({
 | `statusDetail`       | no       | none                            | Common short label shown while the node runs.                                                                                                                                                                                                                                                  |
 | `onMissingReport`    | no       | `remind`                        | `remind` nudges a live idle worker; `fail` fails immediately when the worker stops without a terminal report.                                                                                                                                                                                  |
 | `maxReportReminders` | no       | `2`                             | Bounded reminder count for `remind`. Integer `0`–`2`. `0` fails immediately with the missing-report error. Rejected when `onMissingReport` is `fail`.                                                                                                                                          |
-| `workerRetention`    | no       | `never`                         | `never`, `always`, `on-success`, or `on-failure`. Decides whether the worker is closed after the terminal outcome.                                                                                                                                                                             |
+| `workerRetention`    | no       | `never`                         | `never`, `always`, `on-success`, or `on-failure`. Decides whether the node closes the worker when the node ends while the run is still active. It never keeps a worker past the run: terminal-run cleanup closes every worker the run owns.                                                    |
 | `recovery`           | no       | `manual`                        | `manual` stops when a recorded worker provably vanished. `idempotent` allows one clean relaunch under the same attempt when that attempt's own worker vanished.                                                                                                                                |
 | `backendOptions`     | no       | none                            | Plain-JSON, backend-specific spawn options. Keys must be non-empty; the object is cloned into a composed definition. The workflow never interprets these values.                                                                                                                               |
 
@@ -451,10 +451,12 @@ each message carries the child's own inbox key as `taskId`.
 
 The runner creates the inbox before spawning, so a worker's first report cannot
 race mailbox creation. The key is kept across resume, adoption, and attempt
-changes. It is purged only when the run is terminal and no retained worker can
-still report: by the engine at the terminal transition, or by the operator
-command after it closes the last open attempt row, as described under
-[retention](#retention-and-cancellation) and
+changes. It is purged only when the run is terminal and no worker of that run can
+still report: normally by the engine at the terminal transition, after it closes
+every worker it owns. The operator command purges it after it closes the last
+open attempt row of a run that ended before its workers could be settled, as
+described under
+[terminal-run worker cleanup](#terminal-run-worker-cleanup) and
 [the operator command](#operator-command-for-retained-and-ambiguous-attempts).
 
 ### Drain, commit, ack
@@ -621,15 +623,26 @@ duplicate launch.
 - `idempotent`: when the current attempt's own worker provably vanished, the
   row is marked `ambiguous` and then one clean relaunch is recorded under the
   same attempt and deterministic name. When an earlier attempt's worker
-  vanished, that dead row is marked and closed, and the current attempt spawns
-  its own worker.
+  provably vanished, that dead row is marked and closed, and the current
+  attempt spawns its own worker.
+- Proven gone means both listing scopes answered with no candidate, or the
+  recorded terminal reports `finished`/`killed`. Only a proven absence may close
+  a row. Every unproven answer keeps its row open, so terminal-run cleanup can
+  retry the close and no row can hide a possibly live worker (HCO-155):
+  - a typed `getTerminal` error (`the backend does not know …`) is answered the
+    same way as before — `manual` stops, `idempotent` relaunches through an
+    ambiguous row — but nothing closes the row. An earlier attempt's row stays
+    open while the current attempt spawns, so cleanup settles it later;
+  - a state such as `starting` or `restarting` is an explicit answer that the
+    worker may exist. Nothing is adopted, relaunched, or closed, under either
+    policy; the blocker says so.
 - Automatic recovery never retries ambiguity. Several matching terminals or
   several open rows keep their evidence open and produce a blocker. An
-  unreadable backend response marks the row `ambiguous` and closes it, so it
-  cannot block a later attempt forever; no worker is adopted or killed in either
-  case. The explicit operator `adopt` or `retry` command is the only way out:
-  adopt binds the one worker the operator proved live, and retry settles the row
-  only after both scopes prove no worker is live or unknown.
+  unreadable backend listing marks the row `ambiguous` and leaves it open; no
+  worker is adopted or killed in either case. The explicit operator `adopt` or
+  `retry` command is the only way out: adopt binds the one worker the operator
+  proved live, and retry settles the row only after both scopes prove no worker
+  is live or unknown.
 - A blocker names the run, node, attempt, stored terminal name, backend id when
   known, launch status, accepted-report state, and last observed state.
 - No recovery path kills a running worker. The recorded worker is left for
@@ -640,26 +653,43 @@ touch another runner's worker or row.
 
 ## Retention and cancellation
 
-`workerRetention` applies to every terminal outcome, including an adopted
-worker:
+No co-agent worker outlives its workflow run. A run that reaches `completed`,
+`failed`, `timed_out`, or `cancelled` owns every worker it launched, whatever
+its nodes asked for.
 
-| Value        | Worker after `completed` | After `failed`, `aborted`, `timed_out`, or `cancelled` |
-| ------------ | ------------------------ | ------------------------------------------------------ |
-| `never`      | closed                   | closed                                                 |
-| `always`     | kept                     | kept                                                   |
-| `on-success` | kept                     | closed                                                 |
-| `on-failure` | closed                   | kept                                                   |
+`workerRetention` is a within-run decision only. It applies to every terminal
+node outcome, including an adopted worker, and decides what the node keeps while
+the run continues:
+
+| Value        | Worker when the node ends `completed` | When the node ends `failed`, `aborted`, `timed_out`, or `cancelled` |
+| ------------ | ------------------------------------- | ------------------------------------------------------------------- |
+| `never`      | closed by the node                    | closed by the node                                                  |
+| `always`     | kept for the rest of the run          | kept for the rest of the run                                        |
+| `on-success` | kept for the rest of the run          | closed by the node                                                  |
+| `on-failure` | closed by the node                    | kept for the rest of the run                                        |
+
+A kept worker is closed by terminal-run cleanup when the run ends. There is no
+retention value, run status, or flag that lets a worker survive the terminal
+run, because a worker of a finished run cannot report to anyone and would look
+like active work.
 
 Closing uses the `pi-co-agent` API: interrupt the current turn, then close the
-worker. The runtime never runs a backend command. A close failure is recorded
-with the attempt row and does not hide the node outcome.
+worker. The runtime never runs a backend command, and the close call — not a
+probe — decides whether the worker is settled. A close failure leaves the
+attempt row open, records the reason in a `co-agent.retention` update naming the
+failed close, and does not hide the node outcome; terminal-run cleanup then
+retries the close.
 
-A retained worker is a deliberate leftover. The runtime records a
+A worker the node kept is a deliberate leftover, so the runtime records a
 `co-agent.retention` update that names the terminal, backend id, outcome, and
-retention policy, and says what an operator can do. That next step is manual
-inspection or closure in the terminal backend, and then
-[`pi-workflows co-agent close`](#operator-command-for-retained-and-ambiguous-attempts)
-to mark the retained row closed and purge the finished run's inbox.
+retention policy. Its next step is inspection while the run is still active;
+the terminal run then closes the worker without operator action.
+
+The same update records a worker the node could not close. The attempt row then
+stays open on purpose, the payload carries `closeError` and the node outcome in
+`error`, and the next step says terminal-run cleanup retries the close. A close
+failure is never written as a closed row, because terminal cleanup finds the
+workers it must close through open rows only.
 
 Node timeout, run cancellation, and engine shutdown all abort the node signal.
 The runtime interrupts and closes the worker according to retention, then
@@ -674,14 +704,41 @@ action keeps its own shorter bound. When the grace expires, the run still goes
 terminal and the engine records `co_agent_cleanup_incomplete` with the grace and
 the attempt, so the missing `co_agent_closed` event is never the only evidence
 that a worker may still be live. It never records a close that did not happen.
+A teardown that outran the grace is then joined by terminal cleanup, bounded by
+`CO_AGENT_TERMINAL_TEARDOWN_JOIN_MS` (60 seconds), so the node's own close is not
+raced by a second one; only a teardown still running after that bound leaves the
+close to cleanup.
 
-At the terminal run transition, the runtime probes every open attempt row. It
-purges the run inbox only when no retained worker is still live; a finished or
-unknown worker can never report again, so an old row cannot keep the mailbox
-forever. A probe that cannot answer keeps the inbox and records the reason. The
-cleanup result is part of the terminal run event as
-`pi-workflows.co-agent-run-cleanup.v1`. Cleanup is best effort and never turns
-a terminal run into a failed one.
+### Terminal-run worker cleanup
+
+At the terminal run transition the runtime reconciles every non-closed attempt
+row of the run:
+
+- a row with a recorded backend id is interrupted and closed directly, and the
+  close call decides. Closing is idempotent in `pi-co-agent`: it succeeds for a
+  terminal that is `finished`, `killed`, or no longer known, and fails only when
+  the worker is not proven closed. `getTerminal` is not used as proof of absence,
+  so a typed probe error or a state such as `starting` still reaches the close;
+  a close that fails keeps the row and the mailbox and records the reason;
+- a row without a recorded backend id searches the deterministic attempt hash
+  across both listing scopes. Every match that is not already `finished` or
+  `killed` is interrupted and closed, so `live`, `starting`, and `restarting`
+  all reach the close call; no match closes the row, and a close that fails
+  keeps it open with the reason. A listing that cannot answer keeps the row and
+  its mailbox, and records the reason;
+- duplicate and adopted rows that name one worker close it once, and a close
+  failure is never repeated blindly for the same terminal;
+- a worker that cannot be closed leaves its row open, keeps the run inbox, and
+  is named with its exact reason in the cleanup result. Cleanup never claims a
+  close that did not happen.
+
+The run inbox is purged only when a re-read of the durable rows leaves nothing
+open. The cleanup result is part of the terminal run event as
+`pi-workflows.co-agent-run-cleanup.v1`: `purged`, the `closed` attempts it
+settled, the `retained` attempts that still block it, and an `error` naming every
+reason, as `node:attempt:terminal:backend`. Running it again is safe: a second
+pass finds no open row, closes nothing, and retries the purge. Cleanup is best
+effort and never turns a terminal run into a failed one.
 
 ## Viewer projection
 
@@ -694,7 +751,8 @@ viewer-only copy:
   accepted report, reminder count and time;
 - the latest `progress` update: `running`, `blocked`, or `waiting`;
 - the run result: whether the node settled while its attempt row stayed open on
-  a recorded worker, which means the worker was retained.
+  a recorded worker, which means the node retained it for the rest of the run.
+  A terminal run has no such worker: cleanup closes it.
 
 An accepted report decides the worker state first, then a durable `closed` or
 `ambiguous` launch status, then the latest progress status. A node with no
@@ -722,7 +780,9 @@ pi-workflows co-agent retry <runId> <nodeId> <attemptId> [--reason <text>] --yes
 whether the terminal run's participant inbox is unblocked — and then one line
 per attempt: node, attempt id, launch status, terminal name, backend id,
 orchestrator key, accepted report state, reminder count, and the `retained`,
-`ambiguous`, `closed`, and `closable` facts. The last reminder time, the stored
+`ambiguous`, `closed`, and `closable` facts. `retained` means the run is terminal
+and terminal-run cleanup could not settle that row, so its worker may still be
+live. The last reminder time, the stored
 error, and the close refusal each get their own indented line. Without `runId`
 the command reads every run and prints only runs that hold a matching attempt;
 `--open` drops closed rows; `--json` prints the receipts exactly as the server
@@ -799,11 +859,12 @@ the flag is refused instead of being dropped. `retry` accepts `--reason`.
 
 A close or retry also removes the run's participant inbox when its receipt says
 nothing blocks it any more — the run is terminal and no open row is left. The
-engine purges that inbox only at the run's terminal transition, and a retained
-row is only closable afterwards, so the operator command is the only path that
-can purge a finished run's leftover mailbox. Repeating `close` or `retry` on the
-same row is the purge retry: it reports `alreadyClosed` or `alreadySettled`,
-writes nothing to the row, and attempts the purge again.
+engine normally settles every row itself at the terminal transition, so the
+operator command is the path for a row that survived it: a worker that could not
+be closed, or a row of a run that ended before its workers were settled.
+Repeating `close` or `retry` on the same row is the purge retry: it reports
+`alreadyClosed` or `alreadySettled`, writes nothing to the row, and attempts the
+purge again.
 
 `close` does not stop the worker. It marks a durable row, so a worker that is
 still live keeps running and can recreate the participant inbox after a purge.
@@ -860,11 +921,13 @@ never runs while another attempt could still report.
 - N1 (a cross-attempt adoption update is labelled `action: "spawn"`): the
   operator command reads attempt rows, not run events, so it neither shows nor
   fixes that label. Left open.
-- N2 (`probeOpenAttempt` treats any `getTerminal` error as gone): unchanged. A
-  close removes the row instead of relying on the probe, and the operator purge
-  is an explicit action on a closed row, so an unanswerable probe can neither
-  keep nor purge a mailbox by itself. Telling "absent" from "cannot answer"
-  needs a transport API answer, not a store change.
+- N2 (`probeOpenAttempt` treated any `getTerminal` error as gone): closed by
+  HCO-155. The probe no longer decides anything: terminal-run cleanup closes a
+  row with a recorded backend id and lets `close` decide, because `close` is
+  idempotent and succeeds for a terminal that is finished, killed, or unknown.
+  A failed close keeps the row open and the mailbox in place, and terminal
+  recovery on an unanswerable probe also keeps its row open rather than closing
+  it.
 - N3 (`coAgentUsed` is process history): unchanged. A run resumed after its
   co-agent node replayed still skips cleanup in that process. The close removes
   the blocking row, but it cannot make the engine run a cleanup it does not
@@ -886,9 +949,10 @@ never runs while another attempt could still report.
 - Graph execution is sequential. The runtime creates one orchestrator per node
   execution and does not yet dispatch parallel co-agent siblings through a
   shared per-run orchestrator.
-- A retained worker is not interrupted when its terminal report is accepted;
-  retention deliberately leaves it for inspection. Use `never` when a worker
-  must not keep running after its result is accepted.
+- A worker kept by `workerRetention` is not interrupted when its terminal report
+  is accepted; retention deliberately leaves it for inspection while the run is
+  active. The terminal run then closes it. Use `never` when the worker should
+  stop as soon as its result is accepted.
 - The node never creates a worktree and never pins the directory durably.
   Choose `projectCwd` explicitly; use a resolver when it comes from the run
   input or an earlier node.
@@ -932,7 +996,8 @@ The manual live suite for this contract lives in
 non-discoverable scenario workflows cover the sequential shapes that can run
 today: plan → three sequential developers → reviewer, a valid and an invalid
 report contract, an idle worker with two reminders then failure, cancel and
-timeout mid-run, runner restart with adoption, a retained worker driven through
+timeout mid-run, runner restart with adoption, a `workerRetention: "always"`
+worker closed by the terminal run and then read through
 `pi-workflows co-agent list/close`, a nested coordinator that spawns its own two
 workers, and two concurrent runs with separate participant inboxes. Parallel
 co-agent fan-out inside one run is listed but blocked by HCO-85: graph execution

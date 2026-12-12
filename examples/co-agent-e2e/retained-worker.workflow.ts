@@ -1,16 +1,17 @@
 /**
- * Scenario 6 — retained worker plus the operator command.
+ * Scenario 6 — retained worker, then the terminal run closes it (HCO-155).
  *
- * `workerRetention: "always"` leaves the accepted worker alive after the run
- * completes, so its attempt row stays open. The scenario runner then uses the
- * shipped operator surface against the same state database:
+ * `workerRetention: "always"` keeps the accepted worker alive for the rest of
+ * the run. The terminal run then owns it: cleanup interrupts and closes the
+ * worker, closes its attempt row, and purges the participant inbox with no
+ * operator action. The scenario runner then uses the shipped operator surface
+ * against the same state database:
  *
  *   pi-workflows co-agent list <runId> --open --json
  *   pi-workflows co-agent close <runId> work --json
  *
- * `list` must show the retained, closable row; `close` must mark it closed and
- * report the participant-inbox purge. The command never kills the worker, so the
- * runner still has to close the terminal through the transport.
+ * `list --open` must show no attempt, and `close` must report the idempotent
+ * `alreadyClosed` no-op. Retention never leaves a worker of a finished run.
  *
  * Non-discoverable: load it by path (`examples/co-agent-e2e/`).
  */

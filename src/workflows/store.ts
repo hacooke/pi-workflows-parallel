@@ -481,8 +481,8 @@ export interface WorkflowExecutionStore {
     nodeId: string,
   ): CoAgentAttemptRecord | undefined | Promise<CoAgentAttemptRecord | undefined>;
   /**
-   * Every non-closed co-agent attempt of a run. Terminal-run inbox cleanup uses it to decide
-   * whether a retained worker can still report.
+   * Every non-closed co-agent attempt of a run. Terminal-run worker cleanup uses it to find every
+   * worker it must close before it may purge the run inbox.
    */
   findOpenCoAgentAttempts(runId: string): CoAgentAttemptRecord[] | Promise<CoAgentAttemptRecord[]>;
   /**
@@ -1767,7 +1767,7 @@ export class WorkflowRunStore {
 
   /**
    * Every non-closed attempt of a run. A run is terminal only once, so this is the read that
-   * decides whether a retained worker can still report into the run inbox.
+   * terminal-run cleanup uses to find every worker it must close before it may purge the run inbox.
    */
   findOpenCoAgentAttempts(runId: string): CoAgentAttemptRecord[] {
     const rows = this.state.connection

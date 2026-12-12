@@ -205,6 +205,10 @@ function createFakeStore(
     openLookups: [],
   };
   let row: CoAgentAttemptRecord | undefined = options.existing;
+  // The real store read: every non-closed row of the run. A close removes the
+  // row, so terminal-run cleanup sees the effect of its own writes.
+  const openRows: CoAgentAttemptRecord[] | undefined =
+    options.open === undefined ? undefined : [...options.open];
   const store: CoAgentRuntimeStore = {
     beginCoAgentLaunch: (_runId, request) => {
       calls.begin.push(request);
@@ -260,10 +264,18 @@ function createFakeStore(
     closeCoAgentAttempt: (_runId, request) => {
       calls.closes.push(request);
       if (options.closeError !== undefined) throw new Error(options.closeError);
+      const index = openRows?.findIndex((item) => item.attemptId === request.attemptId) ?? -1;
       const closed =
-        row ?? attemptRecord({ attemptId: request.attemptId, terminalName: CHILD_KEY });
-      row = undefined;
-      return { ...closed, launchStatus: "closed" };
+        (index >= 0 ? openRows?.[index] : undefined) ??
+        row ??
+        attemptRecord({ attemptId: request.attemptId, terminalName: CHILD_KEY });
+      if (index >= 0) openRows?.splice(index, 1);
+      if (row?.attemptId === request.attemptId) row = undefined;
+      return {
+        ...closed,
+        launchStatus: "closed",
+        ...(request.error === undefined ? {} : { error: request.error }),
+      };
     },
     markCoAgentAdopted: (_runId, request) => {
       calls.adopted.push(request);
@@ -290,7 +302,7 @@ function createFakeStore(
     findOpenCoAgentAttempts: (runId) => {
       calls.openLookups.push(runId);
       // The real store read: every non-closed row of the run, newest first.
-      if (options.open !== undefined) return options.open;
+      if (openRows !== undefined) return [...openRows];
       return row === undefined ? [] : [row];
     },
     findCoAgentAttempt: () => row,
@@ -326,10 +338,14 @@ type ScriptedClientOptions = {
   snapshots?: WaitSnapshot[];
   /** Make the next `wait` return a typed failure instead of a snapshot. */
   waitError?: string;
-  closeError?: string;
+  closeError?: string | ((backendId: string) => string | undefined);
   messageError?: string;
-  /** Typed result of `getTerminal`; defaults to "not used". */
-  terminal?: CoAgentResult<TerminalInfo>;
+  /**
+   * Typed result of `getTerminal`, for one backend or per backend id; defaults
+   * to "not used". Terminal cleanup asks per recorded worker, so a multi-row
+   * cleanup needs more than one answer.
+   */
+  terminal?: CoAgentResult<TerminalInfo> | ((backendId: string) => CoAgentResult<TerminalInfo>);
   /** Terminals `listChildren` reports; a typed error unless overridden. */
   children?: TerminalInfo[];
   childrenError?: string;
@@ -413,7 +429,11 @@ async function createScriptedClient(options: ScriptedClientOptions = {}) {
         backendId,
         ...(closeOptions?.inboxKey === undefined ? {} : { inboxKey: closeOptions.inboxKey }),
       });
-      if (options.closeError !== undefined) return resultErr(options.closeError);
+      const closeError =
+        typeof options.closeError === "function"
+          ? options.closeError(backendId)
+          : options.closeError;
+      if (closeError !== undefined) return resultErr(closeError);
       return resultOk({ identity: { backendId, status: "killed" }, content: undefined });
     },
     interrupt: async (backendId) => {
@@ -422,7 +442,9 @@ async function createScriptedClient(options: ScriptedClientOptions = {}) {
     },
     getTerminal: async (backendId) => {
       calls.terminalLookups.push(backendId);
-      return options.terminal ?? resultErr("not used");
+      const terminal = options.terminal;
+      if (typeof terminal === "function") return terminal(backendId);
+      return terminal ?? resultErr("not used");
     },
     list: async () =>
       options.listError === undefined
@@ -767,34 +789,35 @@ describe("runCoAgentNode spawn", () => {
     expect(state.storeCalls.closes).toEqual([{ attemptId: "attempt-0" }]);
   });
 
-  it("blocks when an earlier attempt's worker is gone and recovery is manual", async () => {
+  it("blocks on an unanswerable probe for an earlier attempt and keeps its row", async () => {
     const state = await scenario({
       existing: attemptRecord(
         { attemptId: "attempt-0", terminalName: "abc123-review" },
         { launchStatus: "launched", backendId: "be-0", inboxKey: "abc123-review" },
       ),
-      scripted: { terminal: resultErr("unknown terminal: be-0") },
+      scripted: { terminal: resultErr("hc get failed: connection refused") },
     });
 
     const error = await rejection(run(state));
 
-    expect(error.message).toMatch(/while earlier attempt attempt-0 is still open/);
+    expect(error.message).toMatch(/does not know backend id be-0/);
+    expect(error.message).toMatch(/hc get failed: connection refused/);
     expect(error.message).toContain("abc123-review");
-    expect(error.message).toContain("be-0");
+    // Not proof the worker is gone: the row stays open for terminal cleanup.
+    expect(error.message).toMatch(/stops without closing the row and without spawning a worker/);
     expect(state.calls.spawns).toEqual([]);
-    expect(state.storeCalls.closes).toEqual([
-      { attemptId: "attempt-0", error: expect.stringMatching(/does not know backend id be-0/) },
-    ]);
+    expect(state.storeCalls.closes).toEqual([]);
   });
 
-  it("settles a dead earlier attempt and spawns when recovery is idempotent", async () => {
+  it("settles a provably dead earlier attempt and spawns when recovery is idempotent", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: "attempt-0" });
     const state = await scenario({
       existing: attemptRecord(
-        { attemptId: "attempt-0", terminalName: "abc123-review" },
-        { launchStatus: "launched", backendId: "be-0", inboxKey: "abc123-review" },
+        { attemptId: "attempt-0", terminalName: `${hash}-review` },
+        { launchStatus: "launching" },
       ),
       node: { recovery: "idempotent" },
-      scripted: { terminal: resultErr("unknown terminal: be-0") },
+      scripted: { children: [], terminals: [] },
     });
     await deliver(state.inbox, reportBody("completed", "fresh worker done"));
 
@@ -802,7 +825,10 @@ describe("runCoAgentNode spawn", () => {
 
     expect(result.state).toBe("completed");
     expect(state.storeCalls.ambiguous).toEqual([
-      { attemptId: "attempt-0", error: expect.stringMatching(/does not know backend id be-0/) },
+      {
+        attemptId: "attempt-0",
+        error: expect.stringMatching(/no backend terminal matches attempt hash/),
+      },
     ]);
     expect(state.storeCalls.closes).toEqual([
       { attemptId: "attempt-0", error: expect.stringMatching(/Settled before attempt attempt-1/) },
@@ -1311,6 +1337,37 @@ describe("runCoAgentNode terminal reports", () => {
     });
     // The operator next step names the shipped command, not a future ticket.
     expect(String(note?.update.data.nextStep)).toContain("pi-workflows co-agent close");
+  });
+
+  it("keeps the row open and records the reason when the node's close fails", async () => {
+    const state = await scenario({
+      scripted: { closeError: "kill refused: terminal is live" },
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    // The node's outcome is still the report: a close failure must not change it.
+    await expect(run(state)).resolves.toMatchObject({ state: "completed" });
+    // The worker is not proven gone, so the row stays open: terminal cleanup
+    // enumerates workers through open rows and retries the close (HCO-155).
+    expect(state.storeCalls.closes).toEqual([]);
+    const note = state.updates.find(
+      (entry) => entry.update.type === CO_AGENT_RETENTION_UPDATE_TYPE,
+    );
+    expect(note?.update).toMatchObject({
+      key: "co-agent:retention:review",
+      data: {
+        schema: CO_AGENT_RETENTION_SCHEMA,
+        attemptId: ATTEMPT_ID,
+        outcome: "completed",
+        retention: "never",
+        terminalName: CHILD_KEY,
+        backendId: "be-1",
+        closeError: "kill refused: terminal is live",
+      },
+    });
+    expect(String(note?.update.data.nextStep)).toMatch(
+      /stays open so terminal-run cleanup retries/,
+    );
   });
 
   it("keeps a failed worker when retention is on-failure", async () => {
@@ -1948,6 +2005,22 @@ describe("runCoAgentNode launch hardening", () => {
     ]);
   });
 
+  it("keeps the launch row open when the spawned worker cannot be discarded", async () => {
+    const state = await scenario({
+      completeError: "claim lost during launch",
+      scripted: { closeError: "kill refused: terminal is live" },
+    });
+
+    await expect(run(state)).rejects.toThrow(
+      /claim lost during launch.*could not be proven closed, so its attempt row stays open/,
+    );
+    expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
+    // The worker is not proven gone, so closing the row would hide it from
+    // terminal-run cleanup. The row stays open on the deterministic name.
+    expect(state.storeCalls.closes).toEqual([]);
+    expect(state.store.findCoAgentAttempt(RUN_ID, NODE_ID)).toBeDefined();
+  });
+
   it("fails a spawn handle without a durable inbox identity and discards it", async () => {
     const state = await scenario({
       scripted: {
@@ -2324,7 +2397,7 @@ describe("runCoAgentNode adoption", () => {
     expect(state.calls.spawns).toEqual([]);
   });
 
-  it("relaunches one worker for a vanished backend id when recovery is idempotent", async () => {
+  it("relaunches one worker through an ambiguous row when the backend cannot answer", async () => {
     const state = await scenario({
       existing: attemptRecord(
         { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
@@ -2338,9 +2411,12 @@ describe("runCoAgentNode adoption", () => {
     const result = await run(state);
 
     expect(result.state).toBe("completed");
+    // `idempotent` is the explicit relaunch policy: the row is marked ambiguous
+    // and reused, never closed on an unproven absence (HCO-155).
     expect(state.storeCalls.ambiguous).toEqual([
       { attemptId: ATTEMPT_ID, error: expect.stringMatching(/does not know backend id be-0/) },
     ]);
+    expect(state.storeCalls.closes).toEqual([{ attemptId: ATTEMPT_ID }]);
     expect(state.storeCalls.complete).toEqual([
       {
         attemptId: ATTEMPT_ID,
@@ -2350,12 +2426,11 @@ describe("runCoAgentNode adoption", () => {
         relaunch: true,
       },
     ]);
-    // The ambiguous row is reused: one launch record per attempt.
     expect(state.storeCalls.begin).toEqual([]);
     expect(state.calls.spawns).toHaveLength(1);
   });
 
-  it("blocks a vanished backend id when recovery is manual", async () => {
+  it("blocks an unanswerable probe for the current attempt when recovery is manual", async () => {
     const state = await scenario({
       existing: attemptRecord(
         { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
@@ -2367,12 +2442,10 @@ describe("runCoAgentNode adoption", () => {
     const error = await rejection(run(state));
 
     expect(error.message).toMatch(/does not know backend id be-0/);
-    expect(error.message).toMatch(/Recovery policy is manual/);
     expect(error.message).toContain("be-0");
     expect(state.calls.spawns).toEqual([]);
-    expect(state.storeCalls.closes).toEqual([
-      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/does not know backend id be-0/) },
-    ]);
+    // The row is not closed on a probe that cannot answer.
+    expect(state.storeCalls.closes).toEqual([]);
   });
 
   it("searches the co-agent scope when the children scope answers empty", async () => {
@@ -2450,55 +2523,50 @@ describe("runCoAgentNode adoption", () => {
     expect(error.message).toContain(`${hash}-review`);
     expect(error.message).toMatch(/children scope requires a terminal identity/);
     expect(error.message).toMatch(/backend unavailable/);
-    // The failure is durable: ambiguous evidence plus a closed row, so no open
-    // row is left behind and no later attempt is blocked.
+    // The failure is durable: ambiguous evidence and an open row, because an
+    // unreadable backend never proves the worker gone (HCO-155).
     expect(state.storeCalls.ambiguous).toEqual([
       { attemptId: ATTEMPT_ID, error: expect.stringMatching(/could not list backend terminals/) },
     ]);
-    expect(state.storeCalls.closes).toEqual([
-      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/could not list backend terminals/) },
-    ]);
-    expect(state.store.findCoAgentAttempt(RUN_ID, NODE_ID)).toBeUndefined();
+    expect(state.storeCalls.closes).toEqual([]);
+    expect(state.store.findCoAgentAttempt(RUN_ID, NODE_ID)).toBeDefined();
     expect(state.calls.spawns).toEqual([]);
   });
 
-  it("treats an unknown terminal state as a dead worker, not as ambiguity", async () => {
-    const manual = await scenario({
-      existing: attemptRecord(
-        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
-        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
-      ),
-      scripted: { terminal: resultOk(terminalInfo("be-0", "restarting")) },
-    });
-    const error = await rejection(run(manual));
-    expect(error.message).toMatch(/reports state restarting/);
-    expect(error.message).toMatch(/Recovery policy is manual/);
-    expect(manual.storeCalls.ambiguous).toEqual([]);
-    expect(manual.storeCalls.closes).toEqual([
-      { attemptId: ATTEMPT_ID, error: expect.stringMatching(/reports state restarting/) },
-    ]);
+  it("treats an unknown terminal state as unproven, not as ambiguity", async () => {
+    // `starting` and `restarting` are not proof that the worker is gone, so the
+    // row stays open and no second worker is ever spawned beside it.
+    for (const state of ["starting", "restarting"]) {
+      const manual = await scenario({
+        existing: attemptRecord(
+          { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+          { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+        ),
+        scripted: { terminal: resultOk(terminalInfo("be-0", state)) },
+      });
+      const error = await rejection(run(manual));
+      expect(error.message, state).toMatch(new RegExp(`reports state ${state}`));
+      expect(error.message, state).toMatch(
+        /stops without adopting, relaunching, or closing anything/,
+      );
+      expect(manual.storeCalls.ambiguous, state).toEqual([]);
+      expect(manual.storeCalls.closes, state).toEqual([]);
+      expect(manual.calls.spawns, state).toEqual([]);
 
-    const idempotent = await scenario({
-      existing: attemptRecord(
-        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
-        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
-      ),
-      node: { recovery: "idempotent" },
-      scripted: { terminal: resultOk(terminalInfo("be-0", "restarting")) },
-    });
-    await deliver(idempotent.inbox, reportBody("completed", "relaunched after unknown state"));
-
-    await expect(run(idempotent)).resolves.toMatchObject({ state: "completed" });
-    expect(idempotent.storeCalls.begin).toEqual([]);
-    expect(idempotent.storeCalls.complete).toEqual([
-      {
-        attemptId: ATTEMPT_ID,
-        backendId: "be-1",
-        terminalName: CHILD_KEY,
-        inboxKey: CHILD_KEY,
-        relaunch: true,
-      },
-    ]);
+      const idempotent = await scenario({
+        existing: attemptRecord(
+          { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+          { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+        ),
+        node: { recovery: "idempotent" },
+        scripted: { terminal: resultOk(terminalInfo("be-0", state)) },
+      });
+      await expect(run(idempotent), state).rejects.toThrow(
+        /stops without adopting, relaunching, or closing anything/,
+      );
+      expect(idempotent.storeCalls.closes, state).toEqual([]);
+      expect(idempotent.calls.spawns, state).toEqual([]);
+    }
   });
 
   it("falls back to the co-agent terminal scope when children cannot be listed", async () => {
@@ -2764,30 +2832,27 @@ describe("runCoAgentNode drain diagnostics", () => {
 });
 
 describe("finalizeCoAgentRun", () => {
-  it("purges the run inbox when no retained worker can report", async () => {
-    const state = await scenario({ open: [] });
-    await state.inbox.ensureInbox(RUN_KEY);
+  /** Cleanup payload identity: `node:attempt:terminal:backend`. */
+  function label(
+    attemptId = ATTEMPT_ID,
+    backendId: string | null = "be-1",
+    terminalName = CHILD_KEY,
+  ): string {
+    return `${NODE_ID}:${attemptId}:${terminalName}${backendId === null ? "" : `:${backendId}`}`;
+  }
 
-    const cleanup = await finalizeCoAgentRun({
-      client: state.client,
-      store: state.store,
-      runId: RUN_ID,
-    });
+  /** One open row that records its worker, as a launched attempt does. */
+  function launchedRow(overrides: Partial<CoAgentAttemptRecord> = {}): CoAgentAttemptRecord {
+    return attemptRecord(
+      { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+      { launchStatus: "launched", backendId: "be-1", inboxKey: CHILD_KEY, ...overrides },
+    );
+  }
 
-    expect(cleanup).toEqual({ schema: CO_AGENT_RUN_CLEANUP_SCHEMA, purged: true, retained: [] });
-    expect(state.calls.purged).toEqual([RUN_KEY]);
-    await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(false);
-  });
-
-  it("keeps the inbox while a retained worker is still live", async () => {
+  it("closes the live worker of a terminal run, then its row and inbox", async () => {
     const state = await scenario({
       scripted: { terminal: resultOk(terminalInfo("be-1", "live")) },
-      open: [
-        attemptRecord(
-          { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
-          { launchStatus: "launched", backendId: "be-1", inboxKey: CHILD_KEY },
-        ),
-      ],
+      open: [launchedRow()],
     });
     await state.inbox.ensureInbox(RUN_KEY);
 
@@ -2799,20 +2864,117 @@ describe("finalizeCoAgentRun", () => {
 
     expect(cleanup).toEqual({
       schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
-      purged: false,
-      retained: [`${NODE_ID}:${ATTEMPT_ID}:${CHILD_KEY}:be-1`],
+      purged: true,
+      closed: [label()],
+      retained: [],
     });
+    // Interrupt first, then close through the transport client, with the row's
+    // own inbox key. No backend command is ever run.
+    expect(state.calls.interrupts).toEqual(["be-1"]);
+    expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
+    // The durable row closes only after the worker did.
+    expect(state.storeCalls.closes).toEqual([{ attemptId: ATTEMPT_ID }]);
+    expect(state.calls.purged).toEqual([RUN_KEY]);
+    await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(false);
+  });
+
+  it("closes a finished worker idempotently before closing its row", async () => {
+    const state = await scenario({
+      scripted: { terminal: resultOk(terminalInfo("be-1", "finished")) },
+      open: [launchedRow()],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    // The close call decides, not the probe: closing an already finished worker
+    // is a success in pi-co-agent, so the row may close without guessing.
+    expect(cleanup).toEqual({
+      schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
+      purged: true,
+      closed: [label()],
+      retained: [],
+    });
+    expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
+    expect(state.storeCalls.closes).toEqual([{ attemptId: ATTEMPT_ID }]);
+  });
+
+  it("closes the worker when an unanswerable probe reports a typed error", async () => {
+    const state = await scenario({
+      scripted: { terminal: resultErr("hc get failed: connection refused") },
+      open: [launchedRow()],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    // A typed probe error is not proof the worker is gone. The close decides,
+    // and a successful close (unknown terminal is a success) then closes the row.
+    expect(state.calls.interrupts).toEqual(["be-1"]);
+    expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
+    expect(cleanup).toMatchObject({ purged: true, closed: [label()], retained: [] });
+  });
+
+  it("keeps the row and the inbox when an unanswerable probe meets a failed close", async () => {
+    const state = await scenario({
+      scripted: {
+        terminal: resultErr("hc get failed: connection refused"),
+        closeError: "kill refused: terminal is live",
+      },
+      open: [launchedRow()],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup.purged).toBe(false);
+    expect(cleanup.closed).toEqual([]);
+    expect(cleanup.retained).toEqual([label()]);
+    expect(cleanup.error).toMatch(/was not closed at terminal run cleanup: kill refused/);
+    expect(state.storeCalls.closes).toEqual([]);
     expect(state.calls.purged).toEqual([]);
     await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(true);
   });
 
-  it("purges once an open row's worker is provably gone", async () => {
+  it("closes a recorded worker that is still starting", async () => {
     const state = await scenario({
-      scripted: { terminal: resultErr("unknown terminal: be-1") },
+      scripted: { terminal: resultOk(terminalInfo("be-1", "starting")) },
+      open: [launchedRow()],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    // `starting` is not `live`, and it is not proof of absence either.
+    expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
+    expect(cleanup).toMatchObject({ purged: true, closed: [label()], retained: [] });
+  });
+
+  it("closes a live worker an identity-less row owns, found by the attempt hash", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const terminalName = `co-agent-${hash}-review`;
+    const state = await scenario({
+      scripted: { children: [terminalInfo("be-7", "live", terminalName)] },
       open: [
         attemptRecord(
-          { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
-          { launchStatus: "ambiguous", backendId: "be-1", inboxKey: CHILD_KEY },
+          { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+          { launchStatus: "launching" },
         ),
       ],
     });
@@ -2824,9 +2986,193 @@ describe("finalizeCoAgentRun", () => {
       runId: RUN_ID,
     });
 
-    // An old open row cannot keep the mailbox forever.
-    expect(cleanup).toEqual({ schema: CO_AGENT_RUN_CLEANUP_SCHEMA, purged: true, retained: [] });
+    expect(cleanup.purged).toBe(true);
+    expect(cleanup.retained).toEqual([]);
+    expect(state.calls.interrupts).toEqual(["be-7"]);
+    // The inbox key comes from the terminal the worker actually reports under,
+    // because the row never recorded one.
+    expect(state.calls.closes).toEqual([{ backendId: "be-7", inboxKey: terminalName }]);
+    expect(state.storeCalls.closes).toEqual([{ attemptId: ATTEMPT_ID }]);
+  });
+
+  it("closes an identity-less row's starting worker instead of purging around it", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const terminalName = `co-agent-${hash}-review`;
+    const state = await scenario({
+      scripted: { children: [terminalInfo("be-9", "starting", terminalName)] },
+      open: [
+        attemptRecord(
+          { attemptId: ATTEMPT_ID, terminalName: `${hash}-review` },
+          { launchStatus: "launching" },
+        ),
+      ],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    // `starting` is not proof of absence: the worker is closed before the row
+    // closes and the inbox purges, so no live worker can outlive the run.
+    expect(state.calls.interrupts).toEqual(["be-9"]);
+    expect(state.calls.closes).toEqual([{ backendId: "be-9", inboxKey: terminalName }]);
+    expect(state.storeCalls.closes).toEqual([{ attemptId: ATTEMPT_ID }]);
+    expect(cleanup).toMatchObject({ purged: true, retained: [] });
+  });
+
+  it("closes two open rows that name one worker only once", async () => {
+    const otherAttempt = "attempt-2";
+    const state = await scenario({
+      scripted: {
+        terminal: (backendId: string) => resultOk(terminalInfo(backendId, "live")),
+      },
+      open: [launchedRow({ attemptId: otherAttempt, launchStatus: "adopted" }), launchedRow()],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup.purged).toBe(true);
+    expect(cleanup.retained).toEqual([]);
+    expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
+    expect(state.calls.interrupts).toEqual(["be-1"]);
+    expect(state.storeCalls.closes.map((call) => call.attemptId)).toEqual(
+      expect.arrayContaining([ATTEMPT_ID, otherAttempt]),
+    );
+  });
+
+  it("closes a live candidate named by both a recorded and an identity-less row once", async () => {
+    const hash = coAgentSpawnHash({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
+    const terminalName = `co-agent-${hash}-review`;
+    const state = await scenario({
+      scripted: {
+        terminal: resultOk(terminalInfo("be-1", "live", terminalName)),
+        children: [terminalInfo("be-1", "live", terminalName)],
+      },
+      open: [
+        launchedRow({ attemptId: "attempt-2", terminalName }),
+        attemptRecord({ attemptId: ATTEMPT_ID, terminalName }, { launchStatus: "ambiguous" }),
+      ],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup.purged).toBe(true);
+    expect(state.calls.closes).toHaveLength(1);
+    expect(state.calls.interrupts).toEqual(["be-1"]);
+    expect(state.storeCalls.closes).toHaveLength(2);
+  });
+
+  it("keeps the row and the inbox and names the reason when the worker cannot be closed", async () => {
+    const state = await scenario({
+      scripted: {
+        terminal: resultOk(terminalInfo("be-1", "live")),
+        closeError: (backendId: string) =>
+          backendId === "be-1" ? "backend refused the close" : undefined,
+      },
+      open: [launchedRow()],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup.purged).toBe(false);
+    expect(cleanup.closed).toEqual([]);
+    expect(cleanup.retained).toEqual([label()]);
+    expect(cleanup.error).toMatch(/was not closed at terminal run cleanup: backend refused/);
+    // Never claim a close that did not happen.
+    expect(state.storeCalls.closes).toEqual([]);
+    expect(state.calls.purged).toEqual([]);
+    await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(true);
+  });
+
+  it("keeps the row open when the worker closed but its durable row did not", async () => {
+    const state = await scenario({
+      scripted: { terminal: resultOk(terminalInfo("be-1", "live")) },
+      open: [launchedRow()],
+      closeError: "database is locked",
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup.purged).toBe(false);
+    expect(cleanup.closed).toEqual([]);
+    expect(cleanup.retained).toEqual([label()]);
+    expect(cleanup.error).toMatch(/worker .* was closed but its row could not be closed/);
+    expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
+    await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(true);
+  });
+
+  it("changes nothing on a second pass", async () => {
+    const state = await scenario({
+      scripted: { terminal: resultOk(terminalInfo("be-1", "live")) },
+      open: [launchedRow()],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+    const first = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    const second = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(first.closed).toEqual([label()]);
+    expect(second).toEqual({
+      schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
+      purged: true,
+      closed: [],
+      retained: [],
+    });
+    // One interrupt/close for the worker, and one durable row close.
+    expect(state.calls.interrupts).toEqual(["be-1"]);
+    expect(state.calls.closes).toHaveLength(1);
+    expect(state.storeCalls.closes).toHaveLength(1);
+  });
+
+  it("purges the run inbox when no retained worker can report", async () => {
+    const state = await scenario({ open: [] });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    expect(cleanup).toEqual({
+      schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
+      purged: true,
+      closed: [],
+      retained: [],
+    });
     expect(state.calls.purged).toEqual([RUN_KEY]);
+    await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(false);
   });
 
   it("purges when an identity-less open row has no live hash candidate", async () => {
@@ -2848,7 +3194,12 @@ describe("finalizeCoAgentRun", () => {
       runId: RUN_ID,
     });
 
-    expect(cleanup).toEqual({ schema: CO_AGENT_RUN_CLEANUP_SCHEMA, purged: true, retained: [] });
+    expect(cleanup).toEqual({
+      schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
+      purged: true,
+      closed: [label(ATTEMPT_ID, null, `${hash}-review`)],
+      retained: [],
+    });
   });
 
   it("keeps the inbox and records the reason when a probe cannot answer", async () => {
@@ -2874,8 +3225,33 @@ describe("finalizeCoAgentRun", () => {
     });
 
     expect(cleanup.purged).toBe(false);
+    expect(cleanup.retained).toEqual([label(ATTEMPT_ID, null, `${hash}-review`)]);
     expect(cleanup.error).toMatch(/probe failed/);
+    expect(state.calls.closes).toEqual([]);
     await expect(state.inbox.hasInbox(RUN_KEY)).resolves.toBe(true);
+  });
+
+  it("closes a recorded worker when the probe throws, using the durable identity", async () => {
+    const state = await scenario({
+      scripted: {
+        terminal: () => {
+          throw new Error("backend socket closed");
+        },
+      },
+      open: [launchedRow()],
+    });
+    await state.inbox.ensureInbox(RUN_KEY);
+
+    const cleanup = await finalizeCoAgentRun({
+      client: state.client,
+      store: state.store,
+      runId: RUN_ID,
+    });
+
+    // A throwing probe only costs the terminal name: the row's own name and
+    // inbox key are enough for the close to decide.
+    expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
+    expect(cleanup).toMatchObject({ purged: true, closed: [label()], retained: [] });
   });
 
   it("reports a purge failure instead of throwing", async () => {
@@ -2906,6 +3282,7 @@ describe("finalizeCoAgentRun", () => {
     expect(cleanup).toEqual({
       schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
       purged: false,
+      closed: [],
       retained: [],
       error: "co-agent attempt lookup failed: database is locked",
     });

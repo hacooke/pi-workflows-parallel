@@ -320,7 +320,10 @@ export type CoAgentAttemptSummary = {
   error: string | null;
   spawnedAt: string | null;
   updatedAt: string;
-  /** The run is terminal and left this attempt open on a recorded worker. */
+  /**
+   * The run is terminal and terminal-run cleanup could not settle this attempt,
+   * so its row is still open on a recorded worker.
+   */
   retained: boolean;
   /** The runtime could not disprove several matching workers, so it adopted none. */
   ambiguous: boolean;
@@ -683,8 +686,8 @@ export function coAgentRetryRefusal(input: {
  * Allowed:
  *
  * - the row is already closed: the close is a reported no-op, not a silent one;
- * - the run is terminal: the row is a retained worker or a leftover of a
- *   settled node, and no node will read it again;
+ * - the run is terminal: the row is a leftover terminal-run cleanup could not
+ *   settle, and no node will read it again;
  * - the row is `ambiguous`: the runtime adopted and killed nothing, so the row
  *   is evidence that only blocks a later attempt.
  *

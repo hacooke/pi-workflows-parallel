@@ -392,48 +392,37 @@ async function runRetainedWorker(context) {
 
     const workers = workersFromTrace(store, runId);
     assert.equal(workers.length, 1, `retained-worker: expected one worker, saw ${workers.length}`);
-    const open = store.findOpenCoAgentAttempts(runId);
-    assert.equal(open.length, 1, "retained-worker: the attempt row was not left open");
-    assert.equal(open[0].launchStatus, "launched");
-    const worker = await context.client.getTerminal(workers[0]);
-    assert.equal(worker.ok, true, `retained-worker: the retained terminal is gone`);
-    assert.equal(worker.value.state, "live", "retained-worker: the retained worker is not live");
+    // HCO-155: `workerRetention: "always"` keeps the worker only while the run is
+    // active. The terminal run closes it, closes its attempt row, and purges the
+    // run inbox with no operator action at all.
+    assertAttemptsClosed(store, runId, ["work"], "retained-worker");
+    await assertNoLiveWorkers(context.client, "retained-worker", workers);
+    const completed = traceEvents(store, runId).find((event) => event.type === "run_completed");
+    const cleanup = completed?.payload?.coAgentInbox;
+    assert.ok(cleanup !== undefined, "retained-worker: the terminal event carries no cleanup");
+    assert.equal(cleanup.purged, true, "retained-worker: the run inbox was not purged");
+    assert.deepEqual(cleanup.retained, [], "retained-worker: a row blocked the purge");
+    assert.equal(
+      cleanup.closed.length,
+      1,
+      `retained-worker: cleanup did not close the kept worker: ${JSON.stringify(cleanup)}`,
+    );
 
+    // The operator surface still reads the run, and closing an already settled
+    // row is the documented idempotent no-op that retries the purge.
     const listed = await context.operator.list(runId);
     const receipt = Array.isArray(listed) ? listed[0] : listed;
     assert.ok(receipt !== undefined, "retained-worker: co-agent list returned no receipt");
     assert.equal(receipt.runStatus, "completed");
     assert.equal(
       receipt.attempts.length,
-      1,
-      `retained-worker: ${JSON.stringify(receipt).slice(0, 400)}`,
-    );
-    const attempt = receipt.attempts[0];
-    assert.equal(attempt.retained, true, "retained-worker: list did not report the retained row");
-    assert.equal(attempt.closable, true, "retained-worker: the retained row is not closable");
-    assert.equal(attempt.reportState, "completed");
-
-    const closed = await context.operator.close(runId, "work");
-    assert.equal(closed.receipt.launchStatus, "closed");
-    assert.equal(closed.receipt.alreadyClosed, false);
-    assert.equal(closed.receipt.openAttemptCount, 0);
-    assert.equal(closed.receipt.purgeUnblocked, true);
-    assert.equal(
-      closed.purge?.status,
-      "purged",
-      `retained-worker: the run inbox was not purged: ${JSON.stringify(closed.purge)}`,
-    );
-
-    const after = await context.operator.list(runId);
-    const afterReceipt = Array.isArray(after) ? after[0] : after;
-    assert.equal(
-      afterReceipt?.attempts?.length ?? 0,
       0,
-      "retained-worker: co-agent list --open still shows the closed row",
+      `retained-worker: list --open still shows a settled row: ${JSON.stringify(receipt).slice(0, 400)}`,
     );
     const again = await context.operator.close(runId, "work");
     assert.equal(again.receipt.alreadyClosed, true, "retained-worker: close is not idempotent");
-    return { runId, terminalName: attempt.terminalName, purge: closed.purge?.status };
+    assert.equal(again.receipt.purgeUnblocked, true);
+    return { runId, terminalName: workerTerminalsFromTrace(store, runId)[0], purge: "purged" };
   });
 }
 
@@ -559,7 +548,7 @@ export const SCENARIOS = {
     needsRunnerHook: true,
   },
   "retained-worker": {
-    description: "retained worker, then pi-workflows co-agent list and close",
+    description: "workerRetention always: the terminal run closes the worker it kept",
     file: "retained-worker.workflow.ts",
     run: runRetainedWorker,
     needsOperatorHook: true,

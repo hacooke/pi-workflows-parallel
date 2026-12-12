@@ -231,13 +231,15 @@ async function recoverByIdentity(
 ): Promise<CoAgentRecoveryAction> {
   const info = await options.client.getTerminal(backendId);
   if (!info.ok) {
-    // A terminal the backend does not know is treated exactly like a terminal
-    // that does not exist: never a blind adoption, never a blind retry.
+    // The backend did not answer for this id. Never a blind adoption, and never
+    // a closed row here: that would hide a worker that may still be live
+    // (HCO-155). The recovery policy still decides between relaunch and stop.
     return await recoverWithoutWorker(
       options,
       owner,
       crossAttempt,
       `the backend does not know backend id ${backendId} (${info.error})`,
+      "unanswered",
     );
   }
   const candidate = candidateOf(info.value, owner);
@@ -245,14 +247,15 @@ async function recoverByIdentity(
   if (candidate.state === "finished" || candidate.state === "killed") {
     return await adopt(options, owner, candidate, false);
   }
-  // An unknown backend state is not evidence that a worker exists and can be
-  // waited for, so the not-found policy applies. The state is named so an
-  // operator can see exactly what the backend reported.
+  // An unknown backend state is not a usable worker, and it is not proof that
+  // the worker is gone either (`starting` and `restarting` are not), so the
+  // state is named and nothing is adopted, relaunched, or closed.
   return await recoverWithoutWorker(
     options,
     owner,
     crossAttempt,
     `backend id ${backendId} reports state ${candidate.state}, which is neither live nor finished`,
+    "unknown-state",
   );
 }
 
@@ -288,17 +291,50 @@ async function recoverByName(
     owner,
     crossAttempt,
     `no backend terminal matches attempt hash ${hash}`,
+    // Both listing scopes answered and no terminal carries the attempt hash:
+    // that is proof the worker is gone.
+    "proven",
   );
 }
 
-/** No candidate worker exists: the recovery policy decides between retry and stop. */
+/**
+ * How much the backend proved about the absence of a worker.
+ *
+ * - `proven`: both listing scopes answered with no match, or the recorded
+ *   terminal reports `finished`/`killed`. The worker is gone.
+ * - `unanswered`: the backend did not answer for the recorded id, or its listing
+ *   failed. Not proof either way, and never a reason to close a row.
+ * - `unknown-state`: the terminal answered with a state that is neither live nor
+ *   finished (`starting`, `restarting`). The worker may exist, so nothing may be
+ *   relaunched beside it.
+ */
+type CoAgentAbsence = "proven" | "unanswered" | "unknown-state";
+
+/**
+ * No usable candidate worker exists, and `absence` says what the backend proved.
+ *
+ * Only a proven absence acts on the row. An unproven one keeps the row open,
+ * because terminal cleanup finds the workers it must close through open rows, so
+ * a closed row could hide a live worker (HCO-155). An `unknown-state` answer also
+ * never relaunches: the worker may simply be starting.
+ */
 async function recoverWithoutWorker(
   options: CoAgentRecoveryOptions,
   owner: CoAgentAttemptRecord,
   crossAttempt: boolean,
   reason: string,
+  absence: CoAgentAbsence,
 ): Promise<CoAgentRecoveryAction> {
   const head = `${describeAttempt(options, owner)} cannot be adopted: ${reason}.`;
+  if (absence === "unknown-state") {
+    const error = `${head} That is not proof the worker is gone, so this node stops without adopting, relaunching, or closing anything; the attempt row stays open for terminal-run cleanup.`;
+    return { action: "blocked", error: operatorStep(options, [owner], error, "unproven") };
+  }
+  if (absence === "unanswered" && coAgentRecoveryPolicy(options.node) !== "idempotent") {
+    // Not proof the worker is gone, so the manual blocker keeps the row open.
+    const error = `${head} That is not proof the worker is gone, so this node stops without closing the row and without spawning a worker; terminal-run cleanup retries the close when the run ends.`;
+    return { action: "blocked", error: operatorStep(options, [owner], error, "unproven") };
+  }
   if (coAgentRecoveryPolicy(options.node) !== "idempotent") {
     return await fail(
       options,
@@ -320,17 +356,27 @@ async function recoverWithoutWorker(
       note: `${head} Recovery policy is idempotent: relaunching one worker for this attempt under the same deterministic name.`,
     };
   }
-  // The dead row belongs to an earlier attempt, so there is nothing to relaunch:
-  // close it (the worker provably no longer exists) and let the current attempt
-  // spawn its own worker instead of failing the node for old state.
+  // The row belongs to an earlier attempt, so there is nothing to relaunch: let
+  // the current attempt spawn its own worker instead of failing the node for old
+  // state. Only a proven absence closes that old row; an unanswered probe keeps
+  // it open so terminal cleanup can retry the close there.
   await options.store.markCoAgentAmbiguous(options.runId, {
     attemptId: owner.attemptId,
     error: `${head} Recovery policy is idempotent, so this dead attempt row is settled and attempt ${options.attemptId} spawns its own worker.`,
   });
-  await closeRow(options, owner.attemptId, `${head} Settled before attempt ${options.attemptId}.`);
+  if (absence === "proven") {
+    await closeRow(
+      options,
+      owner.attemptId,
+      `${head} Settled before attempt ${options.attemptId}.`,
+    );
+  }
   return {
     action: "spawn",
-    note: `${head} Recovery policy is idempotent: attempt ${owner.attemptId} is settled as closed and attempt ${options.attemptId} spawns one worker.`,
+    note:
+      absence === "proven"
+        ? `${head} Recovery policy is idempotent: attempt ${owner.attemptId} is settled as closed and attempt ${options.attemptId} spawns one worker.`
+        : `${head} Recovery policy is idempotent: attempt ${owner.attemptId} stays open for terminal-run cleanup and attempt ${options.attemptId} spawns one worker.`,
   };
 }
 
@@ -407,7 +453,8 @@ async function fail(
 /**
  * The backend could not be asked at all. That is not ambiguity and not proof
  * that nothing exists, so the row is marked ambiguous (evidence, no adoption)
- * and closed (no permanent block), and the blocker names everything.
+ * and left open: terminal-run cleanup retries the worker close, and closing the
+ * row here would hide a worker that may still be live.
  */
 async function unreadable(
   options: CoAgentRecoveryOptions,
@@ -419,10 +466,9 @@ async function unreadable(
   const head = `${describeAttempt(options, owner)} cannot be recovered: ${detail}`;
   await options.store.markCoAgentAmbiguous(options.runId, {
     attemptId: owner.attemptId,
-    error: `${head} The attempt row is closed so a later attempt is not blocked; no worker was adopted or killed.${crossAttempt ? ` Attempt ${options.attemptId} may still recover on a retry.` : ""}`,
+    error: `${head} The attempt row stays open because the worker is not proven gone; no worker was adopted or killed.${crossAttempt ? ` Attempt ${options.attemptId} may still recover on a retry.` : ""}`,
   });
-  await closeRow(options, owner.attemptId, head);
-  return { action: "blocked", error: operatorStep(options, [owner], head, "closed") };
+  return { action: "blocked", error: operatorStep(options, [owner], head, "unproven") };
 }
 
 async function closeRow(
@@ -448,7 +494,7 @@ function operatorStep(
   options: CoAgentRecoveryOptions,
   rows: CoAgentAttemptRecord[],
   error: string,
-  outcome: "ambiguous" | "closed",
+  outcome: "ambiguous" | "closed" | "unproven",
 ): string {
   const described = rows
     .map(
@@ -463,7 +509,9 @@ function operatorStep(
   const recorded =
     outcome === "closed"
       ? "The attempt row is now recorded as closed with this reason, so a later attempt of this node is not blocked by it."
-      : "The attempt row is recorded as ambiguous with this reason and keeps its row as evidence; a later attempt of this node still starts, because that row belongs to an earlier attempt.";
+      : outcome === "unproven"
+        ? "The attempt row stays open because the backend did not prove the worker gone. Terminal-run cleanup closes that worker and only then closes the row, so nothing is hidden and no duplicate worker is spawned."
+        : "The attempt row is recorded as ambiguous with this reason and keeps its row as evidence; a later attempt of this node still starts, because that row belongs to an earlier attempt.";
   return [
     error,
     recorded,

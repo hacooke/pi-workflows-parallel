@@ -1034,7 +1034,8 @@ export class WorkflowServer {
   /**
    * Operator read of one run's co-agent attempts (HCO-80). Every field comes
    * from the durable row plus the run's durable status, so the operator sees the
-   * same facts the widget shows, including attempts whose worker was retained.
+   * same facts the widget shows, including a row terminal-run cleanup could not
+   * settle.
    */
   private listCoAgentAttempts(request: ClientRequest): ClientResponse {
     const runId = requireRunId(request);

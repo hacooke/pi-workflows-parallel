@@ -13,16 +13,16 @@ without a model or a terminal.
 
 ## What runs where
 
-| Scenario             | Workflow file                    | What it proves                                                                                        |
-| -------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `plan-devs-review`   | `plan-devs-review.workflow.ts`   | plan → three sequential developers → reviewer in one shared temp workspace                            |
-| `report-contract`    | `report-contract.workflow.ts`    | valid report satisfies `validate` (`planPath` + three `developers`); an invalid report fails the node |
-| `missing-report`     | `missing-report.workflow.ts`     | idle worker without a report: two durable reminders, then a clear missing-report failure              |
-| `cancel-timeout`     | `cancel-timeout.workflow.ts`     | cancel and node timeout mid-run: interrupt, close, closed attempt row, no live terminal               |
-| `restart-adopt`      | `restart-adopt.workflow.ts`      | killed runner then resume: adopt the live worker, one launch, no duplicate                            |
-| `retained-worker`    | `retained-worker.workflow.ts`    | `workerRetention: "always"` keeps the row open; `pi-workflows co-agent list/close` then closes it     |
-| `nested-coordinator` | `nested-coordinator.workflow.ts` | one workflow co-agent spawns two trivial workers itself through the real `pi-co-agent` API            |
-| `concurrent-runs`    | `concurrent-runs.workflow.ts`    | two concurrent runs stay on their own participant inbox                                               |
+| Scenario             | Workflow file                    | What it proves                                                                                               |
+| -------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `plan-devs-review`   | `plan-devs-review.workflow.ts`   | plan → three sequential developers → reviewer in one shared temp workspace                                   |
+| `report-contract`    | `report-contract.workflow.ts`    | valid report satisfies `validate` (`planPath` + three `developers`); an invalid report fails the node        |
+| `missing-report`     | `missing-report.workflow.ts`     | idle worker without a report: two durable reminders, then a clear missing-report failure                     |
+| `cancel-timeout`     | `cancel-timeout.workflow.ts`     | cancel and node timeout mid-run: interrupt, close, closed attempt row, no live terminal                      |
+| `restart-adopt`      | `restart-adopt.workflow.ts`      | killed runner then resume: adopt the live worker, one launch, no duplicate                                   |
+| `retained-worker`    | `retained-worker.workflow.ts`    | `workerRetention: "always"` keeps the worker for the run; the terminal run closes it, its row, and the inbox |
+| `nested-coordinator` | `nested-coordinator.workflow.ts` | one workflow co-agent spawns two trivial workers itself through the real `pi-co-agent` API                   |
+| `concurrent-runs`    | `concurrent-runs.workflow.ts`    | two concurrent runs stay on their own participant inbox                                                      |
 
 `parallel-fanout` is listed by the runner as **blocked by HCO-85**: graph
 execution is sequential today, so a parallel co-agent fan-out inside one run is

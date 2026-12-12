@@ -75,7 +75,7 @@ export interface CoAgentClient {
   ack(key: string, messageIds: string[]): Promise<CoAgentResult<void>>;
   /**
    * Remove a participant's whole inbox. Only safe once the owning run is
-   * terminal and no retained worker can still report into it.
+   * terminal and no worker of that run can still report into it.
    */
   purgeInbox(key: string): Promise<CoAgentResult<void>>;
   /** Inbox state root the store actually uses; forwarded to spawned children. */

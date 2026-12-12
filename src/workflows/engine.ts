@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { canonicalJson, type JsonValue } from "../state/json.js";
 import { StaleResourceError } from "../state/mutation.js";
 import {
+  CO_AGENT_RUN_CLEANUP_SCHEMA,
   finalizeCoAgentRun,
   runCoAgentNode,
   type CoAgentRuntimeOptions,
@@ -87,6 +88,10 @@ const ABORT_CLEANUP_GRACE_MS = 2_000;
 // mutating after the run cannot see it. Real backends need seconds for that
 // teardown, so the shell escalation bound does not apply.
 const CO_AGENT_ABORT_CLEANUP_GRACE_MS = 60_000;
+// A teardown that outran the abort grace is still running when the run goes
+// terminal. Terminal cleanup joins it under this bound before it closes
+// anything itself, so the node's own close is never raced by a duplicate one.
+const CO_AGENT_TERMINAL_TEARDOWN_JOIN_MS = 60_000;
 const MAX_SETTINGS_ROUTE_RETRIES = 16;
 
 type NodeExecution = {
@@ -138,6 +143,12 @@ export class WorkflowEngine {
   private readonly onEvent?: WorkflowEngineOptions["onEvent"];
   private readonly onRunStarted?: WorkflowEngineOptions["onRunStarted"];
   private readonly coAgentRuntime: Omit<CoAgentRuntimeOptions, "store">;
+  /**
+   * Co-agent node teardowns that outran the abort grace and are still running
+   * in this runner process. Terminal cleanup joins them so it never closes a
+   * worker the node is already closing (HCO-155).
+   */
+  private readonly pendingCoAgentTeardowns = new Set<Promise<void>>();
   /** Set once a co-agent node runs, so terminal cleanup never loads its transport. */
   private coAgentUsed = false;
   private activeAbort: AbortController | null = null;
@@ -1092,7 +1103,10 @@ export class WorkflowEngine {
           const settled = await settlesWithin(dispatchSettled, cleanup.graceMs);
           if (!settled && cleanup.recordsIncompleteCleanup) {
             // Never pretend the worker closed: the run is still going terminal,
-            // so leave a durable fact that the teardown outran the grace.
+            // so leave a durable fact that the teardown outran the grace. The
+            // still-running teardown is joined by terminal cleanup first, so the
+            // node keeps ownership of its own close.
+            this.trackPendingCoAgentTeardown(dispatchSettled);
             await this.recordIncompleteCoAgentCleanup(runId, state, {
               nodeId,
               attemptId,
@@ -1627,8 +1641,8 @@ export class WorkflowEngine {
     delete state.currentSettingsScopeId;
     delete state.currentSettingsChangeNumber;
     delete state.currentSettingsHash;
-    // The co-agent inbox decision is part of the terminal record, so a failed
-    // purge or a retained worker that blocked it is never silent.
+    // The co-agent cleanup decision is part of the terminal record, so a worker
+    // that could not be closed or a failed purge is never silent.
     const coAgentInbox = await this.finalizeCoAgentInbox(runId);
     await this.persist(runId, state, {
       scope: "run",
@@ -1643,20 +1657,52 @@ export class WorkflowEngine {
   }
 
   /**
-   * Terminal-run co-agent cleanup: remove the run's participant inbox only when
-   * no worker can still report into it. Runs that never used a co-agent node
-   * never load the transport module, so a packed consumer without
-   * `@hacooke/pi-co-agent` keeps working. The result is returned for the
-   * terminal event: this method never throws, because the run is already
-   * terminal and a leftover mailbox must not fail it.
+   * Remember a co-agent teardown that is still running after the abort grace.
+   * The entry removes itself on settlement, so the set only ever names work
+   * that terminal cleanup still has to join.
+   */
+  private trackPendingCoAgentTeardown(teardown: Promise<void>): void {
+    this.pendingCoAgentTeardowns.add(teardown);
+    void teardown.then(
+      () => this.pendingCoAgentTeardowns.delete(teardown),
+      () => this.pendingCoAgentTeardowns.delete(teardown),
+    );
+  }
+
+  /**
+   * Wait for in-flight co-agent teardowns before terminal cleanup writes any
+   * close of its own. Bounded so a backend that never answers cannot hold the
+   * terminal event forever; cleanup closes whatever is still left after the
+   * bound, and the close path is idempotent for a terminal that already went.
+   */
+  private async settlePendingCoAgentTeardowns(): Promise<void> {
+    if (this.pendingCoAgentTeardowns.size === 0) return;
+    await settlesWithin(
+      Promise.all(this.pendingCoAgentTeardowns).then(() => undefined),
+      CO_AGENT_TERMINAL_TEARDOWN_JOIN_MS,
+    );
+  }
+
+  /**
+   * Terminal-run co-agent cleanup: close every worker the run owns, then remove
+   * the run's participant inbox once no attempt row is left open. Runs that
+   * never used a co-agent node never load the transport module, so a packed
+   * consumer without `@hacooke/pi-co-agent` keeps working. The result is returned
+   * for the terminal event: this method never throws, because the run is already
+   * terminal and a worker or mailbox it could not settle must not fail it.
    *
-   * The purge runs before the terminal event commits so its outcome is durable.
-   * A crash between the two leaves a non-terminal run whose inbox is recreated on
-   * the next attempt, and no retained worker is affected because a retained
-   * worker never purges.
+   * The closes and the purge run before the terminal event commits so their
+   * outcome is durable. A crash after the closes but before the commit leaves a
+   * non-terminal run whose inbox is recreated on the next attempt and whose
+   * workers are already closed; only a row whose close failed is still open, and
+   * the next cleanup pass retries it.
    */
   private async finalizeCoAgentInbox(runId: string): Promise<JsonValue | undefined> {
     if (!this.coAgentUsed) return undefined;
+    // Join a teardown that outran the abort grace before closing anything: the
+    // node is already closing that worker, and a second close would repeat an
+    // uncertain side effect on the same terminal.
+    await this.settlePendingCoAgentTeardowns();
     try {
       return (await finalizeCoAgentRun({
         ...this.coAgentRuntime,
@@ -1667,8 +1713,9 @@ export class WorkflowEngine {
       // Cleanup is best effort, but the reason is recorded with the terminal
       // event instead of being dropped.
       return {
-        schema: "pi-workflows.co-agent-run-cleanup.v1",
+        schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
         purged: false,
+        closed: [],
         retained: [],
         error: errorMessage(error),
       } as unknown as JsonValue;

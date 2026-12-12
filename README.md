@@ -370,10 +370,11 @@ validation and a failure branch; start it by the exact ref
 `builtin:co-agent-reviewed`. Co-agent nodes require the `@hacooke/pi-co-agent`
 runtime; see the [co-agent reference](docs/CO_AGENT.md). A worker reports
 progress and its final outcome through the `workflow_status` tool. Missing a
-final report fails the node after bounded reminders. A retained worker is left
-for manual inspection, or closure, in its terminal backend. Inspect the attempt
-rows without SQL and stop a retained or ambiguous row from blocking the run
-inbox:
+final report fails the node after bounded reminders. `workerRetention` decides
+what a node keeps while the run is active, never what survives it: the terminal
+run closes every worker it owns, closes the attempt rows, and purges the run
+inbox. Inspect the attempt rows without SQL, and settle a row that a failed
+close left open:
 
 ```bash
 pi-workflows co-agent list            # every run with an attempt

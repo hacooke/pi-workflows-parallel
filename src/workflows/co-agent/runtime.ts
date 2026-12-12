@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SpawnCoAgentParams } from "@hacooke/pi-co-agent";
-import { coAgentDisplayLabel } from "../../state/co-agent.js";
+import { coAgentDisplayLabel, coAgentInboxKeyFromTerminal } from "../../state/co-agent.js";
 import { canonicalJson, type JsonValue } from "../../state/json.js";
 import { CancelledError, errorMessage, isClaimLostError, TimeoutError } from "../errors.js";
 import {
@@ -121,8 +121,10 @@ export const CO_AGENT_RECOVERY_KEY_PREFIX = "co-agent:recovery:";
 export const CO_AGENT_RECOVERY_SCHEMA = "pi-workflows.co-agent-recovery.v1";
 
 /**
- * A retained worker is a deliberate leftover, so it is recorded with the exact
- * next step an operator has. One update per node, overwritten as outcomes change.
+ * Durable note for a worker the node did not close: one kept by
+ * `workerRetention` for the rest of this run, or one whose close failed so its
+ * row stays open for terminal-run cleanup. One update per node, overwritten as
+ * outcomes change; it always names the exact next step that exists.
  */
 export const CO_AGENT_RETENTION_UPDATE_TYPE = "co-agent.retention";
 export const CO_AGENT_RETENTION_KEY_PREFIX = "co-agent:retention:";
@@ -334,13 +336,27 @@ export async function runCoAgentNode(
     }
     // Interrupt first so the worker stops its current turn, then close it.
     // Both are pi-co-agent calls; the runtime never runs a backend command.
-    await client.interrupt(worker.backendId);
+    // Interrupt is best effort: a worker that refuses the steer can still be
+    // closed, and the close below is what decides the outcome.
+    try {
+      await client.interrupt(worker.backendId);
+    } catch {
+      // Best effort: the close is the authoritative signal.
+    }
     const closed = await client.close(worker.backendId, { inboxKey: worker.inboxKey });
-    const closeError = closed.ok ? undefined : closed.error;
-    const recorded = joinErrors(error, closeError);
+    if (!closed.ok) {
+      // Keep the row open. Terminal cleanup finds the workers it must close
+      // through open attempt rows, so closing this one would hide a worker that
+      // is not proven gone and could still be live (HCO-155). The failure is
+      // recorded durably and terminal cleanup retries the close.
+      await publishUpdate(
+        closeFailureNote(nodeId, boundAttemptId, worker, outcome, retention, closed.error, error),
+      );
+      return;
+    }
     await store.closeCoAgentAttempt(runId, {
       attemptId: boundAttemptId,
-      ...(recorded === undefined ? {} : { error: recorded }),
+      ...(error === undefined ? {} : { error }),
     });
   };
 
@@ -584,12 +600,20 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
     // neither a live worker nor an open row. The worker is best-effort cleaned
     // up; the row records why, so the next attempt gets a clear blocker instead
     // of silent corruption.
-    if (worker !== undefined) await discardWorker(client, worker);
-    else if (spawnedBackendId !== undefined) {
-      await discardWorker(client, { backendId: spawnedBackendId });
+    const target =
+      worker ?? (spawnedBackendId === undefined ? undefined : { backendId: spawnedBackendId });
+    const discarded = target === undefined ? true : await discardWorker(client, target);
+    if (discarded) {
+      await closeLaunchRow(store, runId, attemptId, errorMessage(error));
+      throw error;
     }
-    await closeLaunchRow(store, runId, attemptId, errorMessage(error));
-    throw error;
+    // A close that did not prove the worker gone keeps the row open: terminal
+    // cleanup retries that close and only then closes the row, so a failed
+    // launch can never hide a live worker behind a closed row (HCO-155).
+    if (isClaimLostError(error)) throw error;
+    throw new Error(
+      `${errorMessage(error)} (the spawned worker could not be proven closed, so its attempt row stays open for terminal-run cleanup)`,
+    );
   }
 
   /* istanbul ignore if -- the launch block either records the worker or throws */
@@ -745,11 +769,16 @@ function assertReportContractData(
 }
 
 /**
- * Whether the worker must be closed after a terminal outcome.
+ * Whether the node must close its worker when the node reaches a terminal
+ * outcome.
  *
  * `never`: close every time. `always`: never auto-close; the terminal stays for
- * inspection. `on-success`: keep only after `completed`. `on-failure`: keep
- * only after a non-success outcome.
+ * inspection while the run is still active. `on-success`: keep only after
+ * `completed`. `on-failure`: keep only after a non-success outcome.
+ *
+ * Retention is a within-run decision only. Whatever it keeps is closed by the
+ * terminal-run cleanup, because a worker of a finished run cannot report to
+ * anyone and must not look like active work (HCO-155).
  */
 export function shouldCloseWorker(
   retention: CoAgentWorkerRetention,
@@ -1044,7 +1073,40 @@ function retentionNote(
       nextStep:
         worker === undefined
           ? `No worker identity was recorded for attempt ${attemptId}, so there is nothing to inspect.`
-          : `Terminal ${terminal} (backend ${worker.backendId}) was kept by workerRetention: ${retention}. Inspect or close it in your terminal backend, then mark attempt ${attemptId} closed with pi-workflows co-agent close <runId> ${nodeId} ${attemptId} so it stops keeping the run inbox. That close writes the durable row only and never kills the worker.`,
+          : `Terminal ${terminal} (backend ${worker.backendId}) was kept by workerRetention: ${retention} for the rest of this run. The engine interrupts and closes it when the run goes terminal, and cannot keep it past that. Inspect it now if the run is still active; pi-workflows co-agent close <runId> ${nodeId} ${attemptId} marks the durable row closed after the worker is gone.`,
+    },
+  };
+}
+
+/**
+ * Durable record of a worker the node could not close.
+ *
+ * The attempt row stays open on purpose, so this note is the one place that
+ * names the failure and the retry path: terminal-run cleanup closes the worker
+ * and only then closes the row.
+ */
+function closeFailureNote(
+  nodeId: string,
+  attemptId: string,
+  worker: CoAgentWorker,
+  outcome: CoAgentWorkerOutcome,
+  retention: CoAgentWorkerRetention,
+  closeError: string,
+  nodeError: string | undefined,
+): WorkflowUpdateInput {
+  return {
+    type: CO_AGENT_RETENTION_UPDATE_TYPE,
+    key: `${CO_AGENT_RETENTION_KEY_PREFIX}${nodeId}`,
+    data: {
+      schema: CO_AGENT_RETENTION_SCHEMA,
+      attemptId,
+      outcome,
+      retention,
+      terminalName: worker.terminalName,
+      backendId: worker.backendId,
+      closeError,
+      ...(nodeError === undefined ? {} : { error: nodeError }),
+      nextStep: `Terminal ${worker.terminalName} (backend ${worker.backendId}) was not closed when node ${nodeId} ended: ${closeError}. Attempt ${attemptId} stays open so terminal-run cleanup retries the close; if that close also fails, the row stays open with the reason and keeps the run inbox.`,
     },
   };
 }
@@ -1319,26 +1381,32 @@ async function durableSettledReason(
 }
 
 /**
- * Best-effort worker discard for a launch that cannot be recorded. Interrupt and
- * close failures are ignored: the caller is already failing the node, and the
- * durable row records the launch error so the next attempt gets a blocker.
+ * Best-effort worker discard for a launch that cannot be recorded.
+ *
+ * Returns true only when the close proved the worker gone. An interrupt failure
+ * is ignored (the close decides), but a close failure means the worker may still
+ * be live, so the caller must keep the attempt row open: terminal cleanup finds
+ * the worker through that row. The launch error itself is still the error the
+ * node reports.
  */
 async function discardWorker(
   client: CoAgentClient,
   worker: { backendId: string; inboxKey?: string },
-): Promise<void> {
+): Promise<boolean> {
   try {
     await client.interrupt(worker.backendId);
   } catch {
     // Best effort: the terminal may already be gone.
   }
   try {
-    await client.close(
+    const closed = await client.close(
       worker.backendId,
       worker.inboxKey === undefined ? {} : { inboxKey: worker.inboxKey },
     );
+    return closed.ok;
   } catch {
-    // Best effort: the launch error is the error worth reporting.
+    // Not proven gone: keep the row open so terminal cleanup can retry.
+    return false;
   }
 }
 
@@ -1370,133 +1438,295 @@ function abortError(signal: AbortSignal): Error {
   return reason instanceof Error ? reason : new CancelledError(String(reason));
 }
 
-function joinErrors(...errors: Array<string | undefined>): string | undefined {
-  const parts = errors.filter((error): error is string => error !== undefined && error !== "");
-  return parts.length === 0 ? undefined : parts.join("; ");
-}
-
-/** Durable attempt rows of one terminal run, used for the inbox decision. */
+/**
+ * Durable attempt surface of one terminal run.
+ *
+ * Terminal cleanup closes the worker and then the row, so the store seam is the
+ * open-attempt read plus the close write; nothing else is needed and nothing
+ * else is touched.
+ */
 export type CoAgentRunStore = {
   findOpenCoAgentAttempts(runId: string): CoAgentAttemptRecord[] | Promise<CoAgentAttemptRecord[]>;
+  closeCoAgentAttempt(
+    runId: string,
+    request: CoAgentCloseRequest,
+  ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
 };
 
-/** Outcome of the terminal-run inbox cleanup. */
+/**
+ * Outcome of the terminal-run cleanup.
+ *
+ * `closed` and `retained` name attempts as `node:attempt:terminal:backend`, the
+ * same identity the operator commands print, so a reader never has to join two
+ * payloads. An attempt is in exactly one list: closed means its worker was
+ * interrupted and closed (or was already gone) and its durable row is closed.
+ */
 export type CoAgentRunCleanupResult = {
   schema: typeof CO_AGENT_RUN_CLEANUP_SCHEMA;
-  /** True only when the run's participant inbox was removed. */
+  /** True only when every owned worker is settled and the run inbox was removed. */
   purged: boolean;
-  /** Attempts kept open by retention or ambiguity; their mail must survive. */
+  /** Attempts this cleanup closed, worker first, then row. */
+  closed: string[];
+  /** Attempts still open; their worker may still be live, so their mail survives. */
   retained: string[];
+  /** Why an attempt stayed open, or why the inbox was kept. Never silent. */
   error?: string;
 };
 
 /**
- * Terminal-run cleanup: purge the run's orchestrator inbox only when no worker
- * can still report into it.
+ * Terminal-run cleanup: no co-agent worker outlives its terminal run.
  *
- * An open attempt row is not enough on its own: a retained row whose terminal is
- * already gone, or an ambiguous row whose candidates are all gone, will never
- * report again and must not keep the mailbox forever. Each open row is therefore
- * probed: a live terminal keeps the inbox, and a row whose worker provably no
- * longer exists (or whose terminal is finished) does not. A probe that cannot
- * answer keeps the inbox, and the reason travels in `error`.
+ * A run reaching `completed`, `failed`, `timed_out`, or `cancelled` owns every
+ * worker it launched, including one its node deliberately retained. Cleanup
+ * therefore closes each live worker through the same supported path the node
+ * uses and the operator command documents — interrupt the current turn, then
+ * `pi-co-agent` close — and only then closes the durable attempt row. Nothing
+ * here runs a backend command and nothing here spawns or messages a worker.
  *
- * Best effort by contract: the run is already terminal, so a cleanup failure
- * must never turn a finished run into a failed one. The result is recorded by
- * the caller instead of thrown.
+ * A worker that cannot be closed leaves its row open and its mailbox alive, and
+ * the failure is named in `error`; cleanup never claims a close that did not
+ * happen. A worker the backend no longer knows can never report again, so its
+ * row is closed instead of being kept as evidence.
+ *
+ * Idempotent on replay: a second pass finds no open row, so it closes nothing
+ * and only tries the inbox purge again. Best effort by contract: the run is
+ * already terminal, so a cleanup failure is recorded in the result and never
+ * thrown.
  */
 export async function finalizeCoAgentRun(options: {
   client?: CoAgentClient;
   store: CoAgentRunStore;
   runId: string;
 }): Promise<CoAgentRunCleanupResult> {
-  const empty = (error: string): CoAgentRunCleanupResult => ({
+  const result: CoAgentRunCleanupResult = {
     schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
     purged: false,
+    closed: [],
     retained: [],
-    error,
-  });
+  };
+  const errors: string[] = [];
+  const finish = (): CoAgentRunCleanupResult =>
+    errors.length === 0 ? result : { ...result, error: errors.join("; ") };
+
   let open: CoAgentAttemptRecord[];
   try {
     open = await options.store.findOpenCoAgentAttempts(options.runId);
   } catch (error) {
-    // Without the durable answer the safe move is to keep every mailbox.
-    return empty(`co-agent attempt lookup failed: ${errorMessage(error)}`);
+    // Without the durable answer the safe move is to close no worker and keep
+    // every mailbox.
+    errors.push(`co-agent attempt lookup failed: ${errorMessage(error)}`);
+    return finish();
   }
   let client: CoAgentClient;
   try {
     client = options.client ?? defaultCoAgentClient();
   } catch (error) {
-    // No transport, no purge: the mailbox stays and the reason is recorded.
-    return empty(`co-agent transport unavailable: ${errorMessage(error)}`);
+    // No transport means no close and no purge: keep the rows and say why.
+    result.retained.push(...open.map(attemptCleanupLabel));
+    errors.push(`co-agent transport unavailable: ${errorMessage(error)}`);
+    return finish();
   }
-  if (open.length === 0) {
-    try {
-      const purged = await client.purgeInbox(coAgentOrchestratorKey(options.runId));
-      if (!purged.ok) return empty(`co-agent inbox purge failed: ${purged.error}`);
-      return { schema: CO_AGENT_RUN_CLEANUP_SCHEMA, purged: true, retained: [] };
-    } catch (error) {
-      return empty(`co-agent inbox purge failed: ${errorMessage(error)}`);
+
+  // Rows with a recorded worker go first: that row owns the exact backend id
+  // and inbox key, so an identity-less row cannot close the same terminal under
+  // a derived key first.
+  const ordered = [...open].sort(
+    (left, right) => Number(left.backendId === undefined) - Number(right.backendId === undefined),
+  );
+  // Every worker is closed once, even when duplicate or adopted rows name it.
+  // A failed close is remembered too, so a second row does not repeat an
+  // uncertain side effect on the same terminal.
+  const closedWorkers = new Set<string>();
+  const failedWorkers = new Map<string, string>();
+  for (const attempt of ordered) {
+    const outcome = await closeAttemptAtTerminalRun({
+      client,
+      store: options.store,
+      runId: options.runId,
+      attempt,
+      closedWorkers,
+      failedWorkers,
+    });
+    if (outcome.closed) result.closed.push(attemptCleanupLabel(attempt));
+    else {
+      result.retained.push(attemptCleanupLabel(attempt));
+      if (outcome.error !== undefined) errors.push(outcome.error);
     }
   }
-  const retained: string[] = [];
-  const unresolved: string[] = [];
-  for (const attempt of open) {
-    const probe = await probeOpenAttempt(client, attempt);
-    if (probe.error !== undefined) unresolved.push(probe.error);
-    if (probe.live) {
-      retained.push(
-        `${attempt.nodeId}:${attempt.attemptId}:${attempt.terminalName}${
-          attempt.backendId === undefined ? "" : `:${attempt.backendId}`
-        }`,
-      );
+
+  // The mailbox decision reads the store again instead of trusting the loop: a
+  // row whose close failed is still open there, and only a store that answers
+  // "no open row" proves no worker can report into this inbox.
+  let remaining: CoAgentAttemptRecord[];
+  try {
+    remaining = await options.store.findOpenCoAgentAttempts(options.runId);
+  } catch (error) {
+    errors.push(`co-agent attempt lookup after cleanup failed: ${errorMessage(error)}`);
+    return finish();
+  }
+  if (remaining.length > 0) {
+    for (const attempt of remaining) {
+      const label = attemptCleanupLabel(attempt);
+      if (!result.retained.includes(label)) result.retained.push(label);
     }
+    return finish();
   }
-  if (retained.length > 0 || unresolved.length > 0) {
-    return {
-      schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
-      purged: false,
-      retained,
-      ...(unresolved.length === 0 ? {} : { error: unresolved.join("; ") }),
-    };
-  }
+
   try {
     const purged = await client.purgeInbox(coAgentOrchestratorKey(options.runId));
-    if (!purged.ok) return empty(`co-agent inbox purge failed: ${purged.error}`);
-    return { schema: CO_AGENT_RUN_CLEANUP_SCHEMA, purged: true, retained: [] };
+    if (purged.ok) result.purged = true;
+    else errors.push(`co-agent inbox purge failed: ${purged.error}`);
   } catch (error) {
-    return empty(`co-agent inbox purge failed: ${errorMessage(error)}`);
+    errors.push(`co-agent inbox purge failed: ${errorMessage(error)}`);
   }
+  return finish();
+}
+
+/** One attempt's stable identity in the cleanup payload and the operator CLI. */
+function attemptCleanupLabel(attempt: CoAgentAttemptRecord): string {
+  const backend = attempt.backendId === undefined ? "" : `:${attempt.backendId}`;
+  return `${attempt.nodeId}:${attempt.attemptId}:${attempt.terminalName}${backend}`;
+}
+
+/** What terminal cleanup did with one attempt. */
+type AttemptCleanupOutcome = { closed: boolean; error?: string };
+
+/**
+ * Close one attempt's worker, then its row.
+ *
+ * A recorded backend id is closed directly: the close call decides whether the
+ * worker is settled, because it is idempotent and returns ok for a terminal that
+ * is finished, killed, or not found, and an error only when the worker is not
+ * proven closed. The probe is therefore never used as proof of absence — it only
+ * supplies the terminal name and inbox key when it answers.
+ *
+ * A row without a recorded backend id searches the deterministic attempt hash
+ * across both listing scopes and closes every match that is not already gone.
+ * Only `finished`/`killed` prove the worker dead; `live`, `starting`, and
+ * `restarting` are all closed by the same close call, which reports an error
+ * rather than letting an unproven worker outlive the run. A listing that cannot
+ * answer proves nothing, so the row stays open with its mailbox.
+ */
+async function closeAttemptAtTerminalRun(input: {
+  client: CoAgentClient;
+  store: CoAgentRunStore;
+  runId: string;
+  attempt: CoAgentAttemptRecord;
+  closedWorkers: Set<string>;
+  failedWorkers: Map<string, string>;
+}): Promise<AttemptCleanupOutcome> {
+  const { client, attempt } = input;
+  const targets: Array<{ backendId: string; terminalName: string; inboxKey?: string }> = [];
+  if (attempt.backendId !== undefined) {
+    // The close call decides, never the probe: a typed probe error or a
+    // non-`live` state such as `starting` is not proof that the worker is gone.
+    // `close` reports ok for a terminal that is finished, killed, or missing,
+    // and an error only when it cannot prove the worker closed.
+    const terminalName =
+      (await probeTerminalName(client, attempt.backendId)) ?? attempt.terminalName;
+    targets.push({
+      backendId: attempt.backendId,
+      terminalName,
+      inboxKey:
+        attempt.inboxKey ??
+        coAgentInboxKeyFromTerminal({ backendId: attempt.backendId, terminalName }),
+    });
+  } else {
+    try {
+      const candidates = await findCandidates(
+        client,
+        attempt.orchestratorKey,
+        coAgentAttemptHash(attempt),
+      );
+      for (const candidate of candidates) {
+        // Only a proven-dead worker is skipped. `starting`/`restarting` are not
+        // proof of absence: closing them either succeeds or keeps the row open.
+        if (candidate.state === "finished" || candidate.state === "killed") continue;
+        targets.push({
+          backendId: candidate.backendId,
+          terminalName: candidate.terminalName ?? attempt.terminalName,
+          inboxKey: candidate.inboxKey,
+        });
+      }
+    } catch (error) {
+      // An unreadable probe proves nothing: keep the row and its mailbox.
+      return {
+        closed: false,
+        error: `co-agent attempt ${attempt.attemptId} worker probe failed at terminal run cleanup: ${errorMessage(error)}`,
+      };
+    }
+  }
+
+  for (const target of targets) {
+    if (input.closedWorkers.has(target.backendId)) continue;
+    const failed = input.failedWorkers.get(target.backendId);
+    if (failed !== undefined) {
+      return {
+        closed: false,
+        error: `co-agent worker ${target.terminalName} (backend ${target.backendId}) was already left open at terminal run cleanup: ${failed}`,
+      };
+    }
+    // Interrupt first so the worker stops its current turn, then close it. Both
+    // are pi-co-agent calls; the runtime never runs a backend command.
+    try {
+      await client.interrupt(target.backendId);
+    } catch {
+      // Interrupt is best effort: the close below decides the outcome.
+    }
+    const closeError = await closeWorker(client, target);
+    if (closeError !== undefined) {
+      input.failedWorkers.set(target.backendId, closeError);
+      return {
+        closed: false,
+        error: `co-agent worker ${target.terminalName} (backend ${target.backendId}) was not closed at terminal run cleanup: ${closeError}`,
+      };
+    }
+    input.closedWorkers.add(target.backendId);
+  }
+
+  try {
+    await input.store.closeCoAgentAttempt(input.runId, { attemptId: attempt.attemptId });
+  } catch (error) {
+    return {
+      closed: false,
+      error:
+        targets.length === 0
+          ? `co-agent attempt ${attempt.attemptId} row could not be closed at terminal run cleanup: ${errorMessage(error)}`
+          : `co-agent attempt ${attempt.attemptId} worker ${attempt.terminalName} was closed but its row could not be closed at terminal run cleanup: ${errorMessage(error)}`,
+    };
+  }
+  return { closed: true };
 }
 
 /**
- * Whether an open attempt can still report. A recorded backend id is asked
- * directly; a row without one is searched by its deterministic hash, exactly
- * like node recovery. `error` means the probe could not answer.
+ * Terminal name the backend reports for one recorded backend id, or `undefined`
+ * when it cannot answer. Only a name is read here: the close call, not the
+ * probe, decides whether the worker is settled.
  */
-export async function probeOpenAttempt(
+async function probeTerminalName(
   client: CoAgentClient,
-  attempt: CoAgentAttemptRecord,
-): Promise<{ live: boolean; error?: string }> {
-  if (attempt.backendId !== undefined) {
-    const info = await client.getTerminal(attempt.backendId);
-    if (!info.ok) {
-      // A terminal the backend does not know can never report again.
-      return { live: false };
-    }
-    return { live: info.value.state === "live" };
-  }
+  backendId: string,
+): Promise<string | undefined> {
   try {
-    const candidates = await findCandidates(
-      client,
-      attempt.orchestratorKey,
-      coAgentAttemptHash(attempt),
+    const info = await client.getTerminal(backendId);
+    return info.ok ? info.value.name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Close one live worker; the error text is the reason a row stays open. */
+async function closeWorker(
+  client: CoAgentClient,
+  target: { backendId: string; inboxKey?: string },
+): Promise<string | undefined> {
+  try {
+    const closed = await client.close(
+      target.backendId,
+      target.inboxKey === undefined ? {} : { inboxKey: target.inboxKey },
     );
-    return { live: candidates.some((candidate) => candidate.state === "live") };
+    return closed.ok ? undefined : closed.error;
   } catch (error) {
-    return {
-      live: false,
-      error: `co-agent ${attempt.attemptId} probe failed: ${errorMessage(error)}`,
-    };
+    return errorMessage(error);
   }
 }

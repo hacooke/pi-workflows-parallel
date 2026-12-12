@@ -279,6 +279,12 @@ function workflowDefinitions(modules, options) {
           role: "live transport worker",
           prompt: reportPrompt,
           allowedTools: ["read"],
+          reportSchema: {
+            type: "object",
+            properties: { checked: { type: "array", items: { type: "string" } } },
+            required: ["checked"],
+            additionalProperties: false,
+          },
           validate: validateReportData,
           workerRetention: "never",
           timeoutMs: NODE_TIMEOUT_MS,
@@ -298,6 +304,7 @@ function workflowDefinitions(modules, options) {
           role: "live worker without a report",
           prompt: missingReportPrompt,
           allowedTools: ["read"],
+          reportData: "none",
           onMissingReport: "remind",
           // One reminder in the live run: the automated suite covers the
           // default two-then-fail budget without spending extra model turns.
@@ -319,6 +326,7 @@ function workflowDefinitions(modules, options) {
           role: "live cancellable worker",
           prompt: longTaskPrompt,
           allowedTools: ["read", "bash"],
+          reportData: "none",
           workerRetention: "never",
           timeoutMs: NODE_TIMEOUT_MS,
           ...base,
@@ -336,6 +344,12 @@ function workflowDefinitions(modules, options) {
           role: "live resumable worker",
           prompt: resumePrompt,
           allowedTools: ["read", "bash"],
+          reportSchema: {
+            type: "object",
+            properties: { resumed: { type: "boolean" } },
+            required: ["resumed"],
+            additionalProperties: false,
+          },
           workerRetention: "never",
           timeoutMs: NODE_TIMEOUT_MS,
           ...base,
