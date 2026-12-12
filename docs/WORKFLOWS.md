@@ -1227,7 +1227,9 @@ The graph:
 
 1. `plan` runs the planner with only `read`, `grep`, `find`, and `ls`. It
    returns validated `summary`, `steps`, `files`, `tests`, and `risks` data, and
-   its prompt forbids creating, modifying, deleting, or moving a file.
+   its prompt forbids creating, modifying, deleting, or moving a file. When the
+   repository has no test tooling, the plan's `tests` list names the runnable
+   fallback instead of being empty.
 2. When `approvalMode` is `human` and `requirePlanApproval` is true, `approvePlan`
    parks on a protected human decision with `continue`, `replan` plus exact
    instructions, and `stop`. `replan` returns to the planner within
@@ -1244,12 +1246,16 @@ The graph:
    `bash` because tests need it, which is write-capable; the tool allowlist
    cannot express read-only-with-command-execution, so the prompt states that
    enforcement is prompt-only and that editing is forbidden. The report lists
-   every exact command and exit code. A passing report needs at
+   every exact command and exit code. When the repository has no test tooling at
+   all, the tester must verify with a command that actually runs, such as
+   `node --experimental-strip-types -e ...` or a direct runtime assertion, and
+   state in notes which form of verification it used. A passing report needs at
    least one command. Both that rule and every other report-shape rule are in the
    worker's JSON Schema, so the `workflow_status` tool rejects a bad report before
    it is acked. The one remaining validator rule, "a passing report cannot carry
    a non-zero exit code", compares a boolean with a nested numeric field and is
-   not expressible in the report-schema subset; the tester prompt states it.
+   not expressible in the report-schema subset; the tester prompt states it, and
+   it also forbids listing a non-zero exit code in a `passed: true` report.
 5. A failed verification routes back to `implement` with the exact failing
    commands, within `maxRepairRounds` failed verification reports. The bound
    counts failures, not visits: a passing verification never consumes a repair.

@@ -521,6 +521,7 @@ function plannerPrompt(context: WorkflowNodeContext): string {
         ]),
     ...REPORT_RULES,
     "Report every file you expect to change and every test the verifier should run.",
+    "When the repository has no test tooling, name that fallback in tests instead of leaving the list empty: a command that can actually run here, for example node --experimental-strip-types -e '<runtime assertion>' against the changed code, or a direct runtime assertion, and say in risks that no configured check command exists. Never name a command the repository cannot run, and never leave tests empty when the change is verifiable.",
     `The run title is: build: ${firstLine(input.task)}`,
   ].join("\n");
 }
@@ -576,6 +577,9 @@ function testerPrompt(context: WorkflowNodeContext): string {
     "Your tools include bash only so you can run tests and inspect the tree; the allowlist cannot restrict bash to read-only commands, so this is prompt-only enforcement.",
     "Editing is forbidden in this step: never use bash, or any other tool, to create, modify, delete, or move a file. Do not fix failures yourself. Do not install new dependencies, change git state, or run publication commands.",
     "Run the plan's tests that apply to this change, plus the repository's own relevant check command. Record the exact command and its exit code.",
+    "No-tooling fallback: when the repository has no test tooling — no test runner, no package.json test script, and no configured check command — do not invent a command that cannot run. Verify the change with a command that actually runs and exits 0, for example node --experimental-strip-types -e '<runtime assertion>' against the changed code, or a direct runtime assertion.",
+    "State plainly in notes which form of verification you used and why the repository had no check command to run.",
+    "Never list a command whose exit code was non-zero in a passed:true report: the workflow refuses a passing report that carries a non-zero exit. If a probe you tried exited non-zero, either report passed false with that real exit code or leave the probe out of commands and explain in notes why it was not a valid check.",
     "",
     ...(plan === undefined ? [] : ["Plan under test:", JSON.stringify(plan), ""]),
     ...(implementation === undefined
