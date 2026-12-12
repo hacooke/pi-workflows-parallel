@@ -8,6 +8,7 @@
  * creates, switches, or removes a worktree or branch.
  */
 
+import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 import path from "node:path";
 import { hasParentSegment } from "../workflows/path-rules.js";
@@ -39,6 +40,17 @@ export const DEFAULT_MAX_REPAIR_ROUNDS = 2;
 export const MAX_MAX_REPAIR_ROUNDS = 5;
 export const DEFAULT_NODE_TIMEOUT_MINUTES = 30;
 export const MAX_NODE_TIMEOUT_MINUTES = 480;
+
+/**
+ * Repository-relative path pattern shared by the parser and every report
+ * schema, so the child `workflow_status` tool rejects the same paths the
+ * authored validator rejects: no absolute form, no `..` segment, and not
+ * whitespace only.
+ */
+export const BUILD_RELATIVE_PATH_PATTERN = String.raw`^(?=.*\S)(?![A-Za-z]:[\\/])(?![\\/])(?!\.\.(?:[\\/]|$))(?!.*[\\/]\.\.(?:[\\/]|$))[\s\S]+$`;
+
+/** Text that must contain a non-whitespace character, matching `nonEmptyText`. */
+export const BUILD_NON_BLANK_TEXT_PATTERN = String.raw`\S`;
 
 export type BuildInput = {
   task: string;
@@ -135,6 +147,28 @@ export type BuildAccepted = {
 
 export type BuildStoppedReason = "plan-stopped" | "review-stopped";
 
+export type BuildBlockedReason = "verification-blocked" | "review-blocked";
+
+/**
+ * Repair accounting for one report: the declared bound and the failures that
+ * consumed it. Counts are failures, not node visits, and a person's
+ * `changes` answers count as review rounds.
+ */
+export type BuildRepairs = {
+  limit: number;
+  verificationFailures: number;
+  reviewFailures: number;
+  humanChangeRounds: number;
+};
+
+/** Evidence one unfinished report keeps from whatever steps already ran. */
+export type BuildEvidence = {
+  plan?: BuildPlan;
+  implementation?: BuildImplementation;
+  verification?: BuildVerification;
+  review?: BuildReview;
+};
+
 export type BuildStopped = {
   schema: typeof BUILD_REPORT_SCHEMA;
   status: "stopped";
@@ -144,10 +178,24 @@ export type BuildStopped = {
   baseBranch: string;
   scope: string;
   authority: BuildAuthority;
-  plan?: BuildPlan;
   decision: BuildDecision;
   rounds: BuildRounds;
-};
+} & BuildEvidence;
+
+export type BuildBlocked = {
+  schema: typeof BUILD_REPORT_SCHEMA;
+  status: "blocked";
+  reason: BuildBlockedReason;
+  task: string;
+  projectCwd: string;
+  baseBranch: string;
+  scope: string;
+  authority: BuildAuthority;
+  repairs: BuildRepairs;
+  /** Human-readable reason the bound was exhausted, naming the failures. */
+  blocker: string;
+  rounds: BuildRounds;
+} & BuildEvidence;
 
 export function record(value: unknown, label: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -220,6 +268,43 @@ export function parseBuildProjectCwd(value: unknown): string {
   return text;
 }
 
+/** Trimmed stdout of one read-only git command, or undefined when it failed. */
+function gitQuery(cwd: string, args: string[]): string | undefined {
+  try {
+    return execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 10_000,
+    }).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reject a directory the run cannot honestly plan, review, or commit against.
+ * The reviewer compares the working tree with `baseBranch`, so both the work
+ * tree and the ref must exist before any worker starts: a typo must fail at
+ * start instead of silently weakening the review.
+ */
+function assertGitRepository(projectCwd: string, baseBranch: string): void {
+  const workTree = gitQuery(projectCwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (workTree !== "true") {
+    throw new Error(
+      "build projectCwd must be inside a git work tree; run the build in the repository checkout or its worktree",
+    );
+  }
+  if (
+    gitQuery(projectCwd, ["rev-parse", "--verify", "--quiet", `${baseBranch}^{commit}`]) ===
+    undefined
+  ) {
+    throw new Error(
+      `build baseBranch must resolve to a commit in projectCwd, received ${JSON.stringify(baseBranch)}`,
+    );
+  }
+}
+
 export function parseBuildAuthority(value: unknown): BuildAuthority {
   const authority = value === undefined ? {} : record(value, "build authority");
   exactKeys(authority, BUILD_AUTHORITY_FIELDS, "build authority");
@@ -272,10 +357,13 @@ export function parseBuildInput(value: unknown): BuildInput {
           1,
           MAX_NODE_TIMEOUT_MINUTES,
         );
+  const projectCwd = parseBuildProjectCwd(input.projectCwd);
+  const baseBranch = nonEmptyText(input.baseBranch, "build baseBranch");
+  assertGitRepository(projectCwd, baseBranch);
   return {
     task: nonEmptyText(input.task, "build task"),
-    projectCwd: parseBuildProjectCwd(input.projectCwd),
-    baseBranch: nonEmptyText(input.baseBranch, "build baseBranch"),
+    projectCwd,
+    baseBranch,
     scope: nonEmptyText(input.scope, "build scope"),
     authority: parseBuildAuthority(input.authority),
     requirePlanApproval: planApproval,
@@ -481,6 +569,37 @@ function parseReportBase(value: Record<string, unknown>): {
   };
 }
 
+/** Whatever evidence an unfinished run left behind, parsed when present. */
+function parseReportEvidence(value: Record<string, unknown>): BuildEvidence {
+  return {
+    ...(value.plan === undefined ? {} : { plan: parseBuildPlan(value.plan) }),
+    ...(value.implementation === undefined
+      ? {}
+      : { implementation: parseBuildImplementation(value.implementation) }),
+    ...(value.verification === undefined
+      ? {}
+      : { verification: parseBuildVerification(value.verification) }),
+    ...(value.review === undefined ? {} : { review: parseBuildReview(value.review) }),
+  };
+}
+
+/** Shared report fields of the two unfinished statuses. */
+const UNFINISHED_REPORT_KEYS = [
+  "schema",
+  "status",
+  "reason",
+  "task",
+  "projectCwd",
+  "baseBranch",
+  "scope",
+  "authority",
+  "plan",
+  "implementation",
+  "verification",
+  "review",
+  "rounds",
+] as const;
+
 export function parseBuildAccepted(value: unknown): BuildAccepted {
   const report = record(value, "build accepted result");
   exactKeys(
@@ -526,25 +645,39 @@ export function parseBuildAccepted(value: unknown): BuildAccepted {
   };
 }
 
+export function parseBuildRepairs(value: unknown): BuildRepairs {
+  const repairs = record(value, "build repairs");
+  exactKeys(
+    repairs,
+    ["limit", "verificationFailures", "reviewFailures", "humanChangeRounds"],
+    "build repairs",
+  );
+  return {
+    limit: integerInRange(repairs.limit, "build repairs limit", 0, MAX_MAX_REPAIR_ROUNDS),
+    verificationFailures: integerInRange(
+      repairs.verificationFailures,
+      "build repairs verificationFailures",
+      0,
+      1_000_000,
+    ),
+    reviewFailures: integerInRange(
+      repairs.reviewFailures,
+      "build repairs reviewFailures",
+      0,
+      1_000_000,
+    ),
+    humanChangeRounds: integerInRange(
+      repairs.humanChangeRounds,
+      "build repairs humanChangeRounds",
+      0,
+      1_000_000,
+    ),
+  };
+}
+
 export function parseBuildStopped(value: unknown): BuildStopped {
   const report = record(value, "build stopped result");
-  exactKeys(
-    report,
-    [
-      "schema",
-      "status",
-      "reason",
-      "task",
-      "projectCwd",
-      "baseBranch",
-      "scope",
-      "authority",
-      "plan",
-      "decision",
-      "rounds",
-    ],
-    "build stopped result",
-  );
+  exactKeys(report, [...UNFINISHED_REPORT_KEYS, "decision"], "build stopped result");
   if (report.schema !== BUILD_REPORT_SCHEMA) {
     throw new Error(`build stopped result schema must be ${BUILD_REPORT_SCHEMA}`);
   }
@@ -559,7 +692,30 @@ export function parseBuildStopped(value: unknown): BuildStopped {
     status: "stopped",
     reason: report.reason,
     ...parseReportBase(report),
-    ...(report.plan === undefined ? {} : { plan: parseBuildPlan(report.plan) }),
     decision: parseBuildDecision(report.decision),
+    ...parseReportEvidence(report),
+  };
+}
+
+export function parseBuildBlocked(value: unknown): BuildBlocked {
+  const report = record(value, "build blocked result");
+  exactKeys(report, [...UNFINISHED_REPORT_KEYS, "repairs", "blocker"], "build blocked result");
+  if (report.schema !== BUILD_REPORT_SCHEMA) {
+    throw new Error(`build blocked result schema must be ${BUILD_REPORT_SCHEMA}`);
+  }
+  if (report.status !== "blocked") {
+    throw new Error("build blocked result status must be blocked");
+  }
+  if (report.reason !== "verification-blocked" && report.reason !== "review-blocked") {
+    throw new Error("build blocked result reason must be verification-blocked or review-blocked");
+  }
+  return {
+    schema: BUILD_REPORT_SCHEMA,
+    status: "blocked",
+    reason: report.reason,
+    ...parseReportBase(report),
+    repairs: parseBuildRepairs(report.repairs),
+    blocker: nonEmptyText(report.blocker, "build blocked result blocker"),
+    ...parseReportEvidence(report),
   };
 }

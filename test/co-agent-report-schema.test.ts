@@ -50,6 +50,72 @@ const VALID_DATA = {
   findings: [{ path: "src/a.ts", severity: "high" }],
 };
 
+/**
+ * Report schema whose finding rule depends on another field, the shape a real
+ * authored contract needs and cannot express without a conditional.
+ */
+const REPORT_SCHEMA_WITH_CONDITIONAL = {
+  type: "object",
+  properties: {
+    verdict: { type: "string", enum: ["approve", "changes_requested"] },
+    summary: { type: "string", minLength: 1 },
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          path: { type: "string", minLength: 1 },
+          severity: { type: "string", enum: ["error", "warning", "info"] },
+        },
+        required: ["path", "severity"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["verdict", "summary", "findings"],
+  additionalProperties: false,
+  allOf: [
+    {
+      type: "object",
+      if: {
+        type: "object",
+        properties: { verdict: { type: "string", enum: ["changes_requested"] } },
+        required: ["verdict"],
+      },
+      // `then` is the JSON Schema keyword, not a thenable property.
+      // oxlint-disable-next-line unicorn/no-thenable
+      then: {
+        type: "object",
+        properties: { findings: { type: "array", minItems: 1 } },
+        required: ["findings"],
+      },
+    },
+    {
+      type: "object",
+      if: {
+        type: "object",
+        properties: { verdict: { type: "string", enum: ["approve"] } },
+        required: ["verdict"],
+      },
+      // oxlint-disable-next-line unicorn/no-thenable
+      then: {
+        type: "object",
+        properties: {
+          findings: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: { severity: { type: "string", enum: ["warning", "info"] } },
+              required: ["severity"],
+            },
+          },
+        },
+        required: ["findings"],
+      },
+    },
+  ],
+} as const;
+
 function node(overrides: Partial<Omit<CoAgentNodeDefinition, "nodeType">> = {}) {
   const contract =
     overrides.reportSchema !== undefined || overrides.reportData !== undefined
@@ -147,6 +213,49 @@ describe("reportSchema definition validation", () => {
     expect(() => node({ reportSchema: { type: "object", title: () => "x" } })).toThrow(
       /reportSchema must be plain JSON/,
     );
+  });
+
+  it("accepts `allOf` and an `if`/`then` conditional so one field can constrain another", () => {
+    const conditional = REPORT_SCHEMA_WITH_CONDITIONAL;
+    expect(coAgentReportSchemaIssues(conditional)).toEqual([]);
+    expect(() => node({ reportSchema: conditional })).not.toThrow();
+    expect(
+      coAgentReportDataIssues(conditional, {
+        verdict: "approve",
+        summary: "fine",
+        findings: [],
+      }),
+    ).toEqual([]);
+    expect(
+      coAgentReportDataIssues(conditional, {
+        verdict: "changes_requested",
+        summary: "fix it",
+        findings: [],
+      }),
+    ).toEqual(["data.findings: must have at least 1 item(s), got 0"]);
+    expect(
+      coAgentReportDataIssues(conditional, {
+        verdict: "approve",
+        summary: "fine",
+        findings: [{ path: "src/a.ts", severity: "error" }],
+      }),
+    ).toEqual(['data.findings[0].severity: expected one of "warning", "info"']);
+  });
+
+  it("rejects a malformed composition instead of ignoring it", () => {
+    expect(() => node({ reportSchema: { type: "object", allOf: [] } })).toThrow(
+      /reportSchema\.allOf must be a non-empty array of schema nodes/,
+    );
+    expect(() => node({ reportSchema: { type: "object", if: { type: "object" } } })).toThrow(
+      /reportSchema\.if and reportSchema\.then must be declared together/,
+    );
+    // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword
+    expect(() => node({ reportSchema: { type: "object", then: { type: "object" } } })).toThrow(
+      /reportSchema\.if and reportSchema\.then must be declared together/,
+    );
+    expect(() =>
+      node({ reportSchema: { type: "object", allOf: [{ type: "object", $ref: "#/x" }] } }),
+    ).toThrow(/reportSchema\.allOf\[0\]\.\$ref is an unsupported keyword/);
   });
 
   it("needs a reportSchema for an example", () => {

@@ -1052,9 +1052,11 @@ each run alone, one after another, in the same directory.
 ```
 
 `task`, `projectCwd`, `baseBranch`, and `scope` are required. `projectCwd` must
-be an absolute, existing directory with no `..` segment. The workflow never
-creates a worktree or branch, so a caller that wants isolation passes a
-worktree that already exists. `requirePlanApproval` defaults to `true`.
+be an absolute, existing directory inside a git work tree, with no `..` segment,
+and `baseBranch` must already resolve to a commit in it; both are checked at
+start, so a typo cannot silently weaken the review. The workflow never creates a
+worktree or branch, so a caller that wants isolation passes a worktree that
+already exists. `requirePlanApproval` defaults to `true`.
 `maxRepairRounds` is an integer from 0 through 5 and defaults to 2.
 `nodeTimeoutMinutes` is an integer from 1 through 480 and defaults to 30.
 Unknown input fields are rejected.
@@ -1073,26 +1075,42 @@ The graph:
    decision with `continue`, `replan` plus exact instructions, and `stop`.
    `replan` returns to the planner; `stop` completes with a `plan-stopped`
    report. The model-facing workflow tool cannot answer this gate.
-3. `implement` edits only inside `projectCwd` with the normal edit tools. Its
-   validated report names every file the run changed, including files changed
-   in an earlier round.
+3. `baseline` records `HEAD` and the current branch before any worker runs, so a
+   worker that commits or switches branches is visible instead of silently kept.
+   `implement` then edits only inside `projectCwd` with the normal edit tools. Its
+   validated report names every file the run changed, including files changed in
+   an earlier round.
 4. `verify` runs the plan's tests and repository checks with read-only tools.
    The report lists every exact command and exit code. A passing report needs at
-   least one command and exit code 0 for all of them.
+   least one command. Both that rule and every other report-shape rule are in the
+   worker's JSON Schema, so the `workflow_status` tool rejects a bad report before
+   it is acked. The one remaining validator rule, "a passing report cannot carry
+   a non-zero exit code", compares a boolean with a nested numeric field and is
+   not expressible in the report-schema subset; the tester prompt states it.
 5. A failed verification routes back to `implement` with the exact failing
-   commands, within `maxRepairRounds`.
+   commands, within `maxRepairRounds` failed verification reports. The bound
+   counts failures, not visits: a passing verification never consumes a repair.
 6. `review` compares the working tree with `baseBranch` and returns a validated
    verdict, summary, and path/severity/summary findings. `approve` cannot carry
-   an `error` finding. `changes_requested` routes back to `implement` within the
-   same bound.
+   an `error` finding, and `changes_requested` needs at least one finding.
+   `changes_requested` routes back to `implement` within the same bound, counted
+   as failed review reports.
 7. After an approving review, `humanReview` parks on a protected human decision
    with `accept`, `changes` plus exact instructions, and `stop`. `changes`
-   starts another implement, verify, and review round. `stop` completes with a
-   `review-stopped` report and no commit.
+   starts another implement, verify, and review round, and counts toward the
+   same `maxRepairRounds` bound as a failed review, so a gate that keeps
+   answering `changes` reaches a `review-blocked` report instead of the step
+   budget. `stop` completes with a `review-stopped` report and no commit.
 8. `accept` routes to `commit` only when `authority.commit` is true, then
-   `finish`. The commit stages only the reported files and writes a
-   `Pi-Build-Run: <runId>` trailer. A retried commit that finds its own trailer
-   adopts the existing commit instead of committing twice.
+   `finish`. The commit action re-reads `authority.commit` and the recorded
+   `accept` answer itself, then stages exactly the reported files and writes a
+   `Pi-Build-Run: <runId>` trailer. It refuses, with a reason in the report, when
+   a reported path is a directory, when a reported path is neither present nor
+   tracked, when the git index already holds staged changes, when the staged set
+   differs from the reported set, or when `HEAD` or the branch moved after
+   `baseline`; the commit never includes work the person did not review, and a
+   dirty index is never committed implicitly. A retried commit that finds its
+   own trailer adopts the existing commit instead of committing twice.
 9. Every worker directory is a `projectCwd` resolver with the normal node
    context shape. The definition snapshot records `projectCwdDynamic` instead of
    a guessed path, and every attempt re-derives and re-validates the directory.
@@ -1102,9 +1120,16 @@ The accepted result uses `schema: "pi-workflows.build-report.v1"` and
 scope, authority, validated plan, implementation, verification, review, both
 human decisions, the commit outcome, and per-step round counts. A stopped result
 uses the same schema with `status: "stopped"`, `reason: "plan-stopped"` or
-`"review-stopped"`, the decision, and any plan that existed. Exhausting the
-repair bound fails the run with a blocker naming the failing commands or error
-findings; accepted working-tree work stays uncommitted.
+`"review-stopped"`, the gate decision, the round counts, and whatever plan,
+implementation, verification, and review evidence already existed. Exhausting
+the repair bound completes through the `blocked` exit with `status: "blocked"`,
+`reason: "verification-blocked"` or `"review-blocked"`, a `repairs` object naming
+the declared `limit` and the real `verificationFailures`, `reviewFailures`, and
+`humanChangeRounds`, a `blocker` sentence, the same evidence, and uncommitted
+working-tree work.
+
+The workflow declares exactly one exit per terminal node — `accepted`,
+`stopped`, and `blocked` — so it can be included as a sub-workflow.
 
 One run owns one directory. A session can hold several `build` runs at once and
 its model turns interleave, but two runs that edit the same directory race on

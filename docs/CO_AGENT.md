@@ -343,25 +343,34 @@ message-only, but prompt text is guidance; tool validation is enforcement.
 
 Supported subset, and nothing else:
 
-| Keyword                   | Applies to          | Meaning                                                                             |
-| ------------------------- | ------------------- | ----------------------------------------------------------------------------------- |
-| `type`                    | every schema node   | Exactly one of `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`. |
-| `properties`              | `object`            | Property name to schema.                                                            |
-| `required`                | `object`            | Property names that must be present; each must be declared in `properties`.         |
-| `additionalProperties`    | `object`            | Only `false`: extra properties are rejected. Omit to allow them.                    |
-| `enum`                    | every type          | Non-empty list of allowed JSON values.                                              |
-| `items`                   | `array`             | Schema every item must satisfy.                                                     |
-| `minItems` / `maxItems`   | `array`             | Item count bounds.                                                                  |
-| `minLength` / `maxLength` | `string`            | Character (code point) count bounds.                                                |
-| `pattern`                 | `string`            | ECMA-262 regular expression the whole value must match.                             |
-| `minimum` / `maximum`     | `number`, `integer` | Inclusive numeric bounds.                                                           |
-| `title` / `description`   | every schema node   | Annotations only; never used for validation.                                        |
+| Keyword                   | Applies to          | Meaning                                                                               |
+| ------------------------- | ------------------- | ------------------------------------------------------------------------------------- |
+| `type`                    | every schema node   | Exactly one of `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`.   |
+| `properties`              | `object`            | Property name to schema.                                                              |
+| `required`                | `object`            | Property names that must be present; each must be declared in `properties`.           |
+| `additionalProperties`    | `object`            | Only `false`: extra properties are rejected. Omit to allow them.                      |
+| `enum`                    | every type          | Non-empty list of allowed JSON values.                                                |
+| `items`                   | `array`             | Schema every item must satisfy.                                                       |
+| `minItems` / `maxItems`   | `array`             | Item count bounds.                                                                    |
+| `minLength` / `maxLength` | `string`            | Character (code point) count bounds.                                                  |
+| `pattern`                 | `string`            | ECMA-262 regular expression searched in the value; anchor it for a whole-value match. |
+| `minimum` / `maximum`     | `number`, `integer` | Inclusive numeric bounds.                                                             |
+| `allOf`                   | every schema node   | Non-empty list of schema nodes the same value must also satisfy.                      |
+| `if` / `then`             | every schema node   | Declared together: when `if` accepts the value, `then` must accept it too.            |
+| `title` / `description`   | every schema node   | Annotations only; never used for validation.                                          |
 
 Every schema node must declare its `type`. An unsupported keyword, a keyword
 that does not apply to the declared type (`items` on a string), a `required`
 name the properties do not declare, an invalid `pattern`, contradictory bounds,
-or a schema above **16 KiB** of canonical JSON is rejected by `coAgent()` with a
-node and field path error — never silently ignored. A TypeBox
+an empty `allOf`, an `if` without its `then` (or the reverse), or a schema above
+**16 KiB** of canonical JSON is rejected by `coAgent()` with a node and field
+path error — never silently ignored.
+
+`allOf` and `if`/`then` exist so a contract whose rule spans two fields can be
+enforced by the child tool. A validator that rejects `verdict:
+"changes_requested"` with no findings is a rule the schema must also express;
+otherwise the tool accepts the value, the node acks it, and the authored
+validator fails the run with an error the model can no longer correct. A TypeBox
 `Type.Object({ ... })` value is a valid schema document as long as it uses this
 subset; the runtime also accepts one built elsewhere, because the definition
 validation is the authority.

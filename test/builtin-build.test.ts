@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -8,6 +7,7 @@ import {
   firstLine,
   parseBuildAccepted,
   parseBuildAuthority,
+  parseBuildBlocked,
   parseBuildCommit,
   parseBuildImplementation,
   parseBuildInput,
@@ -16,12 +16,17 @@ import {
   parseBuildStopped,
   parseBuildVerification,
   type BuildAccepted,
+  type BuildBlocked,
   type BuildReview,
 } from "../src/builtins/build-contract.js";
 import buildWorkflow from "../src/builtins/build.workflow.js";
 import { builtinWorkflowCatalog } from "../src/builtins/catalog.js";
 import { BUILTIN_WORKFLOW_METADATA } from "../src/builtins/metadata.js";
 import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
+import { coAgentReportDataIssues } from "../src/workflows/co-agent/report-schema.js";
+import { coAgentReportContractPrompt } from "../src/workflows/co-agent/runtime.js";
+import { compileWorkflowDefinition } from "../src/workflows/composition.js";
+import { compute, defineWorkflow, includeWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { validateWorkflowDefinition } from "../src/workflows/graph.js";
 import { HumanDecisionStore } from "../src/workflows/human-decision.js";
@@ -30,6 +35,7 @@ import {
   CO_AGENT_RESULT_SCHEMA,
   type ActionNodeDefinition,
   type CoAgentNodeDefinition,
+  type FunctionActionNodeDefinition,
   type CoAgentNodeResult,
   type ComputeNodeDefinition,
   type WorkflowActionContext,
@@ -54,16 +60,16 @@ function context(overrides: Partial<WorkflowNodeContext> = {}): WorkflowNodeCont
   };
 }
 
-function step(nodeId: string, outcome: WorkflowStepRecord["outcome"] = "ok"): WorkflowStepRecord {
+function step(nodeId: string, output: unknown = null): WorkflowStepRecord {
   return {
     attemptId: `attempt-${nodeId}-${Math.random()}`,
     nodeId,
     nodeType: "compute",
-    outcome,
+    outcome: "ok",
     startedAt: "2026-12-12T00:00:00.000Z",
     finishedAt: "2026-12-12T00:00:01.000Z",
     prompt: null,
-    output: undefined,
+    output,
   };
 }
 
@@ -97,10 +103,33 @@ const verification = {
   notes: [],
 };
 
+const failingVerification = {
+  passed: false,
+  commands: [{ command: "npm test -- parser", exitCode: 1, summary: "one failing test" }],
+  notes: [],
+};
+
 const review: BuildReview = {
   verdict: "approve",
   summary: "The change is focused and tested",
   findings: [],
+};
+
+const changesReview = {
+  verdict: "changes_requested",
+  summary: "Needs one more test",
+  findings: [{ path: "src/parser.ts", severity: "warning", summary: "Missing case" }],
+};
+
+const buildInputFields = {
+  task: "Reject the empty value",
+  projectCwd: "/absolute/path/to/repository",
+  baseBranch: "main",
+  scope: "Only the parser and its test",
+  authority: parseBuildAuthority(undefined),
+  requirePlanApproval: true,
+  maxRepairRounds: 2,
+  nodeTimeoutMinutes: 30,
 };
 
 function acceptedReport(overrides: Partial<BuildAccepted> = {}): BuildAccepted {
@@ -123,6 +152,23 @@ function acceptedReport(overrides: Partial<BuildAccepted> = {}): BuildAccepted {
   };
 }
 
+function blockedReport(overrides: Partial<BuildBlocked> = {}): BuildBlocked {
+  return {
+    schema: BUILD_REPORT_SCHEMA,
+    status: "blocked",
+    reason: "verification-blocked",
+    task: "Reject the empty value",
+    projectCwd: "/absolute/path/to/repository",
+    baseBranch: "main",
+    scope: "Only the parser and its test",
+    authority: parseBuildAuthority(undefined),
+    repairs: { limit: 2, verificationFailures: 3, reviewFailures: 0, humanChangeRounds: 0 },
+    blocker: "build repair limit is 2; 3 failed verification report(s) exhausted it.",
+    rounds: { plan: 1, implement: 3, verify: 3, review: 0 },
+    ...overrides,
+  };
+}
+
 describe("built-in build registration", () => {
   it("is a discoverable built-in at revision 1 with one metadata entry", () => {
     expect(builtinWorkflowCatalog.get("build")).toMatchObject({
@@ -140,8 +186,33 @@ describe("built-in build registration", () => {
       new Set(["co-agent", "compute", "checkpoint", "action"]),
     );
     expect(buildWorkflow.name).toBe("build");
-    expect(buildWorkflow.exits).toHaveProperty("accepted");
-    expect(buildWorkflow.exits).toHaveProperty("stopped");
+    expect(Object.keys(buildWorkflow.exits ?? {}).sort()).toEqual([
+      "accepted",
+      "blocked",
+      "stopped",
+    ]);
+  });
+
+  it("declares one exit per terminal node so it can be included", () => {
+    const terminal = Object.keys(buildWorkflow.nodes).filter(
+      (nodeId) => !buildWorkflow.edges.some((edge) => edge.from === nodeId),
+    );
+    const exitNodes = Object.values(buildWorkflow.exits ?? {}).map((exit) => exit.from);
+    expect(terminal.sort()).toEqual([...exitNodes].sort());
+
+    const host = defineWorkflow({
+      name: "build-host",
+      startAt: "start",
+      includes: { change: includeWorkflow(buildWorkflow) },
+      nodes: { start: compute({ run: () => ({}) }) },
+      edges: [
+        { from: "start", to: "change" },
+        { from: "change.accepted", to: "start" },
+        { from: "change.stopped", to: "start" },
+        { from: "change.blocked", to: "start" },
+      ],
+    });
+    expect(() => compileWorkflowDefinition(host)).not.toThrow();
   });
 
   it("runs every worker in the same dynamic project directory with a report schema", () => {
@@ -170,7 +241,7 @@ describe("built-in build registration", () => {
 
 describe("build input", () => {
   it("applies safe defaults and rejects every unsupported authority", async () => {
-    const directory = await makeTempDir("build-input");
+    const directory = await makeGitRepo("build-input");
     const parsed = parseBuildInput({
       task: "  Reject the empty value.  ",
       projectCwd: directory,
@@ -232,6 +303,25 @@ describe("build input", () => {
     );
   });
 
+  it("rejects a directory outside a git work tree and a base ref that does not resolve", async () => {
+    const plain = await makeTempDir("build-input-not-git");
+    const base = {
+      task: "Do the work",
+      projectCwd: plain,
+      baseBranch: "main",
+      scope: "One file",
+    };
+    expect(() => parseBuildInput(base)).toThrow(/must be inside a git work tree/u);
+
+    const repository = await makeGitRepo("build-input-base-ref");
+    expect(() =>
+      parseBuildInput({ ...base, projectCwd: repository, baseBranch: "main" }),
+    ).not.toThrow();
+    expect(() =>
+      parseBuildInput({ ...base, projectCwd: repository, baseBranch: "no-such-branch" }),
+    ).toThrow(/baseBranch must resolve to a commit/u);
+  });
+
   it("normalizes the first line for titles and commit subjects", () => {
     expect(firstLine("\n  Fix the parser  \nsecond line")).toBe("Fix the parser");
     expect(firstLine("   ")).toBe("");
@@ -280,7 +370,119 @@ describe("build worker report contracts", () => {
     ).toThrow(/requires at least one finding/u);
   });
 
-  it("validates the accepted and stopped run results", () => {
+  it("rejects in the child tool everything the parser rejects, and accepts what it accepts", () => {
+    const node = (nodeId: string): CoAgentNodeDefinition =>
+      buildWorkflow.nodes[nodeId] as CoAgentNodeDefinition;
+    const cases: Array<{
+      nodeId: string;
+      parse: (value: unknown) => unknown;
+      data: unknown;
+      expected: RegExp;
+    }> = [
+      {
+        nodeId: "plan",
+        parse: parseBuildPlan,
+        data: { ...plan, steps: [] },
+        expected: /at least 1 item/u,
+      },
+      {
+        nodeId: "plan",
+        parse: parseBuildPlan,
+        data: { ...plan, summary: "   " },
+        expected: /must match pattern/u,
+      },
+      {
+        nodeId: "implement",
+        parse: parseBuildImplementation,
+        data: { ...implementation, changedFiles: ["/absolute/file"] },
+        expected: /must match pattern/u,
+      },
+      {
+        nodeId: "implement",
+        parse: parseBuildImplementation,
+        data: { ...implementation, changedFiles: ["../escape"] },
+        expected: /must match pattern/u,
+      },
+      {
+        nodeId: "implement",
+        parse: parseBuildImplementation,
+        data: { ...implementation, changedFiles: ["src/../escape"] },
+        expected: /must match pattern/u,
+      },
+      {
+        nodeId: "implement",
+        parse: parseBuildImplementation,
+        data: { ...implementation, notes: ["  "] },
+        expected: /must match pattern/u,
+      },
+      {
+        nodeId: "verify",
+        parse: parseBuildVerification,
+        data: { passed: true, commands: [], notes: [] },
+        expected: /at least 1 item/u,
+      },
+      {
+        nodeId: "review",
+        parse: parseBuildReview,
+        data: { verdict: "changes_requested", summary: "Fix it", findings: [] },
+        expected: /data\.findings: must have at least 1 item/u,
+      },
+      {
+        nodeId: "review",
+        parse: parseBuildReview,
+        data: {
+          verdict: "approve",
+          summary: "looks fine",
+          findings: [{ path: "src/a.ts", severity: "error", summary: "broken" }],
+        },
+        expected: /data\.findings\[0\]\.severity: expected one of/u,
+      },
+      {
+        nodeId: "review",
+        parse: parseBuildReview,
+        data: {
+          verdict: "changes_requested",
+          summary: "Fix it",
+          findings: [{ path: "/abs/a.ts", severity: "error", summary: "broken" }],
+        },
+        expected: /data\.findings\[0\]\.path: must match pattern/u,
+      },
+    ];
+    for (const entry of cases) {
+      const schema = node(entry.nodeId).reportSchema;
+      const schemaIssues = coAgentReportDataIssues(schema, entry.data);
+      expect(schemaIssues.join("; "), entry.nodeId).toMatch(entry.expected);
+      expect(() => entry.parse(entry.data), entry.nodeId).toThrow();
+    }
+
+    const valid: Array<[string, unknown]> = [
+      ["plan", plan],
+      ["implement", implementation],
+      ["verify", verification],
+      ["review", review],
+      ["review", changesReview],
+    ];
+    for (const [nodeId, data] of valid) {
+      expect(coAgentReportDataIssues(node(nodeId).reportSchema, data), nodeId).toEqual([]);
+    }
+  });
+
+  it("keeps one source of truth for the worker report shape", async () => {
+    const directory = "/absolute/path/to/repository";
+    for (const nodeId of ["plan", "implement", "verify", "review"]) {
+      const node = buildWorkflow.nodes[nodeId] as CoAgentNodeDefinition;
+      const prompt = await node.prompt(context({ input: buildInputFields }));
+      expect(prompt, nodeId).not.toContain("Send data with exactly this shape");
+      const full = coAgentReportContractPrompt(prompt, node, nodeId);
+      const properties = (node.reportSchema as { properties: Record<string, unknown> }).properties;
+      for (const key of Object.keys(properties)) {
+        expect(full, `${nodeId}.${key}`).toContain(`"${key}"`);
+      }
+    }
+    expect(directory).toBe("/absolute/path/to/repository");
+  });
+
+  it("validates the accepted, stopped, and blocked run results", () => {
     expect(parseBuildAccepted(acceptedReport())).toEqual(acceptedReport());
     expect(() => parseBuildAccepted({ ...acceptedReport(), status: "stopped" })).toThrow(
       /status must be accepted/u,
@@ -312,23 +514,36 @@ describe("build worker report contracts", () => {
     expect(() => parseBuildStopped({ ...stopped, reason: "gave-up" })).toThrow(
       /plan-stopped or review-stopped/u,
     );
+
+    expect(parseBuildBlocked(blockedReport())).toEqual(blockedReport());
+    expect(() => parseBuildBlocked({ ...blockedReport(), reason: "review-stopped" })).toThrow(
+      /verification-blocked or review-blocked/u,
+    );
+    expect(() => parseBuildBlocked({ ...blockedReport(), blocker: "  " })).toThrow(
+      /blocker must be a non-empty string/u,
+    );
   });
 });
 
 describe("build routing and worker prompts", () => {
-  const input = {
-    task: "Reject the empty value",
-    projectCwd: "/absolute/path/to/repository",
-    baseBranch: "main",
-    scope: "Only the parser and its test",
-    authority: parseBuildAuthority(undefined),
-    requirePlanApproval: true,
-    maxRepairRounds: 2,
-    nodeTimeoutMinutes: 30,
-  };
+  const input = buildInputFields;
 
   function routeNode(nodeId: string): ComputeNodeDefinition {
     return buildWorkflow.nodes[nodeId] as ComputeNodeDefinition;
+  }
+
+  function verifySteps(failures: number, passes = 0): WorkflowStepRecord[] {
+    return [
+      ...Array.from({ length: failures }, () => step("verify", report(failingVerification))),
+      ...Array.from({ length: passes }, () => step("verify", report(verification))),
+    ];
+  }
+
+  function reviewSteps(failures: number, passes = 0): WorkflowStepRecord[] {
+    return [
+      ...Array.from({ length: failures }, () => step("review", report(changesReview))),
+      ...Array.from({ length: passes }, () => step("review", report(review))),
+    ];
   }
 
   it("routes the optional plan gate and the commit authority", () => {
@@ -344,60 +559,148 @@ describe("build routing and worker prompts", () => {
     ).toEqual({ route: "commit" });
   });
 
-  it("routes passing verification to review and failing verification to repair or a blocker", () => {
-    const base = context({
+  it("counts failed verification reports, not verification visits", () => {
+    const passing = context({
       input,
       outputs: { verify: report(verification) },
-      state: { steps: [step("verify")] } as WorkflowRunState,
+      state: { steps: verifySteps(0, 1) } as WorkflowRunState,
     });
-    expect(routeNode("routeVerification").run(base)).toEqual({ route: "review" });
+    expect(routeNode("routeVerification").run(passing)).toEqual({ route: "review" });
 
-    const failing = {
-      passed: false,
-      commands: [{ command: "npm test", exitCode: 1, summary: "one failing test" }],
-      notes: [],
-    };
-    expect(
-      routeNode("routeVerification").run({
-        ...base,
-        outputs: { verify: report(failing) },
-      }),
-    ).toEqual({ route: "repair" });
-    expect(
-      routeNode("routeVerification").run({
-        ...base,
-        outputs: { verify: report(failing) },
-        state: { steps: [step("verify"), step("verify"), step("verify")] } as WorkflowRunState,
-      }),
-    ).toEqual({ route: "blocked" });
-    expect(() => routeNode("routeVerification").run({ ...base, outputs: {} })).toThrow(
+    const oneFailure = context({
+      input,
+      outputs: { verify: report(failingVerification) },
+      state: { steps: verifySteps(1) } as WorkflowRunState,
+    });
+    expect(routeNode("routeVerification").run(oneFailure)).toEqual({ route: "repair" });
+
+    const atLimit = context({
+      input,
+      outputs: { verify: report(failingVerification) },
+      state: { steps: verifySteps(2) } as WorkflowRunState,
+    });
+    expect(routeNode("routeVerification").run(atLimit)).toEqual({ route: "repair" });
+
+    const overLimit = context({
+      input,
+      outputs: { verify: report(failingVerification) },
+      state: { steps: verifySteps(3) } as WorkflowRunState,
+    });
+    expect(routeNode("routeVerification").run(overLimit)).toEqual({ route: "blocked" });
+
+    // Passing verifications never consume the bound, so a later failure still repairs.
+    const interleaved = context({
+      input,
+      outputs: { verify: report(failingVerification) },
+      state: {
+        steps: [
+          ...verifySteps(0, 2),
+          step("review", report(changesReview)),
+          step("review", report(changesReview)),
+          ...verifySteps(1),
+        ],
+      } as WorkflowRunState,
+    });
+    expect(routeNode("routeVerification").run(interleaved)).toEqual({ route: "repair" });
+
+    expect(() => routeNode("routeVerification").run({ ...passing, outputs: {} })).toThrow(
       /no verification output/u,
     );
   });
 
-  it("routes review approval to the human gate and repeated change requests to a blocker", () => {
-    const base = context({
+  it("counts change requests and person-driven rounds against the review bound", () => {
+    const approved = context({
       input,
       outputs: { review: report(review) },
-      state: { steps: [step("review")] } as WorkflowRunState,
+      state: { steps: reviewSteps(0, 1) } as WorkflowRunState,
     });
-    expect(routeNode("routeReview").run(base)).toEqual({ route: "human" });
+    expect(routeNode("routeReview").run(approved)).toEqual({ route: "human" });
 
-    const changes = {
-      verdict: "changes_requested",
-      summary: "Needs one more test",
-      findings: [{ path: "src/parser.ts", severity: "warning", summary: "Missing case" }],
-    };
-    expect(routeNode("routeReview").run({ ...base, outputs: { review: report(changes) } })).toEqual(
-      { route: "repair" },
+    const changes = context({
+      input,
+      outputs: { review: report(changesReview) },
+      state: { steps: reviewSteps(2) } as WorkflowRunState,
+    });
+    expect(routeNode("routeReview").run(changes)).toEqual({ route: "repair" });
+
+    const overLimit = context({
+      input,
+      outputs: { review: report(changesReview) },
+      state: { steps: reviewSteps(3) } as WorkflowRunState,
+    });
+    expect(routeNode("routeReview").run(overLimit)).toEqual({ route: "blocked" });
+
+    const humanRounds = context({
+      input,
+      outputs: { review: report(changesReview) },
+      state: {
+        steps: [
+          ...reviewSteps(1),
+          step("humanReview", { choice: "changes", input: { instructions: "One" } }),
+          step("humanReview", { choice: "changes", input: { instructions: "Two" } }),
+        ],
+      } as WorkflowRunState,
+    });
+    expect(routeNode("routeReview").run(humanRounds)).toEqual({ route: "blocked" });
+
+    const humanRepair = context({
+      input,
+      state: {
+        steps: [step("humanReview", { choice: "changes", input: { instructions: "One" } })],
+      } as WorkflowRunState,
+    });
+    expect(routeNode("routeHumanRepair").run(humanRepair)).toEqual({ route: "implement" });
+
+    const humanBound = context({
+      input,
+      state: {
+        steps: [
+          step("humanReview", { choice: "changes", input: { instructions: "One" } }),
+          step("humanReview", { choice: "changes", input: { instructions: "Two" } }),
+          step("humanReview", { choice: "changes", input: { instructions: "Three" } }),
+        ],
+      } as WorkflowRunState,
+    });
+    expect(routeNode("routeHumanRepair").run(humanBound)).toEqual({ route: "blocked" });
+  });
+
+  it("reports blocked runs with evidence, real failure counts, and the bound that stopped it", () => {
+    const blocked = parseBuildBlocked(
+      routeNode("blocked").run({
+        ...context({
+          input,
+          outputs: {
+            plan: report(plan),
+            implement: report(implementation),
+            verify: report(failingVerification),
+          },
+          state: {
+            steps: [
+              step("plan", report(plan)),
+              step("verify", report(failingVerification)),
+              step("verify", report(failingVerification)),
+              step("verify", report(failingVerification)),
+              step("routeVerification", { route: "blocked" }),
+            ],
+          } as WorkflowRunState,
+        }),
+      }) as BuildBlocked,
     );
-    expect(
-      routeNode("routeReview").run({
-        ...base,
-        outputs: { review: report(changes) },
-        state: { steps: [step("review"), step("review"), step("review")] } as WorkflowRunState,
-      }),
-    ).toEqual({ route: "blocked" });
+    expect(blocked).toMatchObject({
+      status: "blocked",
+      reason: "verification-blocked",
+      repairs: { limit: 2, verificationFailures: 3, reviewFailures: 0, humanChangeRounds: 0 },
+    });
+    expect(blocked.blocker).toContain("repair limit is 2");
+    expect(blocked.blocker).toContain("one failing test");
+    expect(blocked.plan).toEqual(plan);
+    expect(blocked.implementation).toEqual(implementation);
+    expect(blocked.verification).toEqual(failingVerification);
+
+    const reviewBlocked = parseBuildBlocked({
+      ...blockedReport({ reason: "review-blocked" }),
+    });
+    expect(reviewBlocked.reason).toBe("review-blocked");
   });
 
   it("tells every worker its directory, scope, authority, and no-publication rule", async () => {
@@ -408,8 +711,6 @@ describe("build routing and worker prompts", () => {
     expect(prompt).toContain("commit=false");
     expect(prompt).toContain("Do not run git commit");
     expect(prompt).toContain("workflow_status");
-    expect(prompt).toContain('"summary"');
-    expect(prompt).toContain('"steps"');
     expect(prompt.toLowerCase()).not.toContain("herdr");
 
     const replan = await planNode.prompt(
@@ -476,11 +777,50 @@ describe("build routing and worker prompts", () => {
     expect(reviewPrompt).toMatchObject({ title: "Accept the reviewed build" });
     expect(JSON.stringify(reviewPrompt)).toContain("Consider docs");
   });
+
+  it("records the plan decision from its own receipt and answer, not a rebuilt copy", () => {
+    const finished = parseBuildAccepted(
+      routeNode("finish").run(
+        context({
+          input,
+          outputs: {
+            plan: report(plan),
+            implement: report(implementation),
+            verify: report(verification),
+            review: report(review),
+            approvePlan: { choice: "replan", input: { instructions: "Add a rollback step." } },
+            humanReview: { choice: "accept" },
+          },
+          state: {
+            steps: [],
+            humanDecision: {
+              schema: "pi-workflows.human-decision-receipt.v1",
+              decisionId: "decision-review",
+              requestDigest: "digest",
+              subjectDigest: "subject",
+              presentationDigest: "presentation",
+              revision: 2,
+              nodeId: "humanReview",
+              response: { choice: "accept" },
+              provenance: "human",
+              acceptedAt: "2026-12-12T00:00:00.000Z",
+              answerDigest: "answer",
+            },
+          } as unknown as WorkflowRunState,
+        }),
+      ) as BuildAccepted,
+    );
+    expect(finished.planDecision).toEqual({
+      choice: "replan",
+      input: { instructions: "Add a rollback step." },
+    });
+    expect(finished.decision).toEqual({ choice: "accept", provenance: "human" });
+  });
 });
 
 describe("build human gates with a scripted co-agent transport", () => {
   it("replans after a human request and stops on the next plan decision", async () => {
-    const workspace = await makeTempDir("build-plan-gate");
+    const workspace = await makeGitRepo("build-plan-gate");
     const harness = await createScenarioClient({
       workspace,
       actions: [
@@ -531,6 +871,7 @@ describe("build human gates with a scripted co-agent transport", () => {
       expect(output.status).toBe("stopped");
       expect(output.reason).toBe("plan-stopped");
       expect(output.rounds).toEqual({ plan: 2, implement: 0, verify: 0, review: 0 });
+      expect(output.plan?.steps).toContain("Add a rollback step");
       expect(harness.calls.spawns).toHaveLength(2);
     } finally {
       store.close();
@@ -538,31 +879,21 @@ describe("build human gates with a scripted co-agent transport", () => {
   });
 
   it("repairs a failed verification and a change request before a human accepts", async () => {
-    const workspace = await makeTempDir("build-repair");
+    const workspace = await makeGitRepo("build-repair");
     mkdirSync(path.join(workspace, "src"), { recursive: true });
-    const failing = {
-      passed: false,
-      commands: [{ command: "npm test -- parser", exitCode: 1, summary: "one failing test" }],
-      notes: [],
-    };
-    const changes = {
-      verdict: "changes_requested",
-      summary: "Handle the empty value in the other caller",
-      findings: [{ path: "src/parser.ts", severity: "warning", summary: "One caller is missed" }],
-    };
     const actions: ScenarioWorkerAction[] = [
       { report: { state: "completed", message: "planned", data: plan } },
       {
         files: { "src/parser.ts": "export const parse = () => null;\n" },
         report: { state: "completed", message: "implemented", data: implementation },
       },
-      { report: { state: "completed", message: "failed", data: failing } },
+      { report: { state: "completed", message: "failed", data: failingVerification } },
       {
         files: { "src/parser.ts": "export const parse = () => undefined;\n" },
         report: { state: "completed", message: "repaired", data: implementation },
       },
       { report: { state: "completed", message: "passed", data: verification } },
-      { report: { state: "completed", message: "changes requested", data: changes } },
+      { report: { state: "completed", message: "changes requested", data: changesReview } },
       {
         files: { "src/parser.ts": "export const parse = () => null;\n" },
         report: { state: "completed", message: "review repair", data: implementation },
@@ -605,6 +936,7 @@ describe("build human gates with a scripted co-agent transport", () => {
       expect(accepted.state.steps.map((item) => item.nodeId)).toEqual([
         "plan",
         "routePlan",
+        "baseline",
         "implement",
         "verify",
         "routeVerification",
@@ -626,48 +958,243 @@ describe("build human gates with a scripted co-agent transport", () => {
       store.close();
     }
   });
+
+  it("completes a review stop with the evidence it already has", async () => {
+    const workspace = await makeGitRepo("build-review-stop");
+    mkdirSync(path.join(workspace, "src"), { recursive: true });
+    const actions: ScenarioWorkerAction[] = [
+      { report: { state: "completed", message: "planned", data: plan } },
+      {
+        files: { "src/parser.ts": "export const parse = () => null;\n" },
+        report: { state: "completed", message: "implemented", data: implementation },
+      },
+      { report: { state: "completed", message: "passed", data: verification } },
+      { report: { state: "completed", message: "approved", data: review } },
+    ];
+    const harness = await createScenarioClient({ workspace, actions });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-review-stop"));
+    const runId = "build-review-stop-run";
+    try {
+      const waiting = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only the parser",
+          requirePlanApproval: false,
+          authority: { commit: true },
+        },
+        { runId },
+      );
+      expect(waiting.state.currentNode).toBe("humanReview");
+      await decide(store, waiting.state, { choice: "stop" });
+      const stopped = await engine(store, harness.client).resumeRun(buildWorkflow, runId);
+      expect(stopped.state.status).toBe("completed");
+      const output = parseBuildStopped(stopped.state.finalOutput);
+      expect(output).toMatchObject({
+        status: "stopped",
+        reason: "review-stopped",
+        decision: { choice: "stop", provenance: "human" },
+      });
+      expect(output.plan).toEqual(plan);
+      expect(output.implementation).toEqual(implementation);
+      expect(output.verification).toEqual(verification);
+      expect(output.review).toEqual(review);
+      // The run never reached the commit step.
+      expect(git(workspace, ["rev-parse", "HEAD"])).toBe(git(workspace, ["rev-parse", "HEAD"]));
+      expect(git(workspace, ["log", "--oneline"])).not.toContain("Pi-Build-Run");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("completes a blocked run through its declared exit instead of failing", async () => {
+    const workspace = await makeGitRepo("build-blocked");
+    mkdirSync(path.join(workspace, "src"), { recursive: true });
+    const actions: ScenarioWorkerAction[] = [
+      { report: { state: "completed", message: "planned", data: plan } },
+      {
+        files: { "src/parser.ts": "export const parse = () => null;\n" },
+        report: { state: "completed", message: "implemented", data: implementation },
+      },
+      { report: { state: "completed", message: "failed", data: failingVerification } },
+    ];
+    const harness = await createScenarioClient({ workspace, actions });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-blocked"));
+    const runId = "build-blocked-run";
+    try {
+      const run = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only the parser",
+          requirePlanApproval: false,
+          maxRepairRounds: 0,
+        },
+        { runId },
+      );
+      expect(run.state.status).toBe("completed");
+      expect(run.state.error).toBeUndefined();
+      const output = parseBuildBlocked(run.state.finalOutput);
+      expect(output.status).toBe("blocked");
+      expect(output.reason).toBe("verification-blocked");
+      expect(output.repairs).toEqual({
+        limit: 0,
+        verificationFailures: 1,
+        reviewFailures: 0,
+        humanChangeRounds: 0,
+      });
+      expect(output.verification).toEqual(failingVerification);
+      expect(output.plan).toEqual(plan);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("bounds person-driven change rounds instead of running to the step limit", async () => {
+    const workspace = await makeGitRepo("build-human-bound");
+    mkdirSync(path.join(workspace, "src"), { recursive: true });
+    const actions: ScenarioWorkerAction[] = [
+      { report: { state: "completed", message: "planned", data: plan } },
+      {
+        files: { "src/parser.ts": "export const parse = () => null;\n" },
+        report: { state: "completed", message: "implemented", data: implementation },
+      },
+      { report: { state: "completed", message: "passed", data: verification } },
+      { report: { state: "completed", message: "approved", data: review } },
+      {
+        files: { "src/parser.ts": "export const parse = () => undefined;\n" },
+        report: { state: "completed", message: "implemented again", data: implementation },
+      },
+      { report: { state: "completed", message: "passed", data: verification } },
+      { report: { state: "completed", message: "approved", data: review } },
+    ];
+    const harness = await createScenarioClient({ workspace, actions });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-human-bound"));
+    const runId = "build-human-bound-run";
+    try {
+      const first = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only the parser",
+          requirePlanApproval: false,
+          maxRepairRounds: 1,
+        },
+        { runId },
+      );
+      await decide(store, first.state, {
+        choice: "changes",
+        input: { instructions: "Keep the error code." },
+      });
+      const second = await engine(store, harness.client).resumeRun(buildWorkflow, runId);
+      expect(second.state.currentNode).toBe("humanReview");
+      await decide(store, second.state, {
+        choice: "changes",
+        input: { instructions: "Keep the message." },
+      });
+      const third = await engine(store, harness.client).resumeRun(buildWorkflow, runId);
+      expect(third.state.status).toBe("completed");
+      const output = parseBuildBlocked(third.state.finalOutput);
+      expect(output.reason).toBe("review-blocked");
+      expect(output.repairs).toMatchObject({ limit: 1, humanChangeRounds: 2 });
+      expect(harness.calls.spawns).toHaveLength(7);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("fails a worker that stops without a terminal report", async () => {
+    const workspace = await makeGitRepo("build-missing-report");
+    const harness = await createScenarioClient({
+      workspace,
+      actions: [{ silent: true }],
+    });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-missing-report"));
+    try {
+      const run = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only the parser",
+        },
+        { runId: "build-missing-report-run" },
+      );
+      expect(run.state.status).toBe("failed");
+      expect(run.state.error).toMatch(/report/u);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("build local commit", () => {
-  it("commits only the reported files and adopts its own commit on retry", async () => {
-    const repository = await makeTempDir("build-commit");
-    git(repository, ["init"]);
-    git(repository, ["config", "user.email", "build@example.test"]);
-    git(repository, ["config", "user.name", "Build Test"]);
-    writeFileSync(path.join(repository, "base.txt"), "base\n");
-    git(repository, ["add", "base.txt"]);
-    git(repository, ["commit", "-m", "base"]);
-    mkdirSync(path.join(repository, "src"), { recursive: true });
-    writeFileSync(path.join(repository, "src", "parser.ts"), "export const parse = () => null;\n");
-    writeFileSync(path.join(repository, "unreported.txt"), "not part of the change\n");
-
+  function commitNode(): FunctionActionNodeDefinition {
     const node = buildWorkflow.nodes.commit as ActionNodeDefinition;
     if (!("run" in node)) throw new Error("build commit node is not a function action");
+    return node;
+  }
+
+  async function commitContext(
+    repository: string,
+    overrides: {
+      runId?: string;
+      changedFiles?: string[];
+      authority?: boolean;
+      decision?: string;
+      baseline?: { head: string; branch: string };
+    } = {},
+  ): Promise<WorkflowActionContext> {
     const input = parseBuildInput({
       task: "Reject the empty value",
       projectCwd: repository,
       baseBranch: "main",
-      scope: "Only src/parser.ts",
-      authority: { commit: true },
+      scope: "Only the reported files",
+      authority: { commit: overrides.authority ?? true },
     });
-    const actionContext = (runId: string): WorkflowActionContext => ({
+    const outputs: Record<string, unknown> = {
+      implement: report({
+        ...implementation,
+        changedFiles: overrides.changedFiles ?? ["src/parser.ts"],
+      }),
+      humanReview: { choice: overrides.decision ?? "accept" },
+      baseline: overrides.baseline ?? {
+        head: git(repository, ["rev-parse", "HEAD"]),
+        branch: git(repository, ["rev-parse", "--abbrev-ref", "HEAD"]),
+      },
+    };
+    return {
       ...context({
         input,
-        outputs: {
-          implement: report({
-            ...implementation,
-            changedFiles: ["src/parser.ts"],
-          }),
-        },
-        state: { runId } as WorkflowRunState,
+        outputs,
+        state: { runId: overrides.runId ?? "run-commit" } as WorkflowRunState,
       }),
       effect: { type: "git.commit", idempotencyKey: "key", recovery: "idempotent" },
       publishUpdate: async () => {
         throw new Error("commit publishes no update");
       },
-    });
+    };
+  }
 
-    const first = parseBuildCommit(await node.run(actionContext("run-commit")));
+  async function commitRepository(name: string): Promise<string> {
+    const repository = await makeGitRepo(name);
+    mkdirSync(path.join(repository, "src"), { recursive: true });
+    writeFileSync(path.join(repository, "src", "parser.ts"), "export const parse = () => null;\n");
+    writeFileSync(path.join(repository, "unreported.txt"), "not part of the change\n");
+    return repository;
+  }
+
+  it("commits only the reported files and adopts its own commit on retry", async () => {
+    const repository = await commitRepository("build-commit");
+    const node = commitNode();
+    const first = parseBuildCommit(await node.run(await commitContext(repository)));
     expect(first).toMatchObject({ committed: true, adopted: false });
     const head = git(repository, ["rev-parse", "HEAD"]);
     expect(first.revision).toBe(head);
@@ -678,40 +1205,180 @@ describe("build local commit", () => {
     // An unreported working-tree file stays out of the commit.
     expect(git(repository, ["status", "--porcelain"])).toContain("unreported.txt");
 
-    const retry = parseBuildCommit(await node.run(actionContext("run-commit")));
+    const retry = parseBuildCommit(await node.run(await commitContext(repository)));
     expect(retry).toEqual({ committed: true, adopted: true, revision: head });
     expect(git(repository, ["rev-parse", "HEAD"])).toBe(head);
   });
 
-  it("reports no commit when the implementer changed no file", async () => {
-    const repository = await makeTempDir("build-commit-empty");
-    git(repository, ["init"]);
-    const node = buildWorkflow.nodes.commit as ActionNodeDefinition;
-    if (!("run" in node)) throw new Error("build commit node is not a function action");
-    const input = parseBuildInput({
-      task: "Do nothing",
-      projectCwd: repository,
-      baseBranch: "main",
-      scope: "Nothing",
-      authority: { commit: true },
-    });
+  it("refuses to commit a pre-staged file the person never reviewed", async () => {
+    const repository = await commitRepository("build-commit-prestaged");
+    git(repository, ["add", "unreported.txt"]);
+    const node = commitNode();
+    const before = git(repository, ["rev-parse", "HEAD"]);
+    const result = parseBuildCommit(await node.run(await commitContext(repository)));
+    expect(result.committed).toBe(false);
+    expect(result.reason).toContain("already has staged changes");
+    expect(result.reason).toContain("unreported.txt");
+    expect(git(repository, ["rev-parse", "HEAD"])).toBe(before);
+    // The user's staged file is untouched, and the reported file is not staged.
+    expect(git(repository, ["diff", "--cached", "--name-only"])).toBe("unreported.txt");
+    expect(status(repository)).toContain("?? src/parser.ts");
+  });
+
+  it("refuses a reported directory and a reported path that does not exist", async () => {
+    const repository = await commitRepository("build-commit-directory");
+    const node = commitNode();
+    const directory = parseBuildCommit(
+      await node.run(await commitContext(repository, { changedFiles: ["src"] })),
+    );
+    expect(directory.committed).toBe(false);
+    expect(directory.reason).toContain("directories, not files");
+    expect(status(repository)).toContain("?? src/parser.ts");
+
+    const missing = parseBuildCommit(
+      await node.run(await commitContext(repository, { changedFiles: ["src/gone.ts"] })),
+    );
+    expect(missing.committed).toBe(false);
+    expect(missing.reason).toContain("no reported file exists or is tracked");
+    expect(missing.reason).toContain("src/gone.ts");
+  });
+
+  it("commits a tracked deletion and records the reported paths it had to skip", async () => {
+    const repository = await commitRepository("build-commit-deleted");
+    writeFileSync(path.join(repository, "removed.txt"), "gone\n");
+    git(repository, ["add", "removed.txt"]);
+    git(repository, ["commit", "-m", "add removed"]);
+    rmSync(path.join(repository, "removed.txt"));
+    const node = commitNode();
     const result = parseBuildCommit(
-      await node.run({
-        ...context({
-          input,
-          outputs: { implement: report({ ...implementation, changedFiles: [] }) },
-          state: { runId: "run-empty" } as WorkflowRunState,
+      await node.run(
+        await commitContext(repository, {
+          changedFiles: ["src/parser.ts", "removed.txt", "never-existed.ts"],
         }),
-        effect: { type: "git.commit", idempotencyKey: "key", recovery: "idempotent" },
-        publishUpdate: async () => {
-          throw new Error("commit publishes no update");
-        },
-      }),
+      ),
+    );
+    expect(result.committed).toBe(true);
+    expect(result.reason).toContain("never-existed.ts");
+    expect(
+      git(repository, ["show", "--pretty=", "--name-only", "HEAD"]).split("\n").sort(),
+    ).toEqual(["removed.txt", "src/parser.ts"]);
+  });
+
+  it("refuses to commit when HEAD moved without the workflow", async () => {
+    const repository = await commitRepository("build-commit-head");
+    const node = commitNode();
+    const stale = {
+      head: git(repository, ["rev-parse", "HEAD"]),
+      branch: git(repository, ["rev-parse", "--abbrev-ref", "HEAD"]),
+    };
+    writeFileSync(path.join(repository, "worker.txt"), "worker commit\n");
+    git(repository, ["add", "worker.txt"]);
+    git(repository, ["commit", "-m", "worker commit"]);
+    const result = parseBuildCommit(
+      await node.run(await commitContext(repository, { baseline: stale })),
+    );
+    expect(result.committed).toBe(false);
+    expect(result.reason).toContain("HEAD moved");
+    expect(git(repository, ["log", "-1", "--pretty=%s"])).toBe("worker commit");
+  });
+
+  it("re-checks commit authority and the recorded acceptance inside the action", async () => {
+    const repository = await commitRepository("build-commit-authority");
+    const node = commitNode();
+    await expect(node.run(await commitContext(repository, { authority: false }))).rejects.toThrow(
+      /authority\.commit true/u,
+    );
+    await expect(
+      node.run(await commitContext(repository, { decision: "changes" })),
+    ).rejects.toThrow(/human accept decision/u);
+    const head = git(repository, ["rev-parse", "HEAD"]);
+    expect(head).toBe(git(repository, ["rev-parse", "HEAD"]));
+  });
+
+  it("reports no commit when the implementer changed no file", async () => {
+    const repository = await makeGitRepo("build-commit-empty");
+    const node = commitNode();
+    const result = parseBuildCommit(
+      await node.run(await commitContext(repository, { changedFiles: [] })),
     );
     expect(result).toMatchObject({
       committed: false,
       reason: "implementation reported no changed files to commit",
     });
+  });
+});
+
+describe("build engine commit path", () => {
+  it("routes an accepted run through the commit action and finish", async () => {
+    const workspace = await makeGitRepo("build-engine-commit");
+    mkdirSync(path.join(workspace, "src"), { recursive: true });
+    const actions: ScenarioWorkerAction[] = [
+      { report: { state: "completed", message: "planned", data: plan } },
+      {
+        files: { "src/parser.ts": "export const parse = () => null;\n" },
+        report: {
+          state: "completed",
+          message: "implemented",
+          data: { ...implementation, changedFiles: ["src/parser.ts"] },
+        },
+      },
+      { report: { state: "completed", message: "passed", data: verification } },
+      { report: { state: "completed", message: "approved", data: review } },
+    ];
+    const harness = await createScenarioClient({ workspace, actions });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-engine-commit"));
+    const runId = "build-engine-commit-run";
+    try {
+      const waiting = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only src/parser.ts",
+          requirePlanApproval: false,
+          authority: { commit: true },
+        },
+        { runId },
+      );
+      expect(waiting.state.currentNode).toBe("humanReview");
+      expect(waiting.state.steps.map((item) => item.nodeId)).toEqual([
+        "plan",
+        "routePlan",
+        "baseline",
+        "implement",
+        "verify",
+        "routeVerification",
+        "review",
+        "routeReview",
+      ]);
+
+      await decide(store, waiting.state, { choice: "accept" });
+      const accepted = await engine(store, harness.client).resumeRun(buildWorkflow, runId);
+      expect(accepted.state.status).toBe("completed");
+      expect(accepted.state.steps.map((item) => item.nodeId)).toEqual([
+        "plan",
+        "routePlan",
+        "baseline",
+        "implement",
+        "verify",
+        "routeVerification",
+        "review",
+        "routeReview",
+        "humanReview",
+        "routeCommit",
+        "commit",
+        "finish",
+      ]);
+      const output = parseBuildAccepted(accepted.state.finalOutput);
+      expect(output.commit).toMatchObject({ committed: true, adopted: false });
+      expect(git(workspace, ["show", "--pretty=", "--name-only", "HEAD"]).split("\n")).toEqual([
+        "src/parser.ts",
+      ]);
+      expect(git(workspace, ["log", "-1", "--pretty=%B"])).toContain(`Pi-Build-Run: ${runId}`);
+    } finally {
+      store.close();
+    }
   });
 });
 
@@ -741,6 +1408,14 @@ describe("build skill", () => {
       release: false,
       deploy: false,
     });
+  });
+
+  it("shows an executable answer for every choice that needs instructions", () => {
+    const markdown = readFileSync(path.join(root, "skills", "build", "SKILL.md"), "utf8");
+    for (const choice of ["replan", "changes"]) {
+      expect(markdown).toContain(`{"choice":"${choice}","input":{"instructions":`);
+    }
+    expect(markdown).toContain("bare word");
   });
 });
 
@@ -775,6 +1450,31 @@ async function decide(
   });
 }
 
+/** A real repository on branch `main` with one commit. */
+async function makeGitRepo(name: string): Promise<string> {
+  const directory = await makeTempDir(name);
+  try {
+    git(directory, ["init", "-b", "main"]);
+  } catch {
+    git(directory, ["init"]);
+    git(directory, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+  }
+  git(directory, ["config", "user.email", "build@example.test"]);
+  git(directory, ["config", "user.name", "Build Test"]);
+  writeFileSync(path.join(directory, "base.txt"), "base\n");
+  git(directory, ["add", "base.txt"]);
+  git(directory, ["commit", "-m", "base"]);
+  return directory;
+}
+
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+/** Porcelain status listing each untracked file instead of its directory. */
+function status(cwd: string): string {
+  return execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], {
+    cwd,
+    encoding: "utf8",
+  }).trim();
 }

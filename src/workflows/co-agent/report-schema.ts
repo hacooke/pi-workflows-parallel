@@ -19,9 +19,11 @@
  * Supported subset (everything else is rejected at definition time):
  * `type`, `properties`, `required`, `additionalProperties: false`, `enum`,
  * `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`,
- * `maximum`, `pattern`, plus the `title`/`description` annotations. Each schema
- * node declares exactly one `type`; keywords that do not apply to that type are
- * rejected instead of ignored.
+ * `maximum`, `pattern`, plus the `title`/`description` annotations and the
+ * `allOf` / `if` / `then` compositions (a conditional is how one field's value
+ * constrains another in the same object). Each schema node declares exactly one
+ * `type`; keywords that do not apply to that type are rejected instead of
+ * ignored.
  */
 
 import { canonicalJson, type JsonValue } from "../../state/json.js";
@@ -86,6 +88,12 @@ export type CoAgentReportSchemaNode = {
   minimum?: number;
   maximum?: number;
   pattern?: string;
+  /** Every listed schema must also accept the same value. Non-empty. */
+  allOf?: CoAgentReportSchemaNode[];
+  /** Condition schema; `then` applies when this accepts the value. */
+  if?: CoAgentReportSchemaNode;
+  /** Consequent schema; declared together with `if`. */
+  then?: CoAgentReportSchemaNode;
 };
 
 /**
@@ -102,6 +110,17 @@ const SCHEMA_TYPES: ReadonlySet<string> = new Set(CO_AGENT_REPORT_SCHEMA_TYPES);
 
 const ANNOTATION_KEYWORDS = ["title", "description"] as const;
 
+/**
+ * Composition keywords every schema node may declare, whatever its type.
+ *
+ * A report contract sometimes needs one field's value to constrain another in
+ * the same object: a review verdict of `changes_requested` must carry at least
+ * one finding, for example. Without a conditional the child tool would accept
+ * data the authored validator rejects, and the model would learn about the
+ * mistake from a failed node instead of a correctable tool error.
+ */
+const COMPOSITION_KEYWORDS = ["allOf", "if", "then"] as const;
+
 /** Keywords each type accepts. A keyword outside its type is a real mistake. */
 const KEYWORDS_BY_TYPE: Readonly<Record<CoAgentReportSchemaType, readonly string[]>> = {
   object: ["properties", "required", "additionalProperties", "enum"],
@@ -116,6 +135,7 @@ const KEYWORDS_BY_TYPE: Readonly<Record<CoAgentReportSchemaType, readonly string
 const ALL_KEYWORDS: ReadonlySet<string> = new Set([
   "type",
   ...ANNOTATION_KEYWORDS,
+  ...COMPOSITION_KEYWORDS,
   ...Object.values(KEYWORDS_BY_TYPE).flat(),
 ]);
 
@@ -246,7 +266,11 @@ function schemaNodeIssues(value: unknown, path: string, issues: string[]): void 
     return;
   }
   const schemaType = type as CoAgentReportSchemaType;
-  const allowed = new Set<string>([...KEYWORDS_BY_TYPE[schemaType], ...ANNOTATION_KEYWORDS]);
+  const allowed = new Set<string>([
+    ...KEYWORDS_BY_TYPE[schemaType],
+    ...ANNOTATION_KEYWORDS,
+    ...COMPOSITION_KEYWORDS,
+  ]);
   for (const key of Object.keys(node)) {
     if (key === "type") continue;
     if (!ALL_KEYWORDS.has(key)) {
@@ -264,6 +288,7 @@ function schemaNodeIssues(value: unknown, path: string, issues: string[]): void 
     }
   }
   assertEnumIssues(node.enum, path, issues);
+  assertCompositionIssues(node, path, issues);
   switch (schemaType) {
     case "object":
       objectNodeIssues(node, path, issues);
@@ -329,6 +354,30 @@ function objectNodeIssues(node: Record<string, unknown>, path: string, issues: s
   if (additional !== undefined && additional !== false) {
     issues.push(`${path}.additionalProperties must be false; omit it to allow extra properties`);
   }
+}
+
+function assertCompositionIssues(
+  node: Record<string, unknown>,
+  path: string,
+  issues: string[],
+): void {
+  const allOf = node.allOf;
+  if (allOf !== undefined) {
+    if (!Array.isArray(allOf) || allOf.length === 0) {
+      issues.push(`${path}.allOf must be a non-empty array of schema nodes`);
+    } else {
+      for (const [index, child] of allOf.entries()) {
+        schemaNodeIssues(child, `${path}.allOf[${index}]`, issues);
+      }
+    }
+  }
+  const hasIf = node.if !== undefined;
+  const hasThen = node.then !== undefined;
+  if (hasIf !== hasThen) {
+    issues.push(`${path}.if and ${path}.then must be declared together`);
+  }
+  if (hasIf) schemaNodeIssues(node.if, `${path}.if`, issues);
+  if (hasThen) schemaNodeIssues(node.then, `${path}.then`, issues);
 }
 
 function arrayNodeIssues(node: Record<string, unknown>, path: string, issues: string[]): void {
@@ -473,6 +522,25 @@ function dataIssues(
     case "null":
       break;
   }
+  compositionDataIssues(schema, value, path, issues);
+}
+
+/**
+ * `allOf` is a conjunction; `if`/`then` applies the consequent only when the
+ * condition accepts the value, which is how a conditional report rule reaches
+ * the child tool before it reaches the authored validator.
+ */
+function compositionDataIssues(
+  schema: CoAgentReportSchemaNode,
+  value: unknown,
+  path: string,
+  issues: string[],
+): void {
+  for (const child of schema.allOf ?? []) dataIssues(child, value, path, issues);
+  if (schema.if === undefined || schema.then === undefined) return;
+  const condition: string[] = [];
+  dataIssues(schema.if, value, path, condition);
+  if (condition.length === 0) dataIssues(schema.then, value, path, issues);
 }
 
 function objectDataIssues(
