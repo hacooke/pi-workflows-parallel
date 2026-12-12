@@ -137,12 +137,12 @@ runs instead of reimplementing them, and never runs inside a run:
 - Node shape is enforced eagerly by the node constructors and `defineWorkflow`
   at module load, and `assertValidWorkflowDefinitionShape` re-checks the
   executable graph the lint receives.
-- A static co-agent `projectCwd` and its skill paths are the filesystem checks
-  resolution does not run. The shared graph collector in `graph.ts` reports
-  every unusable directory or path, one diagnostic per node, with the node id
-  and the `projectCwd` or `skills` field. A `projectCwd` resolver is checked by
-  the runtime before the worker starts, because only the run knows the
-  directory.
+- A static co-agent `projectCwd`, its skill paths, and its extension paths are
+  the filesystem checks resolution does not run. The shared graph collector in
+  `graph.ts` reports every unusable directory or path, one diagnostic per node,
+  with the node id and the `projectCwd`, `skills`, or `extensions` field. A
+  `projectCwd` resolver is checked by the runtime before the worker starts,
+  because only the run knows the directory.
 
 The graph collector is the single source: `start` throws the first fault it
 yields, and `validate` reports every fault it yields. A rule added there reaches
@@ -307,10 +307,10 @@ Node constructors validate eagerly, before the authored node id exists. A fault
 they raise therefore reports the field and names the node type in its message
 instead of carrying a `nodeId`. Every later check runs against the authored id.
 
-`invalidNodeField` also covers the one node field with a filesystem check at
-graph validation: a static co-agent `skills` path that is missing, unusable, or
-resolves to the same skill twice is reported on the mounted node id with
-`field: "skills"`. A node whose `projectCwd` is a resolver cannot be checked
+`invalidNodeField` also covers the node fields with a filesystem check at graph
+validation: a static co-agent `skills` or `extensions` path that is missing,
+unusable, or resolves to the same target twice is reported on the mounted node
+id with `field: "skills"` or `field: "extensions"`. A node whose `projectCwd` is a resolver cannot be checked
 before the run exists, so the same failure arrives at pre-launch instead; either
 way the run records no launch row and spawns no worker.
 
@@ -776,7 +776,13 @@ The worker always receives `workflow_status`, `message_co_agent_parent`, and
 absolute, or relative to the resolved `projectCwd`; each must name a directory
 containing `SKILL.md` or a Markdown skill file, and a bad path fails workflow
 validate/start (static `projectCwd`) or the pre-launch step (resolver) before
-any worker or launch row exists. `reportSchema` declares the completed report
+any worker or launch row exists. `extensions` lists Pi extension paths the
+worker must load, for example a provider extension its `model` needs: entries
+are absolute or relative to the resolved `projectCwd`, must exist, and are
+loaded after the workflow bridge and the environment allowlist
+`PI_WORKFLOWS_CO_AGENT_EXTENSIONS`. A worker never inherits the user's default
+extensions; see
+[worker extensions](CO_AGENT.md#worker-extensions). `reportSchema` declares the completed report
 `data` shape once: the `workflow_status` tool rejects invalid data with the
 exact failing paths so the worker can retry, and the engine re-checks the same
 schema before `validate` runs. Every node must declare `reportSchema`, or opt

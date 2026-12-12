@@ -6358,6 +6358,9 @@ function snapshotNode(
       common.projectCwdDynamic = true;
     }
     if (node.skills !== undefined) common.skills = [...node.skills];
+    // Authored extension paths only: the bridge and the environment allowlist
+    // are spawn-time inputs and stay out of the durable snapshot.
+    if (node.extensions !== undefined) common.extensions = [...node.extensions];
     if (node.allowedTools !== undefined) common.allowedTools = [...node.allowedTools];
     if (node.model !== undefined) common.model = node.model;
     if (node.thinking !== undefined) common.thinking = node.thinking;

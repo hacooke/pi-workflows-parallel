@@ -32,6 +32,11 @@ import {
 } from "../types.js";
 import { MAX_UPDATE_DATA_BYTES } from "../updates.js";
 import { defaultCoAgentClient, type CoAgentClient } from "./client.js";
+import {
+  CO_AGENT_EXTENSIONS_ENV,
+  resolveCoAgentEnvironmentExtensions,
+  resolveCoAgentExtensions,
+} from "./extensions.js";
 import { coAgentOrchestratorKey, coAgentSpawnName } from "./naming.js";
 import {
   CoAgentOrchestrator,
@@ -216,6 +221,12 @@ export type CoAgentRuntimeOptions = {
    * `process.env`; tests inject one instead of mutating the real environment.
    */
   sessionEnv?: Readonly<Record<string, string | undefined>>;
+  /**
+   * Environment read for `PI_WORKFLOWS_CO_AGENT_EXTENSIONS`. Defaults to
+   * `process.env`; tests inject one instead of mutating the real environment.
+   * The allowlist is applied to every worker this runtime spawns.
+   */
+  extensionsEnv?: Readonly<Record<string, string | undefined>>;
 };
 
 /** Durable worker identity the node owns once the spawn returned. */
@@ -504,6 +515,38 @@ async function resolveProjectCwd(
   return resolved;
 }
 
+/**
+ * Exact `extensions` list for one worker, computed before the launch intent.
+ *
+ * Order: the workflow bridge, then the environment allowlist, then the node's
+ * extensions. An environment failure is wrapped with the node id so the run
+ * records which worker could not start; a node path failure already carries the
+ * node, the authored entry, the resolved path, and the rule it broke.
+ */
+function resolveWorkerExtensions(init: {
+  node: CoAgentNodeDefinition;
+  projectCwd: string;
+  nodeId: string;
+  bridgePath: string;
+  env: Readonly<Record<string, string | undefined>>;
+}): string[] {
+  let environment: string[];
+  try {
+    environment = resolveCoAgentEnvironmentExtensions(init.env);
+  } catch (error) {
+    throw new Error(
+      `Co-agent node ${init.nodeId} cannot use ${CO_AGENT_EXTENSIONS_ENV}: ${errorMessage(error)}`,
+    );
+  }
+  return resolveCoAgentExtensions({
+    bridgePath: init.bridgePath,
+    environment,
+    node: init.node,
+    projectCwd: init.projectCwd,
+    nodeId: init.nodeId,
+  });
+}
+
 /** Record the launch intent, spawn one worker, and record its identity. */
 async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   const { node, context, client, store, runId, nodeId, attemptId, signal } = init;
@@ -521,6 +564,17 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   // Every fallible input is resolved before the launch intent is recorded, so a
   // failure here cannot leave an orphaned `launching` row that blocks the node.
   const bridgePath = (init.options.bridgePath ?? workflowStatusBridgePath)();
+  // The bridge always loads first, then the environment allowlist, then the
+  // node's own extensions, deduplicated by resolved path. Every fallible part is
+  // resolved here, before the launch intent, so a bad path spawns no worker and
+  // leaves no `launching` row.
+  const extensions = resolveWorkerExtensions({
+    node,
+    projectCwd,
+    nodeId,
+    bridgePath,
+    env: init.options.extensionsEnv ?? process.env,
+  });
   const stateRoot = await client.resolveStateRoot();
   const backend = client.resolveBackend();
   // The child session identity is deterministic, so it is derived before the
@@ -562,7 +616,7 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
         prompt,
         projectCwd,
         skills,
-        bridgePath,
+        extensions,
         stateRoot,
         backend,
         session,
@@ -1276,7 +1330,11 @@ type SpawnParamsOptions = {
   projectCwd: string;
   /** Resolved absolute skill paths, validated before the launch intent. */
   skills: string[];
-  bridgePath: string;
+  /**
+   * Exact worker extension list, computed and validated before the launch
+   * intent: the bridge first, then environment defaults, then node extensions.
+   */
+  extensions: string[];
   /** Inbox state root the client's store actually uses. */
   stateRoot: string;
   /** Backend kind the client actually drives. */
@@ -1300,7 +1358,7 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     prompt,
     projectCwd,
     skills,
-    bridgePath,
+    extensions,
     stateRoot,
     backend,
     session,
@@ -1312,7 +1370,9 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     skills,
     directory: projectCwd,
     allowedTools: coAgentAllowedTools(node),
-    extensions: [bridgePath],
+    // Exactly the computed list: the bridge is always first and present, even
+    // when the environment or a node repeats it.
+    extensions,
     noDefaultExtensions: true,
     reportToolNames: ["workflow_status"],
     parentKey: orchestratorKey,

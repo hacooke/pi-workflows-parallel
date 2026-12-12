@@ -3,6 +3,7 @@ import {
   isWorkflowAuthoringError,
   type WorkflowAuthoringError,
 } from "./authoring-error.js";
+import { coAgentExtensionProblem, resolveNodeExtensions } from "./co-agent/extensions.js";
 import { staticProjectCwdProblem } from "./co-agent/project-cwd.js";
 import { coAgentSkillProblem, resolveCoAgentSkills } from "./co-agent/skills.js";
 import { compileWorkflowDefinition, isCompiledWorkflow } from "./composition.js";
@@ -67,9 +68,10 @@ export function* workflowDefinitionProblems(
 
 /**
  * Every statically knowable fault of one co-agent node, in node order: the
- * worker directory first, then its skill paths. A node whose `projectCwd` is a
- * resolver is skipped here because only the runtime knows the directory, and it
- * applies the same checks before the launch intent.
+ * worker directory first, then its skill paths, then its extension paths. A
+ * node whose `projectCwd` is a resolver is skipped here because only the
+ * runtime knows the directory, and it applies the same checks before the
+ * launch intent.
  */
 function* staticCoAgentProblems(workflow: WorkflowDefinition): Generator<WorkflowAuthoringError> {
   for (const [nodeId, node] of Object.entries(workflow.nodes)) {
@@ -77,8 +79,9 @@ function* staticCoAgentProblems(workflow: WorkflowDefinition): Generator<Workflo
     if (typeof node.projectCwd !== "string") continue;
     const directoryProblem = staticProjectCwdProblem(nodeId, node.projectCwd);
     if (directoryProblem !== undefined) {
-      // A skill path resolved against an unusable directory would only repeat
-      // the same node with a misleading field, so one node reports one fault.
+      // A skill or extension path resolved against an unusable directory would
+      // only repeat the same node with a misleading field, so one node reports
+      // one fault.
       yield directoryProblem;
       continue;
     }
@@ -88,6 +91,12 @@ function* staticCoAgentProblems(workflow: WorkflowDefinition): Generator<Workflo
       // An authoring fault from the check is reported as it is; only an
       // unexpected throw is classified, and it keeps its message.
       yield coAgentSkillProblem(error, nodeId);
+      continue;
+    }
+    try {
+      resolveNodeExtensions(node.extensions, node.projectCwd, nodeId);
+    } catch (error) {
+      yield coAgentExtensionProblem(error, nodeId);
     }
   }
 }
