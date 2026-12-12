@@ -12,6 +12,7 @@ import coAgentReviewedWorkflow, {
   parseCoAgentReviewedInput,
   parseCoAgentReviewedResult,
 } from "../src/builtins/co-agent-reviewed.workflow.js";
+import { coAgentReportDataIssues } from "../src/workflows/co-agent/report-schema.js";
 import { resolveNext, validateWorkflowDefinition } from "../src/workflows/graph.js";
 import {
   CO_AGENT_RESULT_SCHEMA,
@@ -244,6 +245,16 @@ describe("built-in co-agent-reviewed", () => {
     expect(() => validateWorkflowDefinition(coAgentReviewedWorkflow)).not.toThrow();
     const work = coAgentReviewedWorkflow.nodes.work as CoAgentNodeDefinition;
     expect(work.validate).toBe(parseCoAgentReviewData);
+    expect(work.reportSchema).toBeDefined();
+    expect(
+      coAgentReportDataIssues(work.reportSchema, {
+        findings: [{ severity: "critical", summary: "" }],
+      }),
+    ).toEqual([
+      "data.findings[0].path: required property is missing",
+      'data.findings[0].severity: expected one of "error", "warning", "info"',
+      "data.findings[0].summary: must be at least 1 character(s), got 0",
+    ]);
     expect(work.onMissingReport).toBe("fail");
     expect(work.maxReportReminders).toBeUndefined();
     expect(work.workerRetention).toBe("on-failure");

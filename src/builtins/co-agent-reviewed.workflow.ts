@@ -37,6 +37,33 @@ const REJECT_NODE = "reject";
 const SEVERITIES = ["error", "warning", "info"] as const;
 export type CoAgentReviewSeverity = (typeof SEVERITIES)[number];
 
+/**
+ * Child-side contract for a completed review. `validate` remains the engine-side
+ * guard, but the worker must see the same shape in `workflow_status` so a bad
+ * report is rejected as a tool error it can correct, not accepted and failed
+ * later by the runner.
+ */
+const REVIEW_REPORT_SCHEMA = {
+  type: "object",
+  properties: {
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          path: { type: "string", minLength: 1 },
+          severity: { type: "string", enum: [...SEVERITIES] },
+          summary: { type: "string", minLength: 1 },
+        },
+        required: ["path", "severity", "summary"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["findings"],
+  additionalProperties: false,
+};
+
 export type CoAgentReviewFinding = {
   path: string;
   severity: CoAgentReviewSeverity;
@@ -161,6 +188,8 @@ export const coAgentReviewedWorkflow = defineWorkflow({
       // the worker runs in the workflow project path, not another repository.
       projectCwd: process.cwd(),
       allowedTools: ["read", "bash"],
+      reportSchema: REVIEW_REPORT_SCHEMA,
+      reportExample: { findings: [] },
       validate: parseCoAgentReviewData,
       // A review that stops silently is not a useful partial result, so fail
       // instead of spending reminder turns. `maxReportReminders` is invalid
