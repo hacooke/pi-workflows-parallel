@@ -139,17 +139,24 @@ typo is a usage error instead of a confusing workflow input error. The CLI exits
 caller mistake: an unknown or unreadable workflow ref, or an input file that
 cannot be read or parsed. An invalid workflow is a tool error on the `validate`
 action, never a failed run. Warnings never change the exit code and never block
-a later `start`.
+a later `start`. Resolution always uses the working directory: the command
+accepts `--input-json` and `--json`, and rejects the state or project flags of
+the other commands instead of ignoring them.
 
 ### Diagnostics
 
-One result carries every diagnostic, in reporting order and without
-truncation. Each diagnostic has a `severity` (`error` or `warning`), a stable
-`code`, the `message` the validator already produced, the workflow `ref`, the
-resolved `workflow` name when the module loaded far enough to declare one, a
-`nodeId` when the fault is node-scoped, and a `field` path when it is
-field-scoped. The tool result and `--json` output are
-`pi-workflows.workflow-validation.v1`:
+One result carries the first structural fault the validator reaches, plus any
+input fault when the workflow still loaded, in reporting order and without
+truncation. The validators throw on the first structural fault, so a file with
+three faults needs three runs. A fault that names several nodes reports one
+diagnostic per node, each with a message about that node.
+
+Each diagnostic has a `severity` (`error` or `warning`), a stable `code`, the
+`message` the validator already produced, the workflow `ref`, the resolved
+`workflow` name when the module loaded far enough to declare one, a `nodeId`
+when the fault is node-scoped, and a `field` path when it is field-scoped. A
+`nodeId` inside an included workflow is the mounted id (`child/work`). The tool
+result and `--json` output are `pi-workflows.workflow-validation.v1`:
 
 ```json
 {
@@ -162,6 +169,7 @@ field-scoped. The tool result and `--json` output are
     "nodes": 3,
     "edges": 2,
     "mounts": 0,
+    "path": "./mine.workflow.ts",
     "sourceKind": "path"
   },
   "input": "notProvided",
@@ -169,7 +177,7 @@ field-scoped. The tool result and `--json` output are
     {
       "severity": "error",
       "code": "unreachableNode",
-      "message": "Workflow has unreachable nodes: orphan",
+      "message": "Node \"orphan\" is unreachable from \"ask\"",
       "ref": "./mine.workflow.ts",
       "nodeId": "orphan"
     }
@@ -177,31 +185,38 @@ field-scoped. The tool result and `--json` output are
 }
 ```
 
+`input` is `notProvided`, `validated`, `notDeclared`, `invalid`, or
+`notValidated` when input was supplied but the workflow never loaded.
+
 Codes, in reporting order:
 
-| Code                              | Meaning                                                                    |
-| --------------------------------- | -------------------------------------------------------------------------- |
-| `workflowRefUnknown`              | The ref names no workflow; only this code makes the CLI exit `2`.          |
-| `workflowLoadFailed`              | The module could not be imported.                                          |
-| `workflowDefaultExportMissing`    | The module does not default-export `defineWorkflow(...)`.                  |
-| `workflowValidationFailed`        | A fault the validators do not classify; the message is reported unchanged. |
-| `workflowIncludeUnresolvable`     | An include ref names no workflow or file.                                  |
-| `workflowIncludeCycle`            | Included sources form a cycle.                                             |
-| `workflowIncludeContractMismatch` | An include contract disagrees on input, exits, or settings.                |
-| `workflowWithoutExits`            | An included workflow declares no exits.                                    |
-| `invalidWorkflowDefinition`       | The definition shape is wrong: name, `startAt`, node ids, edges, or exits. |
-| `invalidNodeField`                | A node field has a value its type cannot accept.                           |
-| `unknownNodeType`                 | A node declares a `nodeType` the engine does not run.                      |
-| `removedAuthoringField`           | A field the contract replaced; the message names its replacement.          |
-| `duplicateNodeId`                 | An include mount name collides with a node id.                             |
-| `missingStartNode`                | `startAt` names no node.                                                   |
-| `unknownNodeReference`            | An edge or exit names a node or include exit that does not exist.          |
-| `multipleOutgoingEdges`           | One node declares more than one outgoing edge.                             |
-| `unreachableNode`                 | A node that no path from `startAt` reaches; one diagnostic per node.       |
-| `missingTerminalExit`             | An included workflow has terminal nodes without named exits.               |
-| `invalidExit`                     | An exit names a non-terminal node, or one terminal node has two exits.     |
-| `invalidInput`                    | The workflow's own `input` parser rejected the supplied input.             |
-| `inputUnvalidated`                | Warning: input was supplied but the workflow declares no `input` parser.   |
+| Code                              | Meaning                                                                              |
+| --------------------------------- | ------------------------------------------------------------------------------------ |
+| `workflowRefUnknown`              | The ref names no workflow; only this code makes the CLI exit `2`.                    |
+| `workflowLoadFailed`              | The module could not be imported, or a mounted source file is unreadable.            |
+| `workflowDefaultExportMissing`    | The module does not default-export `defineWorkflow(...)`.                            |
+| `workflowValidationFailed`        | A fault the validators do not classify; the message is reported unchanged.           |
+| `workflowIncludeUnresolvable`     | An include ref names no workflow or file.                                            |
+| `workflowIncludeCycle`            | Included sources form a cycle.                                                       |
+| `workflowIncludeContractMismatch` | An include contract disagrees on input, exits, or settings.                          |
+| `workflowWithoutExits`            | An included workflow declares no exits.                                              |
+| `invalidWorkflowDefinition`       | The definition shape is wrong: name, `startAt`, `source`, node ids, edges, or exits. |
+| `invalidNodeField`                | A node field has a value its type cannot accept.                                     |
+| `unknownNodeType`                 | A node declares a `nodeType` the engine does not run.                                |
+| `removedAuthoringField`           | A field the contract replaced; the message names its replacement.                    |
+| `duplicateNodeId`                 | An include mount name collides with a node id.                                       |
+| `missingStartNode`                | `startAt` names no node.                                                             |
+| `unknownNodeReference`            | An edge or exit names a node or include exit that does not exist.                    |
+| `multipleOutgoingEdges`           | One node declares more than one outgoing edge.                                       |
+| `unreachableNode`                 | A node that no path from `startAt` reaches; one diagnostic per node.                 |
+| `missingTerminalExit`             | An included workflow has terminal nodes without named exits.                         |
+| `invalidExit`                     | An exit names a non-terminal node, or one terminal node has two exits.               |
+| `invalidInput`                    | The workflow's own `input` parser rejected the supplied input.                       |
+| `inputUnvalidated`                | Warning: input was supplied but the workflow declares no `input` parser.             |
+
+A fault inside an included file keeps that file's own code and field; it is
+`workflowIncludeUnresolvable` only when the include ref itself names no file or
+workflow.
 
 Node constructors validate eagerly, before the authored node id exists. A fault
 they raise therefore reports the field and names the node type in its message

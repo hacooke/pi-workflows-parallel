@@ -13,8 +13,11 @@ import { discoverResourceManagers, loadResourceManagerFile } from "../resource-m
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
 import { compositionMetadata } from "../workflows/composition.js";
 import { errorMessage } from "../workflows/errors.js";
-import { validateWorkflowDefinition } from "../workflows/graph.js";
-import { resolveWorkflowRef } from "../workflows/loader.js";
+import {
+  preflightWorkflowRef,
+  requirePreflight,
+  runDeclaredInputParser,
+} from "../workflows/preflight.js";
 import { applyWorkflowSettingsPatch } from "../workflows/settings.js";
 import { createDefinitionSnapshot } from "../workflows/store.js";
 import type { WorkflowDefinition, WorkflowSource } from "../workflows/types.js";
@@ -73,8 +76,8 @@ export async function resolveWorkflowLaunch(
   // The parser is async-capable (`WorkflowValueParser` returns `MaybePromise`),
   // so it must be awaited: a floating rejection would emit the launch result
   // first and then kill this process, burying the definition error in a crash.
-  if (Object.hasOwn(request, "input") && resolved.definition.input !== undefined) {
-    await resolved.definition.input(request.input);
+  if (Object.hasOwn(request, "input")) {
+    await runDeclaredInputParser(resolved.definition, request.input);
   }
   return {
     schema: "pi-workflows.resolved-launch.v1",
@@ -156,8 +159,11 @@ async function loadResolvedWorkflow(
   snapshot: JsonValue;
   definitionDigest: string;
 }> {
-  const resolved = await resolveWorkflowRef(workflowRef, { cwd }, builtinWorkflowCatalog);
-  validateWorkflowDefinition(resolved.definition);
+  // The same resolve, compile, and graph validation the `workflow validate`
+  // action runs, so a pre-launch check can never apply to only one surface.
+  const resolved = requirePreflight(
+    await preflightWorkflowRef(workflowRef, { cwd }, builtinWorkflowCatalog),
+  );
   const snapshot = createDefinitionSnapshot(resolved.definition) as unknown as JsonValue;
   const definitionDigest = `sha256:${createHash("sha256")
     .update(canonicalJson(snapshot))

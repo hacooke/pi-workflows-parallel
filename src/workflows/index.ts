@@ -142,6 +142,7 @@ export {
   WORKFLOW_DIAGNOSTIC_CODES,
   WorkflowAuthoringError,
   isWorkflowAuthoringError,
+  isWorkflowDiagnosticCode,
   type WorkflowAuthoringProblem,
   type WorkflowDiagnosticCode,
 } from "./authoring-error.js";

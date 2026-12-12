@@ -181,6 +181,24 @@ export default defineWorkflow({
     expect(() => parseCliArgs(["workflow", "validate"])).toThrow(/one path or workflow ref/);
     expect(() => parseCliArgs(["runs", "--input-json", "{}"])).toThrow(/workflow validate/);
     expect(() => parseCliArgs(["runs", "--json"])).toThrow(/--json is available only/);
+    // Resolution always uses the working directory and this command changes
+    // nothing, so flags from other commands must be rejected instead of
+    // silently validate the wrong tree.
+    expect(() => parseCliArgs(["workflow", "validate", "monitor", "--project", "/repo"])).toThrow(
+      /workflow validate resolves refs from the working directory and does not accept --project/,
+    );
+    expect(() =>
+      parseCliArgs(["workflow", "validate", "monitor", "--before", "2026-01-01T00:00:00Z"]),
+    ).toThrow(/does not accept --before/);
+    expect(() =>
+      parseCliArgs(["workflow", "validate", "monitor", "--backup", "/tmp/backup.sqlite"]),
+    ).toThrow(/does not accept --backup/);
+    expect(() => parseCliArgs(["workflow", "validate", "monitor", "--apply"])).toThrow(
+      /does not accept --apply/,
+    );
+    expect(() => parseCliArgs(["workflow", "validate", "monitor", "--dry-run"])).toThrow(
+      /does not accept --dry-run/,
+    );
   });
 
   it("prints the complete human report and exits 0 for a valid workflow", async () => {
@@ -220,6 +238,46 @@ export default defineWorkflow({
     const human = await run(["workflow", "validate", project.invalid]);
     expect(human.code).toBe(1);
     expect(human.stdout).toContain('error [unreachableNode] at node "orphan"');
+  });
+
+  it("reports an included file's own authoring code and mounted node id", async () => {
+    const project = await validateProject();
+    await fs.promises.writeFile(
+      path.join(project.cwd, "broken-child.workflow.ts"),
+      `import { compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "broken-child",
+  startAt: "1bad",
+  nodes: { "1bad": compute({ run: () => 1 }) },
+  exits: { done: { from: "1bad" } },
+  edges: [],
+});
+`,
+    );
+    const parentPath = path.join(project.cwd, "broken-parent.workflow.ts");
+    await fs.promises.writeFile(
+      parentPath,
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "broken-parent",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }) },
+  includes: { child: includeWorkflow({ workflow: "./broken-child.workflow.ts" }) },
+  edges: [{ from: "seed", to: "child" }],
+});
+`,
+    );
+    const result = await run(["workflow", "validate", parentPath, "--json"]);
+    expect(result.code).toBe(1);
+    const parsed = JSON.parse(result.stdout) as {
+      ok: boolean;
+      diagnostics: Array<{ code: string; nodeId?: string; field?: string }>;
+    };
+    expect(parsed.ok).toBe(false);
+    // The child resolved and is broken, so the fault is not an unresolvable include.
+    expect(parsed.diagnostics).toEqual([
+      expect.objectContaining({ code: "invalidNodeField", nodeId: "child/1bad", field: "id" }),
+    ]);
   });
 
   it("validates --input-json inline and from a file", async () => {

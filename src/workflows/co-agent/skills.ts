@@ -79,7 +79,11 @@ export function resolveCoAgentSkills(
   const shapeIssues = coAgentSkillShapeIssues(skills);
   const firstIssue = shapeIssues[0];
   if (firstIssue !== undefined) {
-    throw new Error(`Co-agent node ${nodeId} ${firstIssue}`);
+    throw authoringError(`Co-agent node ${nodeId} ${firstIssue}`, {
+      code: "invalidNodeField",
+      nodeId,
+      field: "skills",
+    });
   }
   const resolved = skills.map((entry) => resolveSkillEntry(entry, projectCwd, nodeId));
   // Two authored spellings can name the same skill (a relative and its absolute
@@ -88,8 +92,9 @@ export function resolveCoAgentSkills(
   const seen = new Set<string>();
   for (const resolvedPath of resolved) {
     if (seen.has(resolvedPath)) {
-      throw new Error(
+      throw authoringError(
         `Co-agent node ${nodeId} skills resolve ${JSON.stringify(resolvedPath)} more than once`,
+        { code: "invalidNodeField", nodeId, field: "skills" },
       );
     }
     seen.add(resolvedPath);
@@ -167,7 +172,10 @@ function describeFsError(error: unknown): string {
 }
 
 function failSkill(nodeId: string, entry: string, resolved: string, violation: string): never {
-  throw new Error(
+  // The check runs from `validateWorkflowDefinition`, so the fault carries the
+  // node and field it belongs to instead of surfacing as an unclassified error.
+  throw authoringError(
     `Co-agent node ${nodeId} skill ${JSON.stringify(entry)} resolved to ${JSON.stringify(resolved)} ${violation}`,
+    { code: "invalidNodeField", nodeId, field: "skills" },
   );
 }

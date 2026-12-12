@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -176,21 +177,29 @@ function makePi(options: {
   };
 }
 
-/** Durable run rows the workflow server holds, or none when it never started. */
-function workflowRunCount(): number {
+/**
+ * Durable run rows the workflow server holds. A store that cannot be read
+ * throws, so a broken read can never masquerade as "no run was created".
+ */
+function workflowRunNames(): string[] {
+  const store = new WorkflowRunQueueStore(workflowStatePath(), {
+    readOnly: true,
+    global: true,
+  });
   try {
-    const store = new WorkflowRunQueueStore(workflowStatePath(), {
-      readOnly: true,
-      global: true,
-    });
-    try {
-      return store.listWorkflowRuns().length;
-    } finally {
-      store.close();
-    }
-  } catch {
-    return 0;
+    return store.listWorkflowRuns().map((run) => run.workflowName);
+  } finally {
+    store.close();
   }
+}
+
+/**
+ * No run row exists, read from the live state file after the server created it:
+ * an unreadable store throws here instead of counting as "no runs".
+ */
+async function expectNoRunRows(): Promise<void> {
+  await waitUntil(() => existsSync(workflowStatePath()), 30_000);
+  expect(workflowRunNames()).toEqual([]);
 }
 
 async function setupProject(): Promise<{ cwd: string; workflowPath: string }> {
@@ -1479,8 +1488,44 @@ export default defineWorkflow({
       ok: true,
       diagnostics: [],
     });
-    // Validation is a dry run: it creates no run row for the session to show.
-    expect(workflowRunCount()).toBe(0);
+    // Validation is a dry run: no run row appears for the session to show.
+    await expectNoRunRows();
+    await fake.emit("session_shutdown");
+  }, 60_000);
+
+  it("validates a transport-encoded JSON-text input through the tool", async () => {
+    const { cwd } = await setupProject();
+    const inputPath = path.join(cwd, "input-checked.workflow.ts");
+    await fs.writeFile(
+      inputPath,
+      `import { compute, defineWorkflow } from ${JSON.stringify(
+        path.resolve("src/workflows/index.ts"),
+      )};
+export default defineWorkflow({
+  name: "input-checked",
+  startAt: "one",
+  input: (value) => {
+    if (typeof value !== "object" || value === null || typeof value.task !== "string") {
+      throw new Error("input.task must be a string");
+    }
+    return value;
+  },
+  nodes: { one: compute({ run: () => 1 }) },
+  edges: [],
+});\n`,
+    );
+    const fake = makePi({ cwd });
+    await fake.emit("session_start");
+    // A transport that sends structured fields as JSON text is unwrapped before
+    // the definition's parser sees it, so the parser accepts one object.
+    const result = (await fake.runTool("validate-json-text", {
+      action: "validate",
+      workflow: inputPath,
+      input: JSON.stringify({ task: "check" }),
+    })) as { content: Array<{ text?: string }>; details: Record<string, unknown> };
+    expect(result.content[0]?.text).toContain("input: validated against the declared parser");
+    expect(result.details).toMatchObject({ ok: true, input: "validated" });
+    await expectNoRunRows();
     await fake.emit("session_shutdown");
   }, 60_000);
 
@@ -1504,7 +1549,7 @@ export default defineWorkflow({
     await expect(
       fake.runTool("validate-bad", { action: "validate", workflow: orphanPath }),
     ).rejects.toThrow(/error \[unreachableNode\] at node "orphan"/);
-    expect(workflowRunCount()).toBe(0);
+    await expectNoRunRows();
     await fake.emit("session_shutdown");
   }, 60_000);
 

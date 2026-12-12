@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { authoringError } from "./authoring-error.js";
+import { errorMessage } from "./errors.js";
 import type {
   ActionNodeDefinition,
   CheckpointNodeDefinition,
@@ -96,7 +97,7 @@ export function compileWorkflowDefinition<TWorkflow extends WorkflowDefinition<a
 ): TWorkflow {
   if (isCompiledWorkflow(workflow)) return workflow;
 
-  validateAuthoredWorkflow(workflow);
+  validateAuthoredWorkflow(workflow, "", false);
   const nodes: Record<string, WorkflowNodeDefinition> = {};
   const edges: WorkflowEdge[] = [];
   const mounts: WorkflowMountSnapshot[] = [];
@@ -120,7 +121,7 @@ export function compileWorkflowDefinition<TWorkflow extends WorkflowDefinition<a
       });
     }
     activeDefinitions.push(current);
-    validateAuthoredWorkflow(current, scopePath !== "");
+    validateAuthoredWorkflow(current, scopePath, scopePath !== "");
 
     const authoredNodes = Object.fromEntries(
       Object.keys(current.nodes).map((nodeId) => [nodeId, qualify(scopePath, nodeId)]),
@@ -138,7 +139,7 @@ export function compileWorkflowDefinition<TWorkflow extends WorkflowDefinition<a
     };
 
     if (scopePath !== "" && parentPath !== null && mountName !== null) {
-      const source = options.sourceMap?.get(current) ?? sourceFromDefinition(current);
+      const source = options.sourceMap?.get(current) ?? sourceFromDefinition(current, scopePath);
       if (source !== undefined) {
         sources.push({
           mountPath: scopePath.split("/"),
@@ -312,8 +313,13 @@ export function compileWorkflowDefinition<TWorkflow extends WorkflowDefinition<a
 
 function validateAuthoredWorkflow(
   workflow: WorkflowDefinition<any, any, any>,
-  included = false,
+  scopePath: string,
+  included: boolean,
 ): void {
+  // Every id this function reports is authored inside `workflow`, so a nested
+  // definition reports the qualified path the compiled graph uses
+  // (`child/work`), not the child-local id.
+  const qualifyId = (localId: string): string => qualify(scopePath, localId);
   if (!Object.hasOwn(workflow.nodes, workflow.startAt)) {
     throw authoringError(`Workflow start node is missing: ${workflow.startAt}`, {
       code: "missingStartNode",
@@ -325,38 +331,51 @@ function validateAuthoredWorkflow(
   const outgoing = new Set<string>();
   for (const edge of workflow.edges) {
     if (outgoing.has(edge.from)) {
-      throw authoringError(`Workflow node must not declare multiple outgoing edges: ${edge.from}`, {
-        code: "multipleOutgoingEdges",
-        nodeId: edge.from,
-        field: "edges",
-      });
+      throw authoringError(
+        `Workflow node must not declare multiple outgoing edges: ${qualifyId(edge.from)}`,
+        {
+          code: "multipleOutgoingEdges",
+          nodeId: qualifyId(edge.from),
+          field: "edges",
+        },
+      );
     }
     outgoing.add(edge.from);
-    assertAuthoredFrom(workflow, edge.from);
+    assertAuthoredFrom(workflow, edge.from, qualifyId);
     const targets = "to" in edge ? [edge.to] : Object.values(edge.switch.cases);
-    for (const target of targets) assertAuthoredTo(workflow, target);
+    for (const target of targets) assertAuthoredTo(workflow, target, qualifyId);
   }
   const exitNodes = new Set<string>();
   for (const [exitName, exit] of Object.entries(exits) as [string, WorkflowExitDefinition][]) {
     if (!Object.hasOwn(workflow.nodes, exit.from)) {
-      throw authoringError(`Workflow exit ${exitName} references unknown node: ${exit.from}`, {
-        code: "unknownNodeReference",
-        nodeId: exit.from,
-        field: `exits.${exitName}.from`,
-      });
+      throw authoringError(
+        `Workflow exit ${exitName} references unknown node: ${qualifyId(exit.from)}`,
+        {
+          code: "unknownNodeReference",
+          nodeId: qualifyId(exit.from),
+          field: `exits.${exitName}.from`,
+        },
+      );
     }
     if (outgoing.has(exit.from)) {
       throw authoringError(
-        `Workflow exit ${exitName} must reference a terminal node: ${exit.from}`,
-        { code: "invalidExit", nodeId: exit.from, field: `exits.${exitName}.from` },
+        `Workflow exit ${exitName} must reference a terminal node: ${qualifyId(exit.from)}`,
+        {
+          code: "invalidExit",
+          nodeId: qualifyId(exit.from),
+          field: `exits.${exitName}.from`,
+        },
       );
     }
     if (exitNodes.has(exit.from)) {
-      throw authoringError(`Workflow terminal node has more than one exit: ${exit.from}`, {
-        code: "invalidExit",
-        nodeId: exit.from,
-        field: "exits",
-      });
+      throw authoringError(
+        `Workflow terminal node has more than one exit: ${qualifyId(exit.from)}`,
+        {
+          code: "invalidExit",
+          nodeId: qualifyId(exit.from),
+          field: "exits",
+        },
+      );
     }
     exitNodes.add(exit.from);
   }
@@ -365,9 +384,18 @@ function validateAuthoredWorkflow(
       (nodeId) => !outgoing.has(nodeId) && !exitNodes.has(nodeId),
     );
     if (undeclared.length > 0) {
+      const nodes = undeclared.map(qualifyId);
       throw authoringError(
-        `Included workflow ${workflow.name} has terminal nodes without named exits: ${undeclared.join(", ")}`,
-        { code: "missingTerminalExit", nodes: undeclared, field: "exits" },
+        `Included workflow ${workflow.name} has terminal nodes without named exits: ${nodes.join(", ")}`,
+        {
+          code: "missingTerminalExit",
+          nodes,
+          field: "exits",
+          nodeMessages: undeclared.map(
+            (nodeId) =>
+              `Node ${JSON.stringify(qualifyId(nodeId))} is a terminal node without a named exit in included workflow ${workflow.name}`,
+          ),
+        },
       );
     }
   }
@@ -394,32 +422,48 @@ function validateAuthoredWorkflow(
     (id) => !reachable.has(id),
   );
   if (unreachable.length > 0) {
-    throw authoringError(`Workflow has unreachable nodes: ${unreachable.join(", ")}`, {
+    const nodes = unreachable.map(qualifyId);
+    throw authoringError(`Workflow has unreachable nodes: ${nodes.join(", ")}`, {
       code: "unreachableNode",
-      nodes: unreachable,
+      nodes,
+      nodeMessages: unreachable.map(
+        (nodeId) =>
+          `Node ${JSON.stringify(qualifyId(nodeId))} is unreachable from ${JSON.stringify(qualifyId(workflow.startAt))}`,
+      ),
     });
   }
 }
 
-function assertAuthoredFrom(workflow: WorkflowDefinition<any, any, any>, from: string): void {
+function assertAuthoredFrom(
+  workflow: WorkflowDefinition<any, any, any>,
+  from: string,
+  qualifyId: (localId: string) => string,
+): void {
   if (Object.hasOwn(workflow.nodes, from)) return;
   const parsed = parseExitReference(from);
   const include = parsed ? workflow.includes?.[parsed.mount] : undefined;
   const child =
     include && typeof include.workflow !== "string" ? include.workflow : include?.contract;
   if (parsed && child?.exits && Object.hasOwn(child.exits, parsed.exit)) return;
-  throw authoringError(`Workflow edge references unknown from-node or include exit: ${from}`, {
-    code: "unknownNodeReference",
-    nodeId: from,
-    field: "edges",
-  });
+  throw authoringError(
+    `Workflow edge references unknown from-node or include exit: ${qualifyId(from)}`,
+    {
+      code: "unknownNodeReference",
+      nodeId: qualifyId(from),
+      field: "edges",
+    },
+  );
 }
 
-function assertAuthoredTo(workflow: WorkflowDefinition<any, any, any>, to: string): void {
+function assertAuthoredTo(
+  workflow: WorkflowDefinition<any, any, any>,
+  to: string,
+  qualifyId: (localId: string) => string,
+): void {
   if (Object.hasOwn(workflow.nodes, to) || Object.hasOwn(workflow.includes ?? {}, to)) return;
-  throw authoringError(`Workflow edge references unknown to-node: ${to}`, {
+  throw authoringError(`Workflow edge references unknown to-node: ${qualifyId(to)}`, {
     code: "unknownNodeReference",
-    nodeId: to,
+    nodeId: qualifyId(to),
     field: "edges",
   });
 }
@@ -494,21 +538,35 @@ function compareSources(a: WorkflowMountedSource, b: WorkflowMountedSource): num
 
 function sourceFromDefinition(
   workflow: WorkflowDefinition<any, any, any>,
+  scopePath: string,
 ): WorkflowSource | undefined {
   if (workflow.source === undefined) return undefined;
   let filePath: string;
   try {
     filePath = fileURLToPath(workflow.source);
   } catch {
+    // A source that is not a file URL is a definition fault, not a module that
+    // could not be imported.
     throw authoringError(
       `Workflow ${workflow.name} source must be a file URL: ${workflow.source}`,
       {
-        code: "workflowLoadFailed",
+        code: "invalidWorkflowDefinition",
+        ...(scopePath === "" ? {} : { nodeId: scopePath }),
         field: "source",
       },
     );
   }
-  const hash = createHash("sha256").update(readFileSync(filePath)).digest("hex");
+  let content: Buffer;
+  try {
+    content = readFileSync(filePath);
+  } catch (error) {
+    // The mounted definition declares a source file this module cannot read.
+    throw authoringError(errorMessage(error), {
+      code: "workflowLoadFailed",
+      ...(scopePath === "" ? {} : { nodeId: scopePath }),
+    });
+  }
+  const hash = createHash("sha256").update(content).digest("hex");
   return { kind: "file", path: filePath, hash };
 }
 

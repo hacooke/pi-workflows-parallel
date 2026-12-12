@@ -1,62 +1,60 @@
 /**
- * One workflow authoring fault, carryable from the validator that finds it to
- * the surface that reports it. Every code is stable: the `workflow` tool, the
- * `pi-workflows workflow validate` CLI, and the authoring lint rules report the
- * same vocabulary, and a message can change without breaking a consumer.
+ * The workflow authoring diagnostic vocabulary. Every code is stable: the
+ * `workflow` tool, the `pi-workflows workflow validate` CLI, and the authoring
+ * lint rules report the same codes, and a message can change without breaking a
+ * consumer.
+ *
+ * The list is the single source: the type is derived from it, the guard accepts
+ * exactly it, and diagnostics are reported in its order (load, compose, shape,
+ * graph, input).
  */
-export type WorkflowDiagnosticCode =
+export const WORKFLOW_DIAGNOSTIC_CODES = [
   // Ref resolution and loading.
-  | "workflowRefUnknown"
-  | "workflowLoadFailed"
-  | "workflowDefaultExportMissing"
-  | "workflowValidationFailed"
-  // Composition of included workflows.
-  | "workflowIncludeUnresolvable"
-  | "workflowIncludeCycle"
-  | "workflowIncludeContractMismatch"
-  | "workflowWithoutExits"
-  // Definition shape.
-  | "invalidWorkflowDefinition"
-  | "invalidNodeField"
-  | "unknownNodeType"
-  | "removedAuthoringField"
-  | "duplicateNodeId"
-  // Graph and edges.
-  | "missingStartNode"
-  | "unknownNodeReference"
-  | "multipleOutgoingEdges"
-  | "unreachableNode"
-  | "missingTerminalExit"
-  | "invalidExit"
-  // Runtime input.
-  | "invalidInput"
-  /** Warning: an input was supplied but the workflow declares no parser for it. */
-  | "inputUnvalidated";
-
-/** Every diagnostic code in reporting order groups: load, compose, shape, graph, input. */
-export const WORKFLOW_DIAGNOSTIC_CODES: readonly WorkflowDiagnosticCode[] = [
   "workflowRefUnknown",
   "workflowLoadFailed",
   "workflowDefaultExportMissing",
   "workflowValidationFailed",
+  // Composition of included workflows.
   "workflowIncludeUnresolvable",
   "workflowIncludeCycle",
   "workflowIncludeContractMismatch",
   "workflowWithoutExits",
+  // Definition shape.
   "invalidWorkflowDefinition",
   "invalidNodeField",
   "unknownNodeType",
   "removedAuthoringField",
   "duplicateNodeId",
+  // Graph and edges.
   "missingStartNode",
   "unknownNodeReference",
   "multipleOutgoingEdges",
   "unreachableNode",
   "missingTerminalExit",
   "invalidExit",
+  // Runtime input.
   "invalidInput",
+  /** Warning: an input was supplied but the workflow declares no parser for it. */
   "inputUnvalidated",
-];
+] as const;
+
+export type WorkflowDiagnosticCode = (typeof WORKFLOW_DIAGNOSTIC_CODES)[number];
+
+/** The diagnostic order every reporting surface uses. */
+const WORKFLOW_DIAGNOSTIC_RANK: ReadonlyMap<WorkflowDiagnosticCode, number> = new Map(
+  WORKFLOW_DIAGNOSTIC_CODES.map((code, index) => [code, index]),
+);
+
+export function isWorkflowDiagnosticCode(value: unknown): value is WorkflowDiagnosticCode {
+  return (
+    typeof value === "string" && (WORKFLOW_DIAGNOSTIC_CODES as readonly string[]).includes(value)
+  );
+}
+
+/** Position of a code in reporting order; an unknown code sorts last. */
+export function workflowDiagnosticRank(code: WorkflowDiagnosticCode): number {
+  return WORKFLOW_DIAGNOSTIC_RANK.get(code) ?? WORKFLOW_DIAGNOSTIC_CODES.length;
+}
 
 export type WorkflowAuthoringProblem = {
   code: WorkflowDiagnosticCode;
@@ -66,6 +64,12 @@ export type WorkflowAuthoringProblem = {
   field?: string;
   /** Every node the one fault names, so a reporter can emit one diagnostic per node. */
   nodes?: readonly string[];
+  /**
+   * One message per entry in `nodes`, so a reporter names the single node
+   * instead of repeating the aggregated list. `nodes` and `nodeMessages` are
+   * parallel; a reporter falls back to the shared message when they are absent.
+   */
+  nodeMessages?: readonly string[];
 };
 
 /**
@@ -85,6 +89,7 @@ export class WorkflowAuthoringError extends Error {
   readonly nodeId: string | undefined;
   readonly field: string | undefined;
   readonly nodes: readonly string[] | undefined;
+  readonly nodeMessages: readonly string[] | undefined;
 
   constructor(message: string, problem: WorkflowAuthoringProblem) {
     super(message);
@@ -93,6 +98,7 @@ export class WorkflowAuthoringError extends Error {
     this.nodeId = problem.nodeId;
     this.field = problem.field;
     this.nodes = problem.nodes;
+    this.nodeMessages = problem.nodeMessages;
     Object.defineProperty(this, AUTHORING_ERROR_BRAND, { value: true, enumerable: false });
   }
 }
@@ -101,7 +107,7 @@ export function isWorkflowAuthoringError(value: unknown): value is WorkflowAutho
   return (
     value instanceof Error &&
     (value as unknown as Record<PropertyKey, unknown>)[AUTHORING_ERROR_BRAND] === true &&
-    typeof (value as { code?: unknown }).code === "string"
+    isWorkflowDiagnosticCode((value as { code?: unknown }).code)
   );
 }
 
@@ -111,4 +117,34 @@ export function authoringError(
   problem: WorkflowAuthoringProblem,
 ): WorkflowAuthoringError {
   return new WorkflowAuthoringError(message, problem);
+}
+
+/**
+ * Re-raise one authoring fault under the mount that pulled the definition in.
+ * An include reports authored ids local to the definition it read, so a fault
+ * that crosses a mount boundary carries the qualified path instead; a fault
+ * scoped to the mounted module itself belongs to the mount node.
+ */
+export function remountAuthoringError(
+  error: WorkflowAuthoringError,
+  mountPath: string,
+): WorkflowAuthoringError {
+  const qualifyId = (nodeId: string): string => `${mountPath}/${nodeId}`;
+  return authoringError(error.message, {
+    code: error.code,
+    nodeId: error.nodeId === undefined ? mountPath : qualifyId(error.nodeId),
+    ...(error.field === undefined ? {} : { field: error.field }),
+    // Per-node messages are dropped, not copied: they name the child's local
+    // ids, so a reporter falls back to the fault's own message instead.
+    ...(error.nodes === undefined ? {} : { nodes: error.nodes.map(qualifyId) }),
+  });
+}
+
+/** Sort diagnostics into the published reporting order, stable within a code. */
+export function sortWorkflowDiagnostics<T extends { code: WorkflowDiagnosticCode }>(
+  diagnostics: readonly T[],
+): T[] {
+  return [...diagnostics].sort(
+    (a, b) => workflowDiagnosticRank(a.code) - workflowDiagnosticRank(b.code),
+  );
 }

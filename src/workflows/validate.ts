@@ -1,9 +1,13 @@
-import { isWorkflowAuthoringError, type WorkflowDiagnosticCode } from "./authoring-error.js";
+import {
+  isWorkflowAuthoringError,
+  sortWorkflowDiagnostics,
+  type WorkflowDiagnosticCode,
+} from "./authoring-error.js";
 import type { BuiltinWorkflowCatalog } from "./catalog.js";
 import { compositionMetadata } from "./composition.js";
 import { errorMessage } from "./errors.js";
-import { validateWorkflowDefinition } from "./graph.js";
-import { resolveWorkflowRef, type WorkflowSearchPaths } from "./loader.js";
+import type { WorkflowSearchPaths } from "./loader.js";
+import { preflightWorkflowRef, runDeclaredInputParser } from "./preflight.js";
 import type { WorkflowDefinition, WorkflowSource } from "./types.js";
 
 /** Persisted/reported shape of one validation result. */
@@ -26,7 +30,13 @@ export type WorkflowDiagnostic = {
   field?: string;
 };
 
-export type WorkflowValidationInputState = "validated" | "notProvided" | "notDeclared" | "invalid";
+export type WorkflowValidationInputState =
+  | "validated"
+  | "notProvided"
+  | "notDeclared"
+  | "invalid"
+  /** Input was supplied but the workflow never loaded, so no parser ran. */
+  | "notValidated";
 
 export type WorkflowValidationResult = {
   schema: typeof WORKFLOW_VALIDATION_SCHEMA;
@@ -52,7 +62,11 @@ export type WorkflowValidationOptions = WorkflowSearchPaths & {
    * ref; a name is then resolved from project and global files alone.
    */
   catalog?: BuiltinWorkflowCatalog;
-  /** Structured launch input. Omit the key to validate the workflow alone. */
+  /**
+   * Structured launch input. Omit the key to validate the workflow alone; an
+   * explicit `undefined` is treated as omitted, so a caller that spreads an
+   * optional field never reports input it did not pass.
+   */
   input?: unknown;
 };
 
@@ -60,12 +74,17 @@ export type WorkflowValidationOptions = WorkflowSearchPaths & {
  * Load, compile, and validate one workflow ref without creating a run, a
  * durable row, or a model turn. Every fault becomes one structured diagnostic
  * instead of an exception, so a caller can report all of them at once.
+ *
+ * The validators throw on the first structural fault they reach, so a file with
+ * three faults needs three runs. A workflow that never resolved reports that
+ * fault alone; one that resolved but failed graph validation still reports its
+ * input fault. A fault that names several nodes reports one diagnostic per node.
  */
 export async function validateWorkflowRef(
   ref: string,
   options: WorkflowValidationOptions,
 ): Promise<WorkflowValidationResult> {
-  const provided = Object.hasOwn(options, "input");
+  const provided = options.input !== undefined;
   const diagnostics: WorkflowDiagnostic[] = [];
   const result: WorkflowValidationResult = {
     schema: WORKFLOW_VALIDATION_SCHEMA,
@@ -76,9 +95,9 @@ export async function validateWorkflowRef(
     diagnostics,
   };
 
-  let resolved: Awaited<ReturnType<typeof resolveWorkflowRef>>;
+  let prepared: Awaited<ReturnType<typeof preflightWorkflowRef>>;
   try {
-    resolved = await resolveWorkflowRef(
+    prepared = await preflightWorkflowRef(
       ref,
       {
         cwd: options.cwd,
@@ -87,27 +106,29 @@ export async function validateWorkflowRef(
       options.catalog,
     );
   } catch (error) {
+    // A preflight reports its fault instead of throwing; a throw here means the
+    // resolver itself failed outside the classification contract.
     diagnostics.push(...diagnosticsFor(error, ref));
+    if (provided) result.input = "notValidated";
+    return result;
+  }
+  if (!prepared.ok) {
+    diagnostics.push(...diagnosticsFor(prepared.error, ref, prepared.resolved?.definition.name));
+  }
+  const resolved = prepared.resolved;
+  if (resolved === undefined) {
+    // The workflow never loaded, so no parser could consume the supplied input.
+    if (provided) result.input = "notValidated";
     return result;
   }
 
   const definition = resolved.definition;
   result.workflow = summarize(definition, resolved.source, resolved.sourceKind);
-
-  try {
-    validateWorkflowDefinition(definition);
-  } catch (error) {
-    diagnostics.push(...diagnosticsFor(error, ref, definition.name));
-  }
-
-  result.input = await validateInput(
-    definition,
-    provided ? options.input : undefined,
-    provided,
-    ref,
-    diagnostics,
-  );
+  result.input = await validateInput(definition, options.input, provided, ref, diagnostics);
   result.ok = diagnostics.every((diagnostic) => diagnostic.severity !== "error");
+  // Reporting order is the published vocabulary order, and a stable sort keeps
+  // the order of the faults that share one code.
+  result.diagnostics = sortWorkflowDiagnostics(diagnostics);
   return result;
 }
 
@@ -121,10 +142,12 @@ function diagnosticsFor(error: unknown, ref: string, workflow?: string): Workflo
   if (isWorkflowAuthoringError(error)) {
     const nodes = error.nodes;
     if (nodes !== undefined && nodes.length > 0) {
-      return nodes.map((nodeId) => ({
+      return nodes.map((nodeId, index) => ({
         ...common,
         code: error.code,
-        message: error.message,
+        // A node-scoped message names that node; the aggregated list stays on
+        // the thrown error, which is the runtime's single summary.
+        message: error.nodeMessages?.[index] ?? error.message,
         nodeId,
         ...(error.field === undefined ? {} : { field: error.field }),
       }));
@@ -170,7 +193,7 @@ async function validateInput(
   }
   if (!provided) return "notProvided";
   try {
-    await definition.input(input);
+    await runDeclaredInputParser(definition, input);
     return "validated";
   } catch (error) {
     diagnostics.push({
@@ -250,6 +273,8 @@ function inputDescription(state: WorkflowValidationInputState): string {
       return "supplied, but the workflow declares no parser";
     case "invalid":
       return "rejected by the declared parser";
+    case "notValidated":
+      return "supplied, but the workflow did not load";
   }
 }
 

@@ -2,7 +2,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { builtinWorkflowCatalog } from "../src/builtins/catalog.js";
-import { WORKFLOW_DIAGNOSTIC_CODES } from "../src/workflows/authoring-error.js";
+import {
+  WORKFLOW_DIAGNOSTIC_CODES,
+  isWorkflowDiagnosticCode,
+  sortWorkflowDiagnostics,
+  type WorkflowDiagnosticCode,
+} from "../src/workflows/authoring-error.js";
 import {
   renderWorkflowValidationReport,
   validateWorkflowRef,
@@ -312,6 +317,244 @@ export default defineWorkflow({
       ["unreachableNode", "two"],
       ["unreachableNode", "three"],
     ]);
+    // Each diagnostic names its own node, so a reporter never repeats the
+    // aggregated list once per fault.
+    expect(result.diagnostics.map((entry) => entry.message)).toEqual([
+      'Node "two" is unreachable from "one"',
+      'Node "three" is unreachable from "one"',
+    ]);
+  });
+
+  it("sorts diagnostics into the published reporting order, stable within a code", () => {
+    const diagnostic = (code: WorkflowDiagnosticCode) => ({ code });
+    const sorted = sortWorkflowDiagnostics([
+      diagnostic("invalidInput"),
+      diagnostic("unreachableNode"),
+      diagnostic("invalidNodeField"),
+      diagnostic("workflowRefUnknown"),
+      diagnostic("unreachableNode"),
+    ]);
+    expect(sorted.map((entry) => entry.code)).toEqual([
+      "workflowRefUnknown",
+      "invalidNodeField",
+      "unreachableNode",
+      "unreachableNode",
+      "invalidInput",
+    ]);
+  });
+
+  it("treats an explicit undefined input as omitted", async () => {
+    const project = await workflowProject();
+    const filePath = await writeValidWorkflow(project.cwd);
+    const result = await validateWorkflowRef(filePath, { ...project, input: undefined });
+    expect(result.input).toBe("notProvided");
+    expect(result.diagnostics).toEqual([]);
+  });
+
+  it("reports that a supplied input was never validated when the workflow did not load", async () => {
+    const project = await workflowProject();
+    const result = await validateWorkflowRef("absent-workflow", { ...project, input: {} });
+    expect(result.input).toBe("notValidated");
+    expect(renderWorkflowValidationReport(result)).toContain(
+      "input: supplied, but the workflow did not load",
+    );
+  });
+
+  it("names an exit that references a non-terminal node", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "invalid-exit.workflow.ts",
+      `import { compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "invalid-exit",
+  startAt: "one",
+  nodes: {
+    one: compute({ run: () => 1 }),
+    two: compute({ run: () => 2 }),
+  },
+  exits: { done: { from: "one" } },
+  edges: [{ from: "one", to: "two" }],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "invalidExit",
+        nodeId: "one",
+        field: "exits.done.from",
+        message: expect.stringContaining("must reference a terminal node"),
+      }),
+    ]);
+  });
+
+  it("names an included workflow's terminal nodes by their mounted ids", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "child-no-exit.workflow.ts",
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+const child = defineWorkflow({
+  name: "child",
+  startAt: "work",
+  nodes: {
+    work: compute({ run: () => 1 }),
+    extra: compute({ run: () => 2 }),
+  },
+  exits: { done: { from: "work" } },
+  edges: [],
+});
+export default defineWorkflow({
+  name: "child-no-exit",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }) },
+  includes: { child: includeWorkflow(child) },
+  edges: [{ from: "seed", to: "child" }],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "missingTerminalExit",
+        nodeId: "child/extra",
+        field: "exits",
+        message: expect.stringContaining("child/extra"),
+      }),
+    ]);
+  });
+
+  it("names an include's unreachable node by its mounted id", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "child-unreachable.workflow.ts",
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+const child = defineWorkflow({
+  name: "child",
+  startAt: "work",
+  nodes: {
+    work: compute({ run: () => 1 }),
+    extra: compute({ run: () => 2 }),
+  },
+  exits: { done: { from: "work" }, other: { from: "extra" } },
+  edges: [],
+});
+export default defineWorkflow({
+  name: "child-unreachable",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }) },
+  includes: { child: includeWorkflow(child) },
+  edges: [{ from: "seed", to: "child" }],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "unreachableNode",
+        nodeId: "child/extra",
+        message: 'Node "child/extra" is unreachable from "child/work"',
+      }),
+    ]);
+  });
+
+  it("keeps an included module's own authoring code and field", async () => {
+    const project = await workflowProject();
+    await writeWorkflow(
+      project.cwd,
+      "broken-child.workflow.ts",
+      `import { compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "broken-child",
+  startAt: "1bad",
+  nodes: { "1bad": compute({ run: () => 1 }) },
+  exits: { done: { from: "1bad" } },
+  edges: [],
+});
+`,
+    );
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "broken-parent.workflow.ts",
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "broken-parent",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }) },
+  includes: { child: includeWorkflow({ workflow: "./broken-child.workflow.ts" }) },
+  edges: [{ from: "seed", to: "child" }],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    // The child resolved and is itself broken, so the fault is its own code,
+    // re-scoped to the mount that pulled it in, not `workflowIncludeUnresolvable`.
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "invalidNodeField",
+        nodeId: "child/1bad",
+        field: "id",
+      }),
+    ]);
+  });
+
+  it("names a module that cannot load inside an include", async () => {
+    const project = await workflowProject();
+    await writeWorkflow(
+      project.cwd,
+      "unloadable-child.workflow.ts",
+      `import { defineWorkflow } from "missing-child-dependency";
+export default defineWorkflow({});
+`,
+    );
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "unloadable-parent.workflow.ts",
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "unloadable-parent",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }) },
+  includes: { child: includeWorkflow({ workflow: "./unloadable-child.workflow.ts" }) },
+  edges: [{ from: "seed", to: "child" }],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "workflowLoadFailed",
+        nodeId: "child",
+        message: expect.stringContaining("missing-child-dependency"),
+      }),
+    ]);
+  });
+
+  it("still reports a ref that names no workflow as an include fault", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "absent-include.workflow.ts",
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "absent-include",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }) },
+  includes: { child: includeWorkflow({ workflow: "./absent-child.workflow.ts" }) },
+  edges: [{ from: "seed", to: "child" }],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "workflowIncludeUnresolvable",
+        nodeId: "child",
+        field: "includes",
+      }),
+    ]);
   });
 
   it("names a missing start node", async () => {
@@ -381,6 +624,89 @@ export default defineWorkflow({
         code: "unknownNodeReference",
         nodeId: "absent",
         message: expect.stringContaining("absent"),
+      }),
+    ]);
+  });
+
+  it("names a co-agent node whose static skill path is unusable", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "bad-skill.workflow.ts",
+      `import { coAgent, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "bad-skill",
+  startAt: "worker",
+  nodes: {
+    worker: coAgent({
+      role: "worker",
+      prompt: () => "Work.",
+      projectCwd: ${JSON.stringify(project.cwd)},
+      skills: ["skills/missing"],
+      reportData: "none",
+    }),
+  },
+  edges: [],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "invalidNodeField",
+        nodeId: "worker",
+        field: "skills",
+        message: expect.stringContaining('"skills/missing"'),
+      }),
+    ]);
+  });
+
+  it("names a node that is not an object", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "node-not-object.workflow.ts",
+      `import { defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "node-not-object",
+  startAt: "one",
+  nodes: { one: null },
+  edges: [],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "invalidNodeField",
+        nodeId: "one",
+        field: "node",
+        message: expect.stringContaining("node one must be an object"),
+      }),
+    ]);
+  });
+
+  it("names an exit entry that is not an object", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "exit-not-object.workflow.ts",
+      `import { compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "exit-not-object",
+  startAt: "one",
+  nodes: { one: compute({ run: () => 1 }) },
+  exits: { done: null },
+  edges: [],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "invalidNodeField",
+        field: "exits.done",
+        message: expect.stringContaining("exit done must be an object"),
       }),
     ]);
   });
@@ -546,7 +872,7 @@ export default defineWorkflow({
     );
   });
 
-  it("reports an unclassified failure without losing its message", async () => {
+  it("classifies a mounted source that cannot be read as a load failure", async () => {
     const project = await workflowProject();
     const filePath = await writeWorkflow(
       project.cwd,
@@ -569,13 +895,78 @@ export default defineWorkflow({
 });
 `,
     );
-    // Reading an included definition's declared source fails outside the
-    // validator's own checks, so the message is preserved without a code.
+    // The included definition resolved, and its own declared source file is
+    // unreadable: that is a load failure of the mounted workflow.
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "workflowLoadFailed",
+        nodeId: "child",
+        message: expect.stringContaining("stale-child.workflow.ts"),
+      }),
+    ]);
+  });
+
+  it("classifies a source that is not a file URL as a definition fault", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "bad-source.workflow.ts",
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+const child = defineWorkflow({
+  name: "bad-source-child",
+  source: "relative/child.workflow.ts",
+  startAt: "work",
+  nodes: { work: compute({ run: () => 1 }) },
+  exits: { done: { from: "work" } },
+  edges: [],
+});
+export default defineWorkflow({
+  name: "bad-source",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }) },
+  includes: { child: includeWorkflow(child) },
+  edges: [{ from: "seed", to: "child" }],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "invalidWorkflowDefinition",
+        nodeId: "child",
+        field: "source",
+        message: expect.stringContaining("source must be a file URL"),
+      }),
+    ]);
+  });
+
+  it("reports a failure the validators do not classify without losing its message", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "unclassified.workflow.ts",
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "unclassified",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }) },
+  // A mount value that is not a workflow definition: composition aborts on it
+  // outside the authoring checks, so the message is reported unchanged.
+  includes: {
+    child: {
+      workflow: { name: "not-a-workflow", startAt: "work", exits: { done: { from: "work" } } },
+    },
+  },
+  edges: [{ from: "seed", to: "child" }],
+});
+`,
+    );
     const result = await validateWorkflowRef(filePath, project);
     expect(result.diagnostics).toEqual([
       expect.objectContaining({
         code: "workflowValidationFailed",
-        message: expect.stringContaining("stale-child.workflow.ts"),
+        message: expect.stringMatching(/Cannot convert undefined or null to object/),
       }),
     ]);
   });
@@ -661,8 +1052,15 @@ ${names.map((name) => `    ${name}: compute({ run: () => 1 }),`).join("\n")}
   });
 
   it("publishes every diagnostic code the reporting surfaces accept", () => {
-    // The tool and CLI accept only this vocabulary, so a code can never be
-    // thrown by a validator and silently fall back to a generic message.
+    // One list, one derived type, one guard: the tool and CLI accept only this
+    // vocabulary, so a code can never be thrown by a validator and silently
+    // fall back to a generic message.
     expect(new Set(WORKFLOW_DIAGNOSTIC_CODES).size).toBe(WORKFLOW_DIAGNOSTIC_CODES.length);
+    for (const code of WORKFLOW_DIAGNOSTIC_CODES) {
+      expect(isWorkflowDiagnosticCode(code)).toBe(true);
+    }
+    expect(isWorkflowDiagnosticCode("workflowSomethingElse")).toBe(false);
+    expect(isWorkflowDiagnosticCode(undefined)).toBe(false);
+    expect(isWorkflowDiagnosticCode(7)).toBe(false);
   });
 });

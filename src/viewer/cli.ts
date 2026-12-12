@@ -167,6 +167,19 @@ export function parseCliArgs(argv: string[]): CliArgs {
     throw new Error("--json is available only for herdr sync, co-agent, and workflow validate");
   }
   if (command === "workflow") {
+    // Resolution always uses the working directory and this command changes
+    // nothing, so flags from the other commands must not be accepted silently.
+    const unsupported: string[] = [];
+    if (project !== undefined) unsupported.push("--project");
+    if (pruneBefore !== undefined) unsupported.push("--before");
+    if (backupDestination !== undefined) unsupported.push("--backup");
+    if (pruneApply) unsupported.push("--apply");
+    if (pruneDryRun) unsupported.push("--dry-run");
+    if (unsupported.length > 0) {
+      throw new Error(
+        `workflow validate resolves refs from the working directory and does not accept ${unsupported.join(", ")}`,
+      );
+    }
     if (positionals[0] !== "validate") {
       throw new Error("workflow requires the validate action");
     }

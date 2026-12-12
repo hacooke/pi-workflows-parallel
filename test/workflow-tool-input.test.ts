@@ -208,6 +208,22 @@ describe("workflow tool input", () => {
     ).toEqual({ action: "start", workflow: "monitor", input: { task: "check" } });
   });
 
+  it("unwraps a transport-encoded JSON-text input on validate", () => {
+    // The validate action declares the same structured field as start, so a
+    // transport that sends `input` as JSON text validates the real shape.
+    expect(
+      parseWorkflowToolInput({
+        action: "validate",
+        workflow: "./mine.workflow.ts",
+        input: JSON.stringify({ task: "check" }),
+      }),
+    ).toEqual({
+      action: "validate",
+      workflow: "./mine.workflow.ts",
+      input: { task: "check" },
+    });
+  });
+
   it("keeps object parameters unchanged", () => {
     expect(
       parseWorkflowToolInput({ action: "start", workflow: "monitor", input: { task: "check" } }),

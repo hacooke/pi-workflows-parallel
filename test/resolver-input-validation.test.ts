@@ -104,6 +104,30 @@ describe("resolveWorkflowLaunch input validation", () => {
     ).resolves.toMatchObject({ workflowName: "async-input" });
   });
 
+  it("rejects an invalid workflow through the shared preflight", async () => {
+    const cwd = await tempProjectDir();
+    const workflowPath = path.join(cwd, "broken-graph.workflow.ts");
+    await writeFile(
+      workflowPath,
+      `import { compute, defineWorkflow } from ${JSON.stringify(path.resolve("src/workflows/index.ts"))};
+export default defineWorkflow({
+  name: "broken-graph",
+  startAt: "one",
+  nodes: { one: compute({ run: () => 1 }), orphan: compute({ run: () => 2 }) },
+  edges: [],
+});
+`,
+    );
+    // Start runs the same resolve, compile, and graph validation as validate.
+    await expect(
+      resolveWorkflowLaunch({
+        schema: "pi-workflows.resolve-request.v1",
+        cwd,
+        workflowRef: workflowPath,
+      }),
+    ).rejects.toThrow(/Workflow has unreachable nodes: orphan/);
+  });
+
   it("does not validate when the launch request carries no input", async () => {
     const cwd = await tempProjectDir();
     const resolved = await resolveWorkflowLaunch({

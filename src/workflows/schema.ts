@@ -57,6 +57,17 @@ function nodeProblem(nodeId: string | undefined, field: string): WorkflowAuthori
   return { code: "invalidNodeField", ...(nodeId === undefined ? {} : { nodeId }), field };
 }
 
+/**
+ * One fault of a field whose owning node is only known when `from` was already
+ * a string, so a malformed exit still reports its field.
+ */
+function failNodeOrField(nodeId: string | undefined, field: string, message: string): never {
+  if (nodeId === undefined || nodeId.length === 0) {
+    invalid(message, { code: "invalidWorkflowDefinition", field });
+  }
+  failNode(nodeId, field, message);
+}
+
 function assertRecord(
   value: unknown,
   description: string,
@@ -763,7 +774,7 @@ export function assertValidWorkflowDefinitionShape(
         field: "id",
       });
     }
-    assertRecord(node, `node ${nodeId}`);
+    assertRecord(node, `node ${nodeId}`, nodeProblem(nodeId, "node"));
     assertValidNode(node, nodeId);
   }
   if (definition.includes !== undefined) {
@@ -783,20 +794,32 @@ export function assertValidWorkflowDefinitionShape(
           field: "includes",
         });
       }
-      assertRecord(include, `include ${mountName}`);
+      assertRecord(include, `include ${mountName}`, nodeProblem(mountName, "includes"));
       if (
         typeof include.workflow !== "string" &&
         (include.workflow === null || typeof include.workflow !== "object")
       ) {
-        fail(`include ${mountName} requires a workflow definition or reference`);
+        invalid(`include ${mountName} requires a workflow definition or reference`, {
+          ...nodeProblem(mountName, "workflow"),
+        });
       }
-      assertOptionalFunction(include.input, `include ${mountName} input`);
-      assertOptionalFunction(include.settings, `include ${mountName} settings`);
+      assertOptionalFunction(
+        include.input,
+        `include ${mountName} input`,
+        nodeProblem(mountName, "input"),
+      );
+      assertOptionalFunction(
+        include.settings,
+        `include ${mountName} settings`,
+        nodeProblem(mountName, "settings"),
+      );
       if (
         include.contract !== undefined &&
         (include.contract === null || typeof include.contract !== "object")
       ) {
-        fail(`include ${mountName} contract must be a workflow definition`);
+        invalid(`include ${mountName} contract must be a workflow definition`, {
+          ...nodeProblem(mountName, "contract"),
+        });
       }
     }
   }
@@ -804,14 +827,27 @@ export function assertValidWorkflowDefinitionShape(
     assertRecord(definition.exits, "workflow exits");
     if (Object.keys(definition.exits).length === 0) fail("workflow exits must not be empty");
     for (const [exitName, exit] of Object.entries(definition.exits)) {
+      // The authored node an exit fault belongs to, when it is still readable.
+      const exitNodeId =
+        exit != null && typeof exit === "object" && typeof exit.from === "string"
+          ? exit.from
+          : undefined;
       if (!NODE_ID_PATTERN.test(exitName) || exitName.startsWith("__piw_")) {
-        fail(`exit name ${JSON.stringify(exitName)} must match ${NODE_ID_PATTERN.source}`);
+        invalid(`exit name ${JSON.stringify(exitName)} must match ${NODE_ID_PATTERN.source}`, {
+          code: "invalidWorkflowDefinition",
+          ...(exitNodeId === undefined ? {} : { nodeId: exitNodeId }),
+          field: "exits",
+        });
       }
-      assertRecord(exit, `exit ${exitName}`);
+      assertRecord(exit, `exit ${exitName}`, nodeProblem(exitNodeId, `exits.${exitName}`));
       if (typeof exit.from !== "string" || exit.from.length === 0) {
-        fail(`exit ${exitName} requires from`);
+        failNodeOrField(exit.from, `exits.${exitName}`, `exit ${exitName} requires from`);
       }
-      assertOptionalFunction(exit.validate, `exit ${exitName} validate`);
+      assertOptionalFunction(
+        exit.validate,
+        `exit ${exitName} validate`,
+        nodeProblem(exit.from, `exits.${exitName}.validate`),
+      );
     }
   }
   if (!Array.isArray(definition.edges)) {

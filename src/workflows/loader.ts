@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createJiti } from "jiti";
-import { authoringError, isWorkflowAuthoringError } from "./authoring-error.js";
+import {
+  authoringError,
+  isWorkflowAuthoringError,
+  remountAuthoringError,
+} from "./authoring-error.js";
 import type { BuiltinWorkflowCatalog } from "./catalog.js";
 import {
   compileWorkflowDefinition,
@@ -163,6 +167,7 @@ export async function resolveWorkflowRef(
     sourceMap,
     activeSources,
     sourceKey(root.source),
+    "",
   );
   const compiled = compileWorkflowDefinition(definition, {
     rootSource: root.source,
@@ -230,6 +235,7 @@ async function resolveIncludes(
   sourceMap: WorkflowCompositionSourceMap,
   activeSources: string[],
   currentSourceKey: string,
+  scopePath: string,
 ): Promise<WorkflowDefinition> {
   const cycleAt = activeSources.indexOf(currentSourceKey);
   if (cycleAt >= 0) {
@@ -241,6 +247,7 @@ async function resolveIncludes(
   activeSources.push(currentSourceKey);
   const resolvedIncludes: Record<string, WorkflowIncludeDefinition> = {};
   for (const [mountName, include] of Object.entries(workflow.includes ?? {})) {
+    const mountPath = qualify(scopePath, mountName);
     let child: WorkflowDefinition;
     let childSource: WorkflowSource | undefined;
     let childBaseDir = baseDir;
@@ -252,12 +259,12 @@ async function resolveIncludes(
       ) {
         throw authoringError(
           `Built-in workflow ${workflow.name} cannot resolve relative include ${include.workflow}`,
-          { code: "workflowIncludeUnresolvable", nodeId: mountName, field: "includes" },
+          { code: "workflowIncludeUnresolvable", nodeId: mountPath, field: "includes" },
         );
       }
       const resolved = await resolveIncludeRef(
         include.workflow,
-        mountName,
+        mountPath,
         options,
         catalog,
         baseDir ?? options.cwd,
@@ -267,11 +274,11 @@ async function resolveIncludes(
       childBaseDir = sourceBaseDir(resolved.source);
     } else {
       child = include.workflow;
-      childSource = await sourceForDirectDefinition(child, catalog);
+      childSource = await sourceForDirectDefinition(child, catalog, mountPath);
       childBaseDir = childSource ? sourceBaseDir(childSource) : baseDir;
     }
     if (childSource !== undefined) sourceMap.set(child, childSource);
-    assertContractCompatible(include, child, mountName);
+    assertContractCompatible(include, child, mountPath);
     const childKey = childSource ? sourceKey(childSource) : `memory:${child.name}`;
     const resolvedChild = await resolveIncludes(
       child,
@@ -281,6 +288,7 @@ async function resolveIncludes(
       sourceMap,
       activeSources,
       childKey,
+      mountPath,
     );
     if (childSource !== undefined) sourceMap.set(resolvedChild, childSource);
     resolvedIncludes[mountName] = { ...include, workflow: resolvedChild };
@@ -296,10 +304,14 @@ async function resolveIncludes(
 /**
  * An include ref that cannot resolve is an include fault, not an unknown
  * top-level ref: only the root ref is a caller's usage error.
+ *
+ * A module that resolved and then failed keeps its own stable code and field,
+ * re-scoped to the mount that pulled it in. Only a ref that names nothing is
+ * `workflowIncludeUnresolvable`, because only then did the ref fail to resolve.
  */
 async function resolveIncludeRef(
   ref: string,
-  mountName: string,
+  mountPath: string,
   options: WorkflowSearchPaths,
   catalog: BuiltinWorkflowCatalog | undefined,
   relativeBase: string,
@@ -307,9 +319,15 @@ async function resolveIncludeRef(
   try {
     return await resolveSingleWorkflowRef(ref, options, catalog, relativeBase);
   } catch (error) {
+    // Only the ref itself failing to resolve (`workflowRefUnknown`: no file or
+    // no workflow with that name) is an include fault. A module that resolved
+    // and is itself broken keeps its own code and field, re-scoped to the mount.
+    if (isWorkflowAuthoringError(error) && error.code !== "workflowRefUnknown") {
+      throw remountAuthoringError(error, mountPath);
+    }
     throw authoringError(errorMessage(error), {
       code: "workflowIncludeUnresolvable",
-      nodeId: mountName,
+      nodeId: mountPath,
       field: "includes",
     });
   }
@@ -317,7 +335,8 @@ async function resolveIncludeRef(
 
 async function sourceForDirectDefinition(
   workflow: WorkflowDefinition,
-  catalog?: BuiltinWorkflowCatalog,
+  catalog: BuiltinWorkflowCatalog | undefined,
+  mountPath: string,
 ): Promise<WorkflowSource | undefined> {
   const builtin = catalog?.sourceForDefinition(workflow);
   if (builtin !== undefined) return builtin;
@@ -326,21 +345,32 @@ async function sourceForDirectDefinition(
   try {
     filePath = fileURLToPath(workflow.source);
   } catch {
+    // A source that is not a file URL is a definition fault, not a module that
+    // could not be imported.
     throw authoringError(
       `Workflow ${workflow.name} source must be a file URL: ${workflow.source}`,
       {
-        code: "workflowLoadFailed",
+        code: "invalidWorkflowDefinition",
+        nodeId: mountPath,
         field: "source",
       },
     );
   }
-  return { kind: "file", path: filePath, hash: await hashWorkflowSource(filePath) };
+  try {
+    return { kind: "file", path: filePath, hash: await hashWorkflowSource(filePath) };
+  } catch (error) {
+    // The mounted definition declares a source file this module cannot read.
+    throw authoringError(errorMessage(error), {
+      code: "workflowLoadFailed",
+      nodeId: mountPath,
+    });
+  }
 }
 
 function assertContractCompatible(
   include: WorkflowIncludeDefinition,
   child: WorkflowDefinition,
-  mountName: string,
+  mountPath: string,
 ): void {
   if (include.contract === undefined) return;
   if (
@@ -348,25 +378,29 @@ function assertContractCompatible(
     child.contractId !== include.contract.contractId
   ) {
     throw authoringError(
-      `Workflow include ${mountName} contract mismatch: expected ${include.contract.contractId}; got ${child.contractId ?? "none"}`,
-      { code: "workflowIncludeContractMismatch", nodeId: mountName, field: "contractId" },
+      `Workflow include ${mountPath} contract mismatch: expected ${include.contract.contractId}; got ${child.contractId ?? "none"}`,
+      { code: "workflowIncludeContractMismatch", nodeId: mountPath, field: "contractId" },
     );
   }
   const expected = Object.keys(include.contract.exits ?? {}).sort();
   const actual = Object.keys(child.exits ?? {}).sort();
   if (JSON.stringify(expected) !== JSON.stringify(actual)) {
     throw authoringError(
-      `Workflow include ${mountName} exit contract mismatch: expected ${expected.join(", ") || "none"}; got ${actual.join(", ") || "none"}`,
-      { code: "workflowIncludeContractMismatch", nodeId: mountName, field: "exits" },
+      `Workflow include ${mountPath} exit contract mismatch: expected ${expected.join(", ") || "none"}; got ${actual.join(", ") || "none"}`,
+      { code: "workflowIncludeContractMismatch", nodeId: mountPath, field: "exits" },
     );
   }
   if ((include.contract.input === undefined) !== (child.input === undefined)) {
-    throw authoringError(`Workflow include ${mountName} input contract mismatch`, {
+    throw authoringError(`Workflow include ${mountPath} input contract mismatch`, {
       code: "workflowIncludeContractMismatch",
-      nodeId: mountName,
+      nodeId: mountPath,
       field: "input",
     });
   }
+}
+
+function qualify(scopePath: string, localId: string): string {
+  return scopePath === "" ? localId : `${scopePath}/${localId}`;
 }
 
 function sourceBaseDir(source: WorkflowSource): string | undefined {

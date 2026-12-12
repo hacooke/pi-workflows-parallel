@@ -553,7 +553,7 @@ export default function piWorkflows(pi: ExtensionAPI): void {
     label: "Workflow",
     description: [
       "List, validate, start, restart, inspect, change settings, queue or remove follow-ups, pause, resume, cancel, answer ordinary checkpoints, update, or complete workflow runs.",
-      "Validation loads and compiles a workflow without creating a run or a model turn; it reports every authoring fault as a structured diagnostic.",
+      "Validation loads and compiles a workflow without creating a run or a model turn; it reports the first structural authoring fault the validator reaches plus any input fault, one diagnostic per named node.",
       "A pending step starts a new model turn after your current turn ends. After you start a run, end your turn so the step can be delivered. Do not sleep, poll, or wait for a step inside your turn.",
       "Protected human decisions cannot be answered with this model-facing tool.",
       "When the user asks to continue or resume the active workflow, call workflow resume immediately.",
