@@ -35,6 +35,7 @@ import {
   CO_AGENT_REPORT_SCHEMA_ENV,
   coAgentReportDataError,
   coAgentReportDataIssues,
+  coAgentReportDataMissingError,
   readCoAgentReportSchemaEnv,
 } from "../workflows/co-agent/report-schema.js";
 import {
@@ -438,7 +439,8 @@ export function checkReportSchema(
   if (read.mode === "undeclared") {
     return report.data === undefined ? undefined : coAgentMissingReportSchemaDataError();
   }
-  if (report.data === undefined || report.state !== "completed") return undefined;
+  if (report.state !== "completed") return undefined;
+  if (report.data === undefined) return coAgentReportDataMissingError(read.schema);
   const issues = coAgentReportDataIssues(read.schema, report.data);
   if (issues.length === 0) return undefined;
   return coAgentReportDataError(issues);

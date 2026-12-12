@@ -30,6 +30,7 @@ const {
   reportCoAgentSessionIdentityWithRetry,
 } = await import("../src/extension/co-agent-bridge.js");
 const { CO_AGENT_SESSION_DIR_ENV } = await import("../src/workflows/co-agent/session.js");
+const { CO_AGENT_REPORT_SCHEMA_ENV } = await import("../src/workflows/co-agent/report-schema.js");
 
 /** Register the bridge against a fake Pi API and return its tool executor. */
 function bridgeTool(): ToolExecute {
@@ -51,6 +52,7 @@ beforeEach(() => {
   transport.getSelfSpawnRecordWithRetry.mockReset();
   transport.messageCoAgentParent.mockReset();
   transport.sendCoAgentMessage.mockReset();
+  delete process.env[CO_AGENT_REPORT_SCHEMA_ENV];
 });
 
 describe("workflow_status transport failures", () => {
