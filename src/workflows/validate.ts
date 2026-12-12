@@ -59,11 +59,11 @@ export type WorkflowValidationOptions = WorkflowSearchPaths & {
  * durable row, or a model turn. Every fault becomes one structured diagnostic
  * instead of an exception, so a caller can report all of them at once.
  *
- * The authoring lint collector reports every independent structural fault, and
- * the workflow's own input parser runs on supplied input. A workflow that never
- * resolved reports that fault alone; one that resolved but failed graph
- * validation still reports its input fault. Lint warnings never fail a result;
- * lint errors do.
+ * The authoring lint collector reports every independent structural fault the
+ * shared graph collector yields, and the workflow's own input parser runs on
+ * supplied input. A workflow that never resolved reports that fault alone; one
+ * that resolved but failed graph validation still reports its input fault. Lint
+ * warnings never fail a result; lint errors do.
  */
 export async function validateWorkflowRef(
   ref: string,

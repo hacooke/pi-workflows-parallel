@@ -7,8 +7,11 @@ import type { WorkflowDefinition } from "./types.js";
  * The pre-launch check every surface shares. Starting a run
  * (`src/server/resolver-entry.ts`) and validating a workflow
  * (`src/workflows/validate.ts`) both resolve through the ordinary loader and
- * composition pass, then run the ordinary graph validator, so a check added
- * here applies to both and neither surface can drift from the other.
+ * composition pass. They then share one source of truth for the remaining
+ * checks, the graph collector in `graph.ts`: `start` throws the first fault it
+ * yields, and `validate` reports every fault it yields. A rule added to the
+ * collector therefore applies to both, and neither surface can drift from the
+ * other.
  *
  * The result keeps the resolved workflow when only graph validation failed, so
  * a reporting caller can still inspect it while a launching caller throws.

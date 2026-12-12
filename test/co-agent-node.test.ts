@@ -28,7 +28,7 @@ import {
   isCoAgentTerminalReportState,
 } from "../src/workflows/types.js";
 import { createFailingClient } from "./co-agent-helpers.js";
-import { makeStateDatabasePath, ScriptedExecutor } from "./helpers.js";
+import { makeStateDatabasePath, makeTempDir, ScriptedExecutor } from "./helpers.js";
 
 function childWithCoAgent() {
   return defineWorkflow({
@@ -347,6 +347,7 @@ describe("co-agent node execution", () => {
   it("fails the node when the co-agent transport cannot spawn", async () => {
     const store = new WorkflowRunStore(await makeStateDatabasePath("co-agent-runtime"));
     try {
+      const projectCwd = await makeTempDir("co-agent-runtime-project");
       const engine = new WorkflowEngine({
         store,
         executor: new ScriptedExecutor(),
@@ -359,7 +360,9 @@ describe("co-agent node execution", () => {
           review: coAgent({
             role: "reviewer",
             prompt: () => "Review",
-            projectCwd: "/repo",
+            // A static worker directory must exist before any run row is
+            // created, so this fixture uses a real one.
+            projectCwd,
             reportData: "none",
           }),
         },
@@ -385,6 +388,7 @@ describe("co-agent node execution", () => {
   it("keeps a parked co-agent attempt id on resume", async () => {
     const store = new WorkflowRunStore(await makeStateDatabasePath("co-agent-resume"));
     try {
+      const projectCwd = await makeTempDir("co-agent-resume-project");
       const workflow = defineWorkflow({
         name: "co-agent-resume",
         startAt: "review",
@@ -392,7 +396,7 @@ describe("co-agent node execution", () => {
           review: coAgent({
             role: "reviewer",
             prompt: () => "Review",
-            projectCwd: "/repo",
+            projectCwd,
             reportData: "none",
           }),
         },

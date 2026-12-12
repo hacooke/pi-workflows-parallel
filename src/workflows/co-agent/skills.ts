@@ -17,17 +17,21 @@
  * rule is the whole traversal rule, and no later check has to re-derive it.
  *
  * Definition-time validation can only check shape. The filesystem checks run
- * where the worker directory is known: `validateWorkflowDefinition` for a
- * static `projectCwd`, and the pre-launch step for a resolver. Only this module
+ * where the worker directory is known: the shared graph collector for a static
+ * `projectCwd`, and the pre-launch step for a resolver. Only this module
  * decides what a usable skill path is, so those two checks agree.
  */
 
 import { statSync, type Stats } from "node:fs";
 import path from "node:path";
-import { authoringError, type WorkflowAuthoringError } from "../authoring-error.js";
+import {
+  authoringError,
+  isWorkflowAuthoringError,
+  type WorkflowAuthoringError,
+} from "../authoring-error.js";
 import { errorMessage } from "../errors.js";
 import { hasParentSegment } from "../path-rules.js";
-import type { CoAgentNodeDefinition, WorkflowDefinition } from "../types.js";
+import type { CoAgentNodeDefinition } from "../types.js";
 
 /** The file that makes a directory a Pi skill. */
 export const CO_AGENT_SKILL_FILE = "SKILL.md";
@@ -104,45 +108,21 @@ export function resolveCoAgentSkills(
 }
 
 /**
- * Validate every statically knowable skill path of a workflow. A node whose
- * `projectCwd` is a resolver cannot be checked here: only the runtime knows the
- * directory, and it applies the same check before the launch intent is
- * recorded.
- *
- * {@link resolveCoAgentSkills} already throws a node- and field-scoped
- * authoring fault, so a `workflow validate` diagnostic carries the mounted node
- * id and the `skills` field without a second wrap.
+ * Turn a throw from the skill check into the fault to report. The check already
+ * raises a node- and field-scoped authoring fault, so that fault is returned as
+ * it is, with its own code, location, and cause. Only an unexpected throw is
+ * classified as a `skills` fault, and it keeps its original message.
  */
-export function assertStaticCoAgentSkills(workflow: WorkflowDefinition): void {
-  const problem = staticCoAgentSkillProblems(workflow)[0];
-  if (problem !== undefined) throw problem;
+export function coAgentSkillProblem(error: unknown, nodeId: string): WorkflowAuthoringError {
+  if (isWorkflowAuthoringError(error)) return error;
+  return authoringError(errorMessage(error), {
+    code: "invalidNodeField",
+    nodeId,
+    field: "skills",
+  });
 }
 
-/**
- * Every static skill-path fault of a workflow, one per node, in node order. The
- * runtime throws the first one and the authoring lint reports all of them, so
- * one rule decides what a usable skill path is for both surfaces.
- */
-export function staticCoAgentSkillProblems(workflow: WorkflowDefinition): WorkflowAuthoringError[] {
-  const problems: WorkflowAuthoringError[] = [];
-  for (const [nodeId, node] of Object.entries(workflow.nodes)) {
-    if (node.nodeType !== "co-agent") continue;
-    if (typeof node.projectCwd !== "string") continue;
-    try {
-      resolveCoAgentSkills(node, node.projectCwd, nodeId);
-    } catch (error) {
-      problems.push(
-        authoringError(errorMessage(error), {
-          code: "invalidNodeField",
-          nodeId,
-          field: "skills",
-        }),
-      );
-    }
-  }
-  return problems;
-}
-
+/** Resolve one authored entry to an absolute, usable skill path. */
 function resolveSkillEntry(entry: string, projectCwd: string, nodeId: string): string {
   const resolved = path.isAbsolute(entry) ? path.normalize(entry) : path.resolve(projectCwd, entry);
   const stats = statSkillPath(nodeId, entry, resolved);
@@ -187,8 +167,9 @@ function describeFsError(error: unknown): string {
 }
 
 function failSkill(nodeId: string, entry: string, resolved: string, violation: string): never {
-  // The check runs from `validateWorkflowDefinition`, so the fault carries the
-  // node and field it belongs to instead of surfacing as an unclassified error.
+  // The shared graph collector and the pre-launch check both call this, so the
+  // fault carries the node and field it belongs to instead of surfacing as an
+  // unclassified error.
   throw authoringError(
     `Co-agent node ${nodeId} skill ${JSON.stringify(entry)} resolved to ${JSON.stringify(resolved)} ${violation}`,
     { code: "invalidNodeField", nodeId, field: "skills" },

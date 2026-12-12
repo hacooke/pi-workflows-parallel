@@ -2,6 +2,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { WorkflowDiagnosticCode } from "../src/workflows/authoring-error.js";
+import { compileWorkflowDefinition } from "../src/workflows/composition.js";
+import { validateWorkflowDefinition, workflowDefinitionProblems } from "../src/workflows/graph.js";
 import { lintWorkflowDefinition } from "../src/workflows/lint.js";
 import { loadWorkflowFile } from "../src/workflows/loader.js";
 import { validateWorkflowRef } from "../src/workflows/validate.js";
@@ -415,5 +417,137 @@ export default defineWorkflow({
     const workflow = await loadWorkflowFile(filePath);
     expect(lintWorkflowDefinition(workflow, filePath)).toEqual([]);
     expect((await validateWorkflowRef(filePath, project)).diagnostics).toEqual([]);
+  });
+
+  it("reports an unusable static projectCwd at projectCwd, not at skills", async () => {
+    const project = await workflowProject();
+    const filePath = path.join(project.cwd, "not-a-directory.txt");
+    await fs.writeFile(filePath, "file");
+    // A symlink loop still throws from the probe even with
+    // `throwIfNoEntry: false`, so it exercises the guarded path.
+    const loopPath = path.join(project.cwd, "loop");
+    await fs.symlink(loopPath, loopPath);
+    const cases = [
+      {
+        projectCwd: path.join(project.cwd, "absent"),
+        message: /projectCwd .* does not exist/,
+      },
+      { projectCwd: filePath, message: /projectCwd .* is not a directory/ },
+      {
+        projectCwd: loopPath,
+        message: /projectCwd .* could not be inspected: ELOOP/,
+      },
+    ];
+    for (const [index, testCase] of cases.entries()) {
+      const workflowPath = await writeWorkflow(
+        project.cwd,
+        `project-cwd-${index}.workflow.ts`,
+        `import { coAgent, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "project-cwd-${index}",
+  startAt: "work",
+  nodes: {
+    work: coAgent({
+      prompt: () => "Work.",
+      projectCwd: ${JSON.stringify(testCase.projectCwd)},
+      reportSchema: null,
+      skills: ["skills/missing"],
+    }),
+  },
+  edges: [],
+});
+`,
+      );
+      const result = await validateWorkflowRef(workflowPath, project);
+      // A skill path resolved against an unusable directory would only repeat
+      // the same node with a misleading field, so the directory fault wins.
+      expect(result.diagnostics).toEqual([
+        expect.objectContaining({
+          code: "invalidNodeField",
+          nodeId: "work",
+          field: "projectCwd",
+          message: expect.stringMatching(testCase.message),
+        }),
+      ]);
+    }
+  });
+
+  it("reports the same faults from start and validate through one collector", async () => {
+    const project = await workflowProject();
+    await fs.mkdir(path.join(project.cwd, "skills", "worker"), { recursive: true });
+    await fs.writeFile(
+      path.join(project.cwd, "skills", "worker", "SKILL.md"),
+      "---\nname: worker\n---\n",
+    );
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "parity.workflow.ts",
+      `import { coAgent, compute, defineWorkflow } from ${INDEX};
+const worker = (projectCwd, skills) => coAgent({
+  prompt: () => "Work.",
+  projectCwd,
+  reportSchema: null,
+  skills,
+});
+export default defineWorkflow({
+  name: "parity",
+  startAt: "one",
+  nodes: {
+    one: worker(${JSON.stringify(path.join(project.cwd, "absent"))}, ["skills/worker"]),
+    two: worker(${JSON.stringify(project.cwd)}, ["skills/a"]),
+    finish: compute({ run: () => 1 }),
+  },
+  edges: [
+    { from: "one", to: "two" },
+    { from: "two", to: "finish" },
+  ],
+});
+`,
+    );
+    const workflow = await loadWorkflowFile(filePath);
+    // The collector yields every fault; `start` throws the first and lint
+    // reports them all, so a rule added to the collector reaches both surfaces.
+    const problems = [...workflowDefinitionProblems(workflow)];
+    expect(problems.map((problem) => [problem.nodeId, problem.field])).toEqual([
+      ["one", "projectCwd"],
+      ["two", "skills"],
+    ]);
+    expect(() => validateWorkflowDefinition(workflow)).toThrow(problems[0]?.message);
+    expect(lintWorkflowDefinition(workflow, filePath)).toEqual(
+      problems.map((problem) =>
+        expect.objectContaining({ code: problem.code, message: problem.message }),
+      ),
+    );
+    expect((await validateWorkflowRef(filePath, project)).diagnostics).toEqual(
+      lintWorkflowDefinition(workflow, filePath),
+    );
+  });
+
+  it("reports a graph rule that composition already accepted", async () => {
+    const definition = await loadWorkflowFile(
+      await writeWorkflow(
+        await makeTempDir("pw-lint-graph"),
+        "graph-rule.workflow.ts",
+        `import { compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "graph-rule",
+  startAt: "start",
+  nodes: { start: compute({ run: () => 1 }), done: compute({ run: () => 2 }) },
+  edges: [{ from: "start", to: "done" }],
+});
+`,
+      ),
+    );
+    const compiled = compileWorkflowDefinition(definition);
+    // The graph collector, not composition, owns this rule for a definition
+    // that is handed over already compiled.
+    compiled.edges.push({ from: "done", to: "absent" });
+    expect([...workflowDefinitionProblems(compiled)].map((problem) => problem.code)).toEqual([
+      "unknownNodeReference",
+    ]);
+    expect(() => validateWorkflowDefinition(compiled)).toThrow(/absent/);
+    expect(lintWorkflowDefinition(compiled, "graph-rule")).toEqual([
+      expect.objectContaining({ code: "unknownNodeReference", nodeId: "absent" }),
+    ]);
   });
 });

@@ -1,11 +1,10 @@
-import { existsSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, normalize } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SpawnCoAgentParams } from "@hacooke/pi-co-agent";
 import { coAgentDisplayLabel } from "../../state/co-agent.js";
 import { canonicalJson, type JsonValue } from "../../state/json.js";
 import { CancelledError, errorMessage, isClaimLostError, TimeoutError } from "../errors.js";
-import { hasParentSegment } from "../path-rules.js";
 import {
   DEFAULT_CO_AGENT_REPORT_REMINDERS,
   MAX_CO_AGENT_REPORT_REMINDERS,
@@ -42,6 +41,7 @@ import {
   type CoAgentProgressUpdate,
   type CoAgentSettledReason,
 } from "./orchestrator.js";
+import { assertUsableProjectCwd } from "./project-cwd.js";
 import {
   coAgentAttemptHash,
   findCandidates,
@@ -447,31 +447,6 @@ async function resolveProjectCwd(
   const resolved = typeof authored === "function" ? await authored(context) : authored;
   assertUsableProjectCwd(resolved, nodeId);
   return resolved;
-}
-
-/**
- * Reject a resolved worker directory, naming the node, the exact resolved
- * value, and the one rule it broke.
- */
-function assertUsableProjectCwd(value: unknown, nodeId: string): asserts value is string {
-  const fail: (violation: string) => never = (violation) => {
-    throw new Error(
-      `Co-agent node ${nodeId} projectCwd ${describeResolvedValue(value)} ${violation}`,
-    );
-  };
-  if (typeof value !== "string" || value.trim().length === 0) fail("must be a non-empty string");
-  if (!isAbsolute(value)) fail("must be an absolute path");
-  if (hasParentSegment(value)) {
-    fail("must not contain a '..' segment");
-  }
-  const stats = statSync(value, { throwIfNoEntry: false });
-  if (stats === undefined) fail("does not exist");
-  if (!stats.isDirectory()) fail("is not a directory");
-}
-
-/** Printable form of a resolved value, so a bad resolver names what it returned. */
-function describeResolvedValue(value: unknown): string {
-  return typeof value === "string" ? JSON.stringify(value) : String(value);
 }
 
 /** Record the launch intent, spawn one worker, and record its identity. */

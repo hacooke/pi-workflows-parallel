@@ -1,22 +1,57 @@
-import { authoringError } from "./authoring-error.js";
-import { assertStaticCoAgentSkills } from "./co-agent/skills.js";
+import {
+  authoringError,
+  isWorkflowAuthoringError,
+  type WorkflowAuthoringError,
+} from "./authoring-error.js";
+import { staticProjectCwdProblem } from "./co-agent/project-cwd.js";
+import { coAgentSkillProblem, resolveCoAgentSkills } from "./co-agent/skills.js";
 import { compileWorkflowDefinition, isCompiledWorkflow } from "./composition.js";
 import { assertValidWorkflowDefinitionShape } from "./schema.js";
 import type { WorkflowDefinition, WorkflowEdge, WorkflowNodeResult } from "./types.js";
 
 /**
  * Validate the full graph: shape, known start node, known edge targets, and
- * at most one outgoing edge per node.
+ * at most one outgoing edge per node. Throws the first fault the shared
+ * collector yields, so `start` reports exactly the rule {@link workflowDefinitionProblems}
+ * would report first.
  */
 export function validateWorkflowDefinition(workflow: WorkflowDefinition): void {
+  for (const problem of workflowDefinitionProblems(workflow)) throw problem;
+}
+
+/**
+ * Every structural fault of a definition, in the order the runtime reaches
+ * them. This is the single source for both surfaces: `start` throws the first
+ * value, and the authoring lint (`lintWorkflowDefinition`) reports every value
+ * as a diagnostic. A rule added here therefore reaches both, and neither
+ * surface can drift from the other.
+ *
+ * The generator is lazy on purpose: `start` stops at the first fault, so a
+ * later node's skill path or directory is not probed before the run fails.
+ */
+export function* workflowDefinitionProblems(
+  workflow: WorkflowDefinition,
+): Generator<WorkflowAuthoringError> {
   const executable = isCompiledWorkflow(workflow) ? workflow : compileWorkflowDefinition(workflow);
-  assertValidWorkflowDefinitionShape(executable, { compiled: true });
-  // Static skill paths are checked here, on the executable definition, so a
-  // missing or unusable skill fails start and validate before a run row exists.
-  // A dynamic projectCwd is checked by the runtime before its launch intent.
-  assertStaticCoAgentSkills(executable);
+  // Shape is one fault by construction: a malformed definition cannot be
+  // inspected field by field, so reporting stops here.
+  try {
+    assertValidWorkflowDefinitionShape(executable, { compiled: true });
+  } catch (error) {
+    if (isWorkflowAuthoringError(error)) {
+      yield error;
+      return;
+    }
+    throw error;
+  }
+  // Static co-agent fields are checked on the executable definition, so a
+  // missing or unusable directory or skill fails start and validate before a
+  // run row exists. A dynamic projectCwd is checked by the runtime before its
+  // launch intent.
+  yield* staticCoAgentProblems(executable);
+
   if (!Object.hasOwn(executable.nodes, executable.startAt)) {
-    throw authoringError(`Workflow start node is missing: ${executable.startAt}`, {
+    yield authoringError(`Workflow start node is missing: ${executable.startAt}`, {
       code: "missingStartNode",
       field: "startAt",
     });
@@ -24,14 +59,41 @@ export function validateWorkflowDefinition(workflow: WorkflowDefinition): void {
 
   const outgoingEdges = new Set<string>();
   for (const edge of executable.edges) {
-    validateWorkflowEdge(executable, edge, outgoingEdges);
+    yield* workflowEdgeProblems(executable, edge, outgoingEdges);
   }
 
-  assertAllNodesReachable(executable);
+  yield* unreachableNodeProblems(executable);
 }
 
-/** Reject nodes that no path from `startAt` can ever reach. */
-function assertAllNodesReachable(workflow: WorkflowDefinition): void {
+/**
+ * Every statically knowable fault of one co-agent node, in node order: the
+ * worker directory first, then its skill paths. A node whose `projectCwd` is a
+ * resolver is skipped here because only the runtime knows the directory, and it
+ * applies the same checks before the launch intent.
+ */
+function* staticCoAgentProblems(workflow: WorkflowDefinition): Generator<WorkflowAuthoringError> {
+  for (const [nodeId, node] of Object.entries(workflow.nodes)) {
+    if (node.nodeType !== "co-agent") continue;
+    if (typeof node.projectCwd !== "string") continue;
+    const directoryProblem = staticProjectCwdProblem(nodeId, node.projectCwd);
+    if (directoryProblem !== undefined) {
+      // A skill path resolved against an unusable directory would only repeat
+      // the same node with a misleading field, so one node reports one fault.
+      yield directoryProblem;
+      continue;
+    }
+    try {
+      resolveCoAgentSkills(node, node.projectCwd, nodeId);
+    } catch (error) {
+      // An authoring fault from the check is reported as it is; only an
+      // unexpected throw is classified, and it keeps its message.
+      yield coAgentSkillProblem(error, nodeId);
+    }
+  }
+}
+
+/** Every node no path from `startAt` can ever reach, one fault per node. */
+function* unreachableNodeProblems(workflow: WorkflowDefinition): Generator<WorkflowAuthoringError> {
   const reachable = new Set<string>([workflow.startAt]);
   const queue = [workflow.startAt];
   while (queue.length > 0) {
@@ -51,33 +113,41 @@ function assertAllNodesReachable(workflow: WorkflowDefinition): void {
   }
   const unreachable = Object.keys(workflow.nodes).filter((nodeId) => !reachable.has(nodeId));
   if (unreachable.length > 0) {
-    throw authoringError(`Workflow has unreachable nodes: ${unreachable.join(", ")}`, {
+    yield authoringError(`Workflow has unreachable nodes: ${unreachable.join(", ")}`, {
       code: "unreachableNode",
       nodes: unreachable,
     });
   }
 }
 
-function assertKnownNode(workflow: WorkflowDefinition, nodeId: string, description: string): void {
+function unknownNodeProblem(
+  workflow: WorkflowDefinition,
+  nodeId: string,
+  description: string,
+): WorkflowAuthoringError | undefined {
   // Own-property check so ids like "toString" cannot resolve through the
   // Object prototype and later dispatch an inherited function as a node.
-  if (!Object.hasOwn(workflow.nodes, nodeId)) {
-    throw authoringError(`${description}: ${nodeId}`, {
-      code: "unknownNodeReference",
-      nodeId,
-      field: "edges",
-    });
-  }
+  if (Object.hasOwn(workflow.nodes, nodeId)) return undefined;
+  return authoringError(`${description}: ${nodeId}`, {
+    code: "unknownNodeReference",
+    nodeId,
+    field: "edges",
+  });
 }
 
-function validateWorkflowEdge(
+function* workflowEdgeProblems(
   workflow: WorkflowDefinition,
   edge: WorkflowEdge,
   outgoingEdges: Set<string>,
-): void {
-  assertKnownNode(workflow, edge.from, "Workflow edge references unknown from-node");
+): Generator<WorkflowAuthoringError> {
+  const unknownFrom = unknownNodeProblem(
+    workflow,
+    edge.from,
+    "Workflow edge references unknown from-node",
+  );
+  if (unknownFrom !== undefined) yield unknownFrom;
   if (outgoingEdges.has(edge.from)) {
-    throw authoringError(`Workflow node must not declare multiple outgoing edges: ${edge.from}`, {
+    yield authoringError(`Workflow node must not declare multiple outgoing edges: ${edge.from}`, {
       code: "multipleOutgoingEdges",
       nodeId: edge.from,
       field: "edges",
@@ -86,12 +156,22 @@ function validateWorkflowEdge(
   outgoingEdges.add(edge.from);
 
   if ("to" in edge) {
-    assertKnownNode(workflow, edge.to, "Workflow edge references unknown to-node");
+    const unknownTo = unknownNodeProblem(
+      workflow,
+      edge.to,
+      "Workflow edge references unknown to-node",
+    );
+    if (unknownTo !== undefined) yield unknownTo;
     return;
   }
 
   for (const target of Object.values(edge.switch.cases)) {
-    assertKnownNode(workflow, target, "Workflow switch references unknown to-node");
+    const unknownTarget = unknownNodeProblem(
+      workflow,
+      target,
+      "Workflow switch references unknown to-node",
+    );
+    if (unknownTarget !== undefined) yield unknownTarget;
   }
 }
 

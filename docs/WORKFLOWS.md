@@ -118,26 +118,35 @@ Do not author by starting a run and reading the failure.
 The shipped template at
 [examples/workflows/authoring-template.workflow.ts](../examples/workflows/authoring-template.workflow.ts)
 is a complete starting point rather than a minimal one. It declares a typed
-input parser with `task`, `projectCwd`, `scope`, and an `authority` object whose
-six actions default to `false`; one co-agent node with `role`, a typed
-`reportSchema`, a `reportExample` that satisfies it, a filesystem skill path,
+input parser with `task`, `projectCwd`, `baseBranch`, `scope`, and an
+`authority` object whose six actions default to `false`; one co-agent node with
+`role`, a typed `reportSchema`, a `reportExample` that satisfies it,
 `allowedTools`, `timeoutMs`, and `workerRetention`; and one explicit terminal
 path. It validates clean with `validate` and with lint, so a copy is correct
 before it is edited. The `workflow-author` skill describes the same loop and the
 exact start call.
 
-The authoring lint (`lintWorkflowDefinition`) is the collector, `validate` runs
-it as part of one report, and both report the same diagnostic shape and the same
-stable codes. Lint reuses the checks a start runs instead of reimplementing
-them, and never runs inside a run:
+The authoring lint (`lintWorkflowDefinition`) turns the shared graph collector
+into diagnostics; `validate` runs it as part of one report, and both report the
+same diagnostic shape and the same stable codes. Lint reuses the checks a start
+runs instead of reimplementing them, and never runs inside a run:
 
-- Composition, node shape, `startAt`, edges, reachability, and named exits are
-  reported by resolution, which compiles the graph.
-- Node fields are validated eagerly by the node constructors and
-  `defineWorkflow`, so most node faults fail the module import.
-- Static co-agent skill paths are the structural check resolution does not run,
-  so lint reports every unusable path, one diagnostic per node, with the node
-  id and the `skills` field.
+- Composition of included workflows is enforced while a ref resolves:
+  `compileWorkflowDefinition` checks `startAt`, edges, reachability, and mounted
+  `exits`, and a resolved ref is returned already compiled.
+- Node shape is enforced eagerly by the node constructors and `defineWorkflow`
+  at module load, and `assertValidWorkflowDefinitionShape` re-checks the
+  executable graph the lint receives.
+- A static co-agent `projectCwd` and its skill paths are the filesystem checks
+  resolution does not run. The shared graph collector in `graph.ts` reports
+  every unusable directory or path, one diagnostic per node, with the node id
+  and the `projectCwd` or `skills` field. A `projectCwd` resolver is checked by
+  the runtime before the worker starts, because only the run knows the
+  directory.
+
+The graph collector is the single source: `start` throws the first fault it
+yields, and `validate` reports every fault it yields. A rule added there reaches
+both surfaces.
 
 Lint is authoring-time only: it creates no run, row, attempt, worker, or model
 turn, and it changes no runtime behaviour. Lint errors fail a validation result;
@@ -153,12 +162,16 @@ can be exact, and a rule guessed from callback bodies would be noise:
   `push`, `openPullRequest`, `merge`, `release`, and `deploy` in its own parser
   rather than in a shared rule.
 
-A workflow earns a focused test next to the code it ships with. The template's
-scaffold at [test/authoring-template.test.ts](../test/authoring-template.test.ts)
-validates the file, asserts no lint diagnostics, exercises the input parser,
-asserts every route has a declared terminal node, and snapshots the authored
-structure. A co-agent worker is asserted at the definition level, because
-spawning a real worker belongs to the manual live suites.
+A workflow earns a focused test next to the code it ships with. The copy-ready
+scaffold at
+[examples/workflows/authoring-template.test.ts](../examples/workflows/authoring-template.test.ts)
+imports only the package's public API, so it works in any project: set its
+`WORKFLOW_FILE` constant to the copied workflow and run the project's test
+runner. It validates the file, asserts no lint diagnostics, checks that every
+node is reachable from `startAt`, that at least one node is terminal, that every
+co-agent node declares a report contract, and that the declared input parser
+rejects a malformed sample. A co-agent worker is asserted at the definition
+level, because spawning a real worker belongs to the manual live suites.
 
 ## Validating a workflow
 
@@ -177,9 +190,9 @@ pi-workflows workflow validate ./mine.workflow.ts --input-json @input.json --jso
 ```
 
 Validation resolves the ref through the ordinary loader, compiles the graph
-through the ordinary composition pass, checks it with the ordinary graph
-validator, and runs the workflow's own `input` parser on the supplied input. It
-does not create a run, a queue row, an attempt, a session reservation, a
+through the ordinary composition pass, runs the shared graph collector that
+`start` also uses, and runs the workflow's own `input` parser on the supplied
+input. It does not create a run, a queue row, an attempt, a session reservation, a
 co-agent, a model turn, a recipe, or a settings write, and it does not open the
 state database. Running it twice produces identical output.
 
@@ -195,12 +208,14 @@ the other commands instead of ignoring them.
 
 ### Diagnostics
 
-One result carries the first structural fault resolution reaches, every static
-skill-path fault the authoring lint finds, and any input fault when the workflow
-still loaded, in reporting order and without truncation. Resolution throws on
-the first composition or graph fault, so a file with several of those still
-needs one run per fault. A fault that names several nodes reports one diagnostic
-per node, each with a message about that node.
+One result carries the first composition or definition fault resolution
+reaches, every static co-agent directory or skill-path fault the shared graph
+collector yields, and any input fault when the workflow still loaded, in
+reporting order and without truncation. `validate` reports every fault the
+collector yields; `start` throws the first. A composition or definition fault
+stops the report, so a file with several of those still needs one run per fault.
+A fault that names several nodes reports one diagnostic per node, each with a
+message about that node.
 
 Each diagnostic has a `severity` (`error` or `warning`), a stable `code`, the
 `message` the validator already produced, the workflow `ref`, the resolved

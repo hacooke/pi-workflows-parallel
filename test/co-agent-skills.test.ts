@@ -1,8 +1,8 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { isWorkflowAuthoringError } from "../src/workflows/authoring-error.js";
-import { resolveCoAgentSkills } from "../src/workflows/co-agent/skills.js";
+import { authoringError, isWorkflowAuthoringError } from "../src/workflows/authoring-error.js";
+import { coAgentSkillProblem, resolveCoAgentSkills } from "../src/workflows/co-agent/skills.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
 import { coAgent, compute, defineWorkflow, includeWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
@@ -229,6 +229,25 @@ describe("co-agent skill path validation before a run or launch", () => {
       expect(caught.nodeId).toBe("review");
       expect(caught.field).toBe("skills");
     }
+  });
+
+  it("keeps an authoring fault and classifies only an unexpected throw", async () => {
+    // The skill check already raises a node- and field-scoped authoring fault.
+    // Re-wrapping it would drop its code, location, and cause for no gain.
+    const authored = authoringError("already located", {
+      code: "removedAuthoringField",
+      nodeId: "work",
+      field: "workerRetention",
+    });
+    expect(coAgentSkillProblem(authored, "work")).toBe(authored);
+
+    const classified = coAgentSkillProblem(new TypeError("unexpected probe fault"), "work");
+    expect(classified).toMatchObject({
+      code: "invalidNodeField",
+      nodeId: "work",
+      field: "skills",
+      message: "unexpected probe fault",
+    });
   });
 
   it("fails a dynamic projectCwd before the launch intent and spawns nothing", async () => {

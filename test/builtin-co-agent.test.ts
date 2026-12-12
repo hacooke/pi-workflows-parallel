@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { builtinWorkflowCatalog } from "../src/builtins/catalog.js";
@@ -24,8 +24,6 @@ import {
   type WorkflowRunState,
 } from "../src/workflows/types.js";
 import { makeTempDir } from "./helpers.js";
-
-const root = path.resolve(import.meta.dirname, "..");
 
 function context(overrides: Partial<WorkflowNodeContext> = {}): WorkflowNodeContext {
   return {
@@ -187,51 +185,6 @@ describe("built-in co-agent-minimal", () => {
     expect(() => validate({ state: "working", message: "done" })).toThrow(/must be completed/u);
     expect(() => validate({ state: "failed", message: "done" })).toThrow(/must be completed/u);
     expect(() => validate({ state: "completed" })).toThrow(/message must be a non-empty string/u);
-  });
-
-  it("ships a parseable one-shot start contract and a documented example ref", () => {
-    const markdown = readFileSync(
-      path.join(root, "skills", "co-agent-minimal", "SKILL.md"),
-      "utf8",
-    );
-    const examples = [...markdown.matchAll(/```json\n([\s\S]*?)\n```/gu)].map((match) => {
-      const text = match[1];
-      if (text === undefined) throw new Error("co-agent-minimal skill has an empty JSON example");
-      return JSON.parse(text) as Record<string, unknown>;
-    });
-
-    expect(examples.map((example) => example.workflow)).toEqual([
-      "co-agent-minimal",
-      "co-agent-minimal",
-      "builtin:co-agent-reviewed",
-    ]);
-    for (const example of examples) {
-      expect(Object.keys(example).sort()).toEqual(["action", "input", "workflow"]);
-      expect(example.action).toBe("start");
-      const input = example.input;
-      if (input === null || typeof input !== "object" || Array.isArray(input)) {
-        throw new Error(`${String(example.workflow)} example input must be an object`);
-      }
-      const keys = Object.keys(input);
-      // `projectCwd` is the only optional field: every other field is rejected
-      // by the parser, so the examples must not teach one.
-      expect(keys.filter((key) => key !== "task" && key !== "projectCwd")).toEqual([]);
-      expect(keys).toContain("task");
-      expect((input as Record<string, unknown>).task).toBeTypeOf("string");
-      const fields = input as Record<string, unknown>;
-      if (fields.projectCwd !== undefined) {
-        expect(fields.projectCwd).toBeTypeOf("string");
-        expect(path.isAbsolute(fields.projectCwd as string)).toBe(true);
-      }
-    }
-
-    expect(markdown).toContain("at most two bounded reminders");
-    expect(markdown).toContain("`projectCwd`");
-    expect(markdown).toContain("configured co-agent backend");
-    // The runtime gate closed with HCO-74; the operator close is documented instead.
-    expect(markdown).toContain("pi-workflows co-agent close");
-    expect(markdown.toLowerCase()).not.toContain("herdr");
-    expect(markdown).not.toMatch(/\bhc\b/u);
   });
 });
 

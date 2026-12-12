@@ -62,8 +62,8 @@ Repository rules:
 Put a durable fact in the one document that owns it, and update every document the change touches in
 the same change:
 
-- A co-agent contract, state, or operator change updates `docs/CO_AGENT.md`,
-  `docs/SQLITE_STATE.md`, and `skills/co-agent-minimal/SKILL.md` together.
+- A co-agent contract, state, or operator change updates `docs/CO_AGENT.md` and
+  `docs/SQLITE_STATE.md` together.
 - A feature with its own contract may use a dedicated document, linked from `docs/WORKFLOWS.md`.
 - Do not restate canonical details in two documents. Link to the owner instead.
 

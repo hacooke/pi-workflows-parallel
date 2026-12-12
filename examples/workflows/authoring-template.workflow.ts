@@ -9,6 +9,12 @@
  *
  * Start the workflow only after that reports it is valid. The authoring loop is
  * described in `skills/workflow-author/SKILL.md` and `docs/WORKFLOWS.md`.
+ *
+ * The worker declares no `skills` field on purpose. Add one only when the worker
+ * needs a skill that already exists: an entry is a filesystem path, never a
+ * skill name. `validate` checks a static `projectCwd` and its skill paths; a
+ * `projectCwd` resolver, like the one below, is checked before the worker
+ * starts, because only the run knows the directory.
  */
 
 import { statSync } from "node:fs";
@@ -20,6 +26,8 @@ import type { WorkflowNodeContext } from "@hacooke/pi-workflows-parallel";
 export type TemplateInput = {
   task: string;
   projectCwd: string;
+  /** Branch the work starts from; name it so a commit-ready run cannot guess one. */
+  baseBranch: string;
   scope: string;
   authority: TemplateAuthority;
 };
@@ -83,7 +91,7 @@ export function parseInput(value: unknown): TemplateInput {
   }
   const input = value as Record<string, unknown>;
   const unknownKey = Object.keys(input).find(
-    (key) => !["task", "projectCwd", "scope", "authority"].includes(key),
+    (key) => !["task", "projectCwd", "baseBranch", "scope", "authority"].includes(key),
   );
   if (unknownKey !== undefined) throw new Error(`unknown input field: ${unknownKey}`);
   const rawAuthority = input.authority ?? {};
@@ -100,6 +108,7 @@ export function parseInput(value: unknown): TemplateInput {
   return {
     task: requireText(input.task, "task"),
     projectCwd: requireDirectory(input.projectCwd, "projectCwd"),
+    baseBranch: requireText(input.baseBranch, "baseBranch"),
     scope: requireText(input.scope, "scope"),
     authority,
   };
@@ -110,6 +119,7 @@ function workPrompt(context: WorkflowNodeContext): string {
   const granted = AUTHORITY_KEYS.filter((key) => input.authority[key]);
   return [
     `Complete this task in the existing project directory: ${input.projectCwd}`,
+    `Base branch: ${input.baseBranch}`,
     "",
     `Task: ${input.task}`,
     "",
@@ -143,15 +153,15 @@ export default defineWorkflow({
       // must itself satisfy the schema.
       reportSchema: REPORT_SCHEMA,
       reportExample: { summary: "replace-me with the change you made", changedFiles: [] },
-      // A skill is a filesystem path, never a name: a directory containing
-      // SKILL.md, or one Markdown skill file. A relative path resolves against
-      // the worker directory and is checked before the worker starts, so
-      // replace this placeholder with a path that exists there, or remove the
-      // field when the worker needs no skill.
-      skills: ["skills/replace-me"],
       timeoutMs: 30 * 60_000,
       statusDetail: "working",
       workerRetention: "on-failure",
+      // Optional: a skill is a filesystem path, never a name — a directory
+      // containing SKILL.md, or one Markdown skill file. A relative path
+      // resolves against the worker directory. Add the field only when the
+      // skill exists; `validate` reports a bad path when `projectCwd` is
+      // static, and the runtime checks it before the worker starts otherwise.
+      // skills: ["skills/my-skill"],
     }),
     // The explicit terminal path: no outgoing edge, so the run ends here with
     // the accepted report as its output. When another workflow mounts this one,

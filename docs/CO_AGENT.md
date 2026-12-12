@@ -853,7 +853,7 @@ never runs while another attempt could still report.
   [`examples/co-agent-e2e/README.md`](../examples/co-agent-e2e/README.md), which
   waits for the durable row instead of asserting on the window.
 
-## Built-in examples and skill
+## Built-in examples
 
 - `co-agent-minimal` is discoverable. It starts one worker on one task in the
   run's project directory, or in the optional absolute existing `projectCwd`
@@ -862,9 +862,6 @@ never runs while another attempt could still report.
 - `co-agent-reviewed` is deliberately non-discoverable. Start it by the exact
   ref `builtin:co-agent-reviewed`. It shows a `validate` callback,
   `onMissingReport: "fail"`, read-only tools, and an explicit failure branch.
-- The `co-agent-minimal` skill starts the minimal workflow with one complete
-  input. It reminds the model that the workflow completes only on a terminal
-  worker report.
 
 Both built-ins require the co-agent runtime dependency described above. Their
 worker prompts use `workflow_status`; the node contract and report rules are the

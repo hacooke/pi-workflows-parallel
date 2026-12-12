@@ -82,6 +82,25 @@ describe("Pi package resources", () => {
     await expect(fs.stat(path.join(repoRoot, skillPath))).resolves.toBeDefined();
   });
 
+  it("ships the authoring template and its copy-ready test scaffold", async () => {
+    const manifest = JSON.parse(await fs.readFile(packageJsonPath, "utf8")) as PackageManifest;
+    // The scaffold is only copy-ready if the package publishes it, so `examples`
+    // must stay in the published file list.
+    expect(manifest.files).toContain("examples");
+    const examplesDir = path.join(repoRoot, "examples", "workflows");
+    for (const file of ["authoring-template.workflow.ts", "authoring-template.test.ts"]) {
+      await expect(fs.stat(path.join(examplesDir, file))).resolves.toBeDefined();
+    }
+    const scaffold = await fs.readFile(
+      path.join(examplesDir, "authoring-template.test.ts"),
+      "utf8",
+    );
+    // A copy in another project resolves the installed package, never a path
+    // into this repository.
+    expect(scaffold).toContain('from "@hacooke/pi-workflows-parallel"');
+    expect(scaffold).not.toMatch(/from "\.\.?\//u);
+  });
+
   it("tests the latest Pi SDK with open-ended peer support", async () => {
     const manifest = JSON.parse(await fs.readFile(packageJsonPath, "utf8")) as PackageManifest;
     for (const packageName of [
@@ -149,7 +168,6 @@ describe("Pi package resources", () => {
       "autoimplement/SKILL.md",
       "autoplan/SKILL.md",
       "build/SKILL.md",
-      "co-agent-minimal/SKILL.md",
       "monitor/SKILL.md",
       "pi-workflows/SKILL.md",
       "sanity-check/SKILL.md",
@@ -181,7 +199,6 @@ describe("Pi package resources", () => {
       "autoimplement",
       "autoplan",
       "build",
-      "co-agent-minimal",
       "monitor",
       "sanity-check",
     ] as const;

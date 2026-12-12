@@ -38,7 +38,7 @@ Or try the npm package without installing it:
 pi -e npm:@hacooke/pi-workflows-parallel
 ```
 
-The Pi package includes the extension and nine optional skills:
+The Pi package includes the extension and eight optional skills:
 
 - `pi-workflows` teaches the agent how to operate and author workflows.
 - `monitor` starts and operates the built-in monitor workflow.
@@ -47,8 +47,7 @@ The Pi package includes the extension and nine optional skills:
 - `autoimplement` implements an existing plan and verifies the result.
 - `build` starts the built-in build workflow: one Plan→Implement→Test→Review run with isolated co-agent workers, two verified-human gates, and a local-only commit option. V1 never pushes, opens a pull request, merges, releases, or deploys.
 - `sanity-check` reviews whether a contribution is necessary, and whether it is focused and well supported.
-- `workflow-author` scaffolds and fixes a `.workflow.ts` definition: it ships the authoring template with a typed input parser, a co-agent report contract, fixed skill paths, and one terminal path, and it validates the file before the single start call.
-- `co-agent-minimal` starts the built-in co-agent workflow: one worker on one bounded task. The worker runs in its own Pi process and project directory, or in an explicit existing directory passed as the optional `projectCwd` input, and the workflow completes on its terminal report. Co-agent nodes require the `@hacooke/pi-co-agent` runtime; see the [co-agent reference](docs/CO_AGENT.md).
+- `workflow-author` scaffolds and fixes a `.workflow.ts` definition: it ships the authoring template with a typed input parser, a co-agent report contract, an explicit base branch, and one terminal path, plus a copy-ready test scaffold, and it validates the file before the single start call.
 
 Pi discovers these skills when it loads the package. Use `pi config` to disable
 the extension, all bundled skills, or one skill independently. The equivalent
@@ -365,9 +364,10 @@ You can delegate one bounded task to a worker through the built-in
 /workflow co-agent-minimal Inspect the build configuration and report which checks run on commit. Read-only; do not edit or commit.
 ```
 
-Or ask Pi to use the `co-agent-minimal` skill. `co-agent-reviewed` is a
-non-discoverable reference example with structured validation and a failure
-branch; start it by the exact ref `builtin:co-agent-reviewed`. A worker reports
+`co-agent-reviewed` is a non-discoverable reference example with structured
+validation and a failure branch; start it by the exact ref
+`builtin:co-agent-reviewed`. Co-agent nodes require the `@hacooke/pi-co-agent`
+runtime; see the [co-agent reference](docs/CO_AGENT.md). A worker reports
 progress and its final outcome through the `workflow_status` tool. Missing a
 final report fails the node after bounded reminders. A retained worker is left
 for manual inspection, or closure, in its terminal backend. Inspect the attempt

@@ -16,7 +16,7 @@ export default defineConfig({
   test: {
     globalSetup: ["./test/global-setup.ts"],
     testTimeout: 15_000,
-    include: ["test/**/*.test.ts"],
+    include: ["test/**/*.test.ts", "examples/**/*.test.ts"],
     exclude: ["test/e2e/**", "node_modules/**"],
     coverage: {
       // istanbul instruments through the vitest transform pipeline only, so
