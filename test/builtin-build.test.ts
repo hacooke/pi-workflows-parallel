@@ -592,6 +592,52 @@ describe("build worker report contracts", () => {
     expect(parseBuildReview(review)).toEqual(review);
   });
 
+  // Regression proof for run 20261212T231223264Z-build-9cc8a8d1: the tester
+  // invented `ls package.json tsconfig.json` in a repository without either
+  // file, saw exit 2, and reported passed:true next to it.
+  it("refuses a passing report that lists a non-zero exit code, including an invented probe", () => {
+    const data = {
+      passed: true,
+      commands: [
+        {
+          command: "ls package.json tsconfig.json",
+          exitCode: 2,
+          summary: "ls: cannot access 'package.json': No such file or directory",
+        },
+      ],
+      notes: [],
+    };
+    // The report-schema subset cannot compare the boolean with a nested numeric
+    // field, so the child tool accepts this shape and the node validator is the
+    // only gate. That split is the defect the run hit, and it must stay strict.
+    const verify = buildWorkflow.nodes.verify as CoAgentNodeDefinition;
+    expect(coAgentReportDataIssues(verify.reportSchema, data)).toEqual([]);
+    expect(() => parseBuildVerification(data)).toThrow(
+      /cannot pass while "ls package.json tsconfig.json" exited 2/u,
+    );
+    expect(() => verify.validate?.(data, context())).toThrow(/cannot pass while/u);
+  });
+
+  it("accepts the no-tooling fallback report a repository without tests can produce", () => {
+    const data = {
+      passed: true,
+      commands: [
+        {
+          command:
+            "node --experimental-strip-types -e \"import { parse } from './src/parser.ts'; if (parse('') !== undefined) throw new Error('empty value accepted')\"",
+          exitCode: 0,
+          summary: "runtime assertion rejected the empty value",
+        },
+      ],
+      notes: [
+        "The repository has no test tooling, so this run verified with a direct runtime assertion instead of a repository check command.",
+      ],
+    };
+    expect(parseBuildVerification(data)).toEqual(data);
+    const verify = buildWorkflow.nodes.verify as CoAgentNodeDefinition;
+    expect(coAgentReportDataIssues(verify.reportSchema, data)).toEqual([]);
+  });
+
   it("rejects shapes and contradictions the workflow would otherwise trust", () => {
     expect(() => parseBuildPlan({ ...plan, steps: [] })).toThrow(/at least one step/u);
     expect(() => parseBuildPlan({ ...plan, extra: true })).toThrow(/does not accept extra/u);
@@ -1228,6 +1274,29 @@ describe("build routing and worker prompts", () => {
     expect(repair).toContain("Broken case");
     expect(repair).toContain("Keep the error code.");
     expect(repair).toContain("full set of files");
+  });
+
+  it("teaches the honest no-tooling fallback instead of an invented command", async () => {
+    const planner = buildWorkflow.nodes.plan as CoAgentNodeDefinition;
+    const plannerPrompt = await planner.prompt(context({ input }));
+    expect(plannerPrompt).toContain("no test tooling");
+    expect(plannerPrompt).toContain("instead of leaving the list empty");
+    expect(plannerPrompt).toContain("node --experimental-strip-types");
+    // The planner stays read-only whatever the repository lacks.
+    expect(plannerPrompt).toContain("Do not create, modify, delete, or move a file");
+
+    const tester = buildWorkflow.nodes.verify as CoAgentNodeDefinition;
+    const testerPrompt = await tester.prompt(
+      context({ input, outputs: { plan: report(plan), implement: report(implementation) } }),
+    );
+    expect(testerPrompt).toContain("No-tooling fallback");
+    expect(testerPrompt).toContain("node --experimental-strip-types");
+    expect(testerPrompt).toContain("Never list a command whose exit code was non-zero");
+    expect(testerPrompt).toContain("which form of verification you used");
+    // The pre-existing strictness sentence must survive next to the fallback.
+    expect(testerPrompt).toContain(
+      "Set passed to true only when every command you report exited 0",
+    );
   });
 
   it("keeps the planner read-only and says so", async () => {
