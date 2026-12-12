@@ -479,6 +479,65 @@ describe("co-agent extension validation before a run or launch", () => {
       store.close();
     }
   }, 15_000);
+
+  it("refuses a resolver that returns an unusable list before the launch intent", async () => {
+    const project = await makeTempDir("extension-bad-resolver-project");
+    const cases: Array<{ name: string; value: unknown; pattern: RegExp }> = [
+      {
+        name: "not an array",
+        value: "ext/own.js",
+        pattern: /must be an array of filesystem paths/u,
+      },
+      {
+        name: "a traversal entry",
+        value: ["../outside.js"],
+        pattern: /must not contain a '\.\.' segment/u,
+      },
+      {
+        name: "a duplicate entry",
+        value: ["ext/own.js", "ext/own.js"],
+        pattern: /lists "ext\/own\.js" more than once/u,
+      },
+    ];
+    for (const bad of cases) {
+      const workflow = defineWorkflow({
+        name: "extension-bad-resolver",
+        startAt: "review",
+        exits: { done: { from: "review", validate: (value: unknown) => value } },
+        nodes: {
+          review: coAgent({
+            role: "reviewer",
+            prompt: () => "Review the change",
+            projectCwd: project,
+            // A resolver is only trusted after the runtime re-applies the rule.
+            extensions: () => bad.value as string[],
+            reportData: "none",
+          }),
+        },
+        edges: [],
+      });
+      const harness = await createScenarioClient({
+        workspace: project,
+        actions: [{ report: { state: "completed", message: "done" } }],
+      });
+      const store = new WorkflowRunStore(
+        await makeStateDatabasePath(`extension-bad-resolver-${bad.name.replaceAll(" ", "-")}`),
+      );
+      try {
+        const engine = new WorkflowEngine({
+          executor: new ScriptedExecutor(),
+          store,
+          coAgent: { client: harness.client, waitSliceMs: 10, extensionsEnv: {} },
+        });
+        const { state } = await engine.run(workflow, {}, { runId: "run-extension-bad-resolver" });
+        expect(state.status, bad.name).toBe("failed");
+        expect(state.error, bad.name).toMatch(bad.pattern);
+        expect(harness.calls.spawns, bad.name).toEqual([]);
+      } finally {
+        store.close();
+      }
+    }
+  }, 20_000);
 });
 
 describe("co-agent extensions in composition and the definition snapshot", () => {

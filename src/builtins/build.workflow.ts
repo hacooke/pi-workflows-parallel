@@ -850,7 +850,18 @@ const workerModel = (context: WorkflowNodeContext): string | undefined => buildI
  * resolver is the only source of the run's extensions, so the four worker nodes
  * and every report cannot drift apart.
  */
-const workerExtensions = (context: WorkflowNodeContext): string[] => buildInput(context).extensions;
+const workerExtensions = (context: WorkflowNodeContext): string[] => {
+  const extensions = buildInput(context).extensions;
+  // A run started before this input existed stores an input without it, and the
+  // resume path never re-parses stored input. Fail with the reset instruction
+  // instead of publishing `undefined` or silently reinterpreting old state.
+  if (extensions === undefined) {
+    throw new Error(
+      "this build run predates the extensions input, so its stored input has no extension list; start a new run instead of resuming it",
+    );
+  }
+  return extensions;
+};
 
 function reportBase(context: WorkflowNodeContext): {
   schema: typeof BUILD_REPORT_SCHEMA;

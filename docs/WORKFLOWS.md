@@ -310,7 +310,7 @@ instead of carrying a `nodeId`. Every later check runs against the authored id.
 `invalidNodeField` also covers the node fields with a filesystem check at graph
 validation: a static co-agent `skills` or `extensions` path that is missing,
 unusable, or resolves to the same target twice is reported on the mounted node
-id with `field: "skills"` or `field: "extensions"`. A node whose `projectCwd` is a resolver cannot be checked
+id with `field: "skills"` or `field: "extensions"`. A node whose `projectCwd` or `extensions` is a resolver cannot be checked
 before the run exists, so the same failure arrives at pre-launch instead; either
 way the run records no launch row and spawns no worker.
 
