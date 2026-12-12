@@ -269,6 +269,7 @@ describe("co-agent operator close rule", () => {
     nodeId: "fixer",
     attemptId: "attempt-1",
     terminalName: "co-agent-attempt-1",
+    orchestratorKey: "pi-workflows-run-run-1",
     backendId: "backend-1",
   };
 
@@ -334,6 +335,7 @@ describe("co-agent operator receipts", () => {
     nodeId: "fixer",
     launchStatus: "launched",
     terminalName: "co-agent-attempt-1",
+    orchestratorKey: "pi-workflows-run-run-1",
     backendId: "backend-1",
     reminderCount: 0,
     updatedAt: 1_700_000_000_000,

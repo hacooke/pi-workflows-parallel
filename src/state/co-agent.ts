@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * Durable co-agent attempt vocabulary.
  *
@@ -59,6 +61,94 @@ export function isCoAgentAttemptReportState(value: unknown): value is CoAgentAtt
   return (CO_AGENT_ATTEMPT_REPORT_STATES as readonly unknown[]).includes(value);
 }
 
+/** Hex characters of the attempt hash kept in a worker terminal name. */
+export const CO_AGENT_NAME_HASH_LENGTH = 8;
+
+/**
+ * Deterministic attempt hash token, from the durable attempt identity only.
+ *
+ * This is the token recovery and the operator surface search a terminal name
+ * for. It lives with the durable vocabulary so the workflow naming layer, the
+ * runtime, and the server's operator checks all compare one value instead of
+ * recomputing an identity from different inputs.
+ */
+export function coAgentAttemptToken(input: {
+  runId: string;
+  nodeId: string;
+  attemptId: string;
+}): string {
+  return createHash("sha256")
+    .update(`${input.runId}\u0000${input.nodeId}\u0000${input.attemptId}`)
+    .digest("hex")
+    .slice(0, CO_AGENT_NAME_HASH_LENGTH);
+}
+
+/**
+ * Attempt hash recorded in a worker terminal name, recomputed only when the
+ * stored name carries no token. A persisted name is authoritative: it was
+ * returned by the backend and must never be recomputed from a different input.
+ */
+export function coAgentAttemptHash(row: {
+  runId: string;
+  nodeId: string;
+  attemptId: string;
+  terminalName: string;
+}): string {
+  const token = /(?:^|[^0-9a-f])([0-9a-f]{8})(?:[^0-9a-f]|$)/.exec(row.terminalName);
+  if (token?.[1] !== undefined) return token[1];
+  return coAgentAttemptToken(row);
+}
+
+/**
+ * True when a backend terminal name belongs to this attempt: either it is the
+ * exact persisted spawn name, or it carries the attempt's hash token. The
+ * operator adopt command refuses an identity that does not match this rule, so
+ * a live worker can never be bound to another attempt or another run by name.
+ */
+export function coAgentTerminalMatchesAttempt(
+  row: { runId: string; nodeId: string; attemptId: string; terminalName: string },
+  terminalName: string,
+): boolean {
+  if (terminalName.length === 0) return false;
+  if (terminalName.toLowerCase() === row.terminalName.toLowerCase()) return true;
+  return terminalName.toLowerCase().includes(coAgentAttemptHash(row));
+}
+
+/**
+ * Both transport scopes the operator recovery evidence must consult. A spawn
+ * record is written after the terminal exists, so the child scope alone can be
+ * empty while the worker is live; only a complete answer from both scopes
+ * proves that no live worker exists.
+ */
+export const CO_AGENT_RECOVERY_SCOPES = ["children", "co-agents"] as const;
+
+export type CoAgentRecoveryScope = (typeof CO_AGENT_RECOVERY_SCOPES)[number];
+
+/** One terminal the operator observed before retrying a dead attempt. */
+export type CoAgentWorkerProofCandidate = {
+  backendId: string;
+  terminalName: string | null;
+  /** Backend-reported state; only `finished` or `killed` is provably gone. */
+  state: string;
+};
+
+/**
+ * Evidence the operator client collected before retrying an attempt. The server
+ * cannot open the transport state root, so it records this proof in the audit
+ * event and re-applies the safety rule to it: no candidate may be live, and no
+ * candidate may carry a state that the backend did not prove gone.
+ */
+export type CoAgentWorkerProof = {
+  checkedScopes: CoAgentRecoveryScope[];
+  candidates: CoAgentWorkerProofCandidate[];
+  observedAt: string;
+};
+
+/** True when a backend state proves the terminal can never report again. */
+export function isCoAgentTerminalProvablyGone(state: string): boolean {
+  return state === "finished" || state === "killed";
+}
+
 /**
  * Operator surface for retained, ambiguous, and closed co-agent attempts
  * (HCO-80).
@@ -69,10 +159,12 @@ export function isCoAgentAttemptReportState(value: unknown): value is CoAgentAtt
  * import, so the safety rule that decides whether an attempt may be closed is
  * written once instead of being re-derived by each caller.
  *
- * The operator surface never controls a worker. It reads the durable row and,
- * when it is safe, marks that row `closed` so the run's participant inbox is no
- * longer blocked by it. Killing, interrupting, or adopting a worker stays with
- * the runtime and the terminal backend.
+ * The operator surface reads the durable row and writes only safe row state:
+ * it marks an attempt `closed` so it stops blocking the run's participant
+ * inbox, binds a proven live worker to the named attempt (`adopted`), or
+ * settles a proved-dead attempt (`closed`) so the next resume creates a fresh
+ * attempt. Killing, interrupting, and spawning stay with the runtime and the
+ * terminal backend.
  */
 
 /** Receipt schema for one run's co-agent attempt list. */
@@ -115,6 +207,8 @@ export type CoAgentAttemptSummary = {
   nodeId: string;
   launchStatus: CoAgentAttemptLaunchStatus;
   terminalName: string;
+  /** Per-run participant inbox key, used to inspect worker terminals. */
+  orchestratorKey: string;
   backendId: string | null;
   reportState: CoAgentAttemptReportState | null;
   reminderCount: number;
@@ -146,6 +240,7 @@ export type CoAgentAttemptRowInput = {
   nodeId: string;
   launchStatus: CoAgentAttemptLaunchStatus;
   terminalName: string;
+  orchestratorKey: string;
   backendId?: string | undefined;
   reportState?: CoAgentAttemptReportState | undefined;
   reminderCount: number;
@@ -217,6 +312,227 @@ export type CoAgentCloseOutput = {
   purge: CoAgentInboxPurgeOutcome;
 };
 
+/** Receipt schema for one operator adoption of a proven live worker. */
+export const CO_AGENT_ADOPT_RECEIPT_SCHEMA = "pi-workflows.co-agent-adopt-receipt.v1" as const;
+
+/** Receipt schema for one explicit operator retry of a dead attempt. */
+export const CO_AGENT_RETRY_RECEIPT_SCHEMA = "pi-workflows.co-agent-retry-receipt.v1" as const;
+
+/** Schema of the operator-retry output: the durable receipt plus the local purge. */
+export const CO_AGENT_RETRY_OUTPUT_SCHEMA = "pi-workflows.co-agent-retry-output.v1" as const;
+
+/**
+ * Receipt for one operator adopt (HCO-95). It names the exact worker that was
+ * bound to the attempt and the status the row held before, so the operator can
+ * undo nothing blindly and audit what the server accepted.
+ */
+export type CoAgentAdoptReceipt = {
+  schema: typeof CO_AGENT_ADOPT_RECEIPT_SCHEMA;
+  runId: string;
+  nodeId: string;
+  attemptId: string;
+  /** Launch status after the call: `adopted` unless the same identity was already bound. */
+  launchStatus: CoAgentAttemptLaunchStatus;
+  previousLaunchStatus: CoAgentAttemptLaunchStatus;
+  /** The row already recorded this exact worker, so this call wrote nothing. */
+  alreadyAdopted: boolean;
+  terminalName: string;
+  backendId: string;
+  inboxKey: string;
+  /** The operator client observed the terminal in this state; adopt requires `live`. */
+  observedState: "live";
+  observedAt: string;
+  orchestratorKey: string;
+  openAttemptCount: number;
+  purgeUnblocked: boolean;
+};
+
+/**
+ * Receipt for one operator retry. The row is settled as `closed`, so the next
+ * resume of the node creates a fresh attempt; no worker is spawned or killed
+ * here, and the proof records what the operator checked first.
+ */
+export type CoAgentRetryReceipt = {
+  schema: typeof CO_AGENT_RETRY_RECEIPT_SCHEMA;
+  runId: string;
+  nodeId: string;
+  attemptId: string;
+  launchStatus: "closed";
+  previousLaunchStatus: CoAgentAttemptLaunchStatus;
+  /** The row was already closed, so this call wrote nothing. */
+  alreadySettled: boolean;
+  reason: string | null;
+  terminalName: string;
+  backendId: string | null;
+  orchestratorKey: string;
+  openAttemptCount: number;
+  purgeUnblocked: boolean;
+  workerProof: CoAgentWorkerProof;
+};
+
+/** What `pi-workflows co-agent retry` prints: the durable receipt then the purge. */
+export type CoAgentRetryOutput = {
+  schema: typeof CO_AGENT_RETRY_OUTPUT_SCHEMA;
+  receipt: CoAgentRetryReceipt;
+  purge: CoAgentInboxPurgeOutcome;
+};
+
+/**
+ * Operator adopt rule (HCO-95).
+ *
+ * Allowed: a `launching`, `ambiguous`, or `closed` row whose stored report is
+ * absent and whose named terminal is live and carries this attempt's identity.
+ * The operator is choosing the worker the runtime could not disambiguate, so
+ * the row records that exact backend id and becomes `adopted`.
+ *
+ * Refused: a claimed run, a terminal that is not live, a name that does not
+ * match the stored name or attempt hash, an attempt that already holds an
+ * accepted report, a different worker than one already bound to the row, and a
+ * backend id already recorded by another attempt. Every refusal names the
+ * conflict; none adopts blindly and none kills or duplicates a worker.
+ */
+export function coAgentAdoptRefusal(input: {
+  runId: string;
+  nodeId: string;
+  attemptId: string;
+  launchStatus: CoAgentAttemptLaunchStatus;
+  storedTerminalName: string;
+  storedBackendId?: string | null;
+  hasReport: boolean;
+  observedBackendId: string;
+  observedTerminalName: string;
+  observedState: string;
+  claimedBy?: string | null;
+  otherAttemptId?: string | null;
+}): string | null {
+  const identity = `Co-agent attempt ${input.attemptId} on run ${input.runId} node ${input.nodeId}`;
+  if (input.claimedBy !== undefined && input.claimedBy !== null) {
+    return (
+      `${identity} is still claimed by ${input.claimedBy}; the operator adopt never overrides a run claim. ` +
+      `Stop that runner before adopting, or let its own recovery adopt the worker.`
+    );
+  }
+  if (input.observedState !== "live") {
+    return (
+      `${identity} cannot adopt backend ${input.observedBackendId}: the terminal reports state ` +
+      `${input.observedState || "unknown"}, not live. Inspect it in the terminal backend and close the row instead.`
+    );
+  }
+  if (
+    !coAgentTerminalMatchesAttempt(
+      {
+        runId: input.runId,
+        nodeId: input.nodeId,
+        attemptId: input.attemptId,
+        terminalName: input.storedTerminalName,
+      },
+      input.observedTerminalName,
+    )
+  ) {
+    return (
+      `${identity} cannot adopt backend ${input.observedBackendId} as terminal ` +
+      `${input.observedTerminalName || "unknown"}: it does not match the stored terminal ` +
+      `${input.storedTerminalName} or attempt hash ${coAgentAttemptHash({
+        runId: input.runId,
+        nodeId: input.nodeId,
+        attemptId: input.attemptId,
+        terminalName: input.storedTerminalName,
+      })}. Adopting it could bind another run's worker; nothing was written.`
+    );
+  }
+  if (input.hasReport) {
+    return (
+      `${identity} already holds an accepted report, so there is no worker to adopt. ` +
+      `The recorded report is the result; retry the run to give the node a fresh attempt.`
+    );
+  }
+  const storedBackendId =
+    input.storedBackendId === undefined || input.storedBackendId === null
+      ? null
+      : input.storedBackendId;
+  if (storedBackendId !== null && storedBackendId !== input.observedBackendId) {
+    return (
+      `${identity} already records backend ${storedBackendId} as launch status ` +
+      `${input.launchStatus}. It cannot adopt backend ${input.observedBackendId}: one attempt owns one worker, ` +
+      `so rebinding a different identity could duplicate or orphan the recorded worker. Nothing was written.`
+    );
+  }
+  if (input.otherAttemptId !== undefined && input.otherAttemptId !== null) {
+    return (
+      `${identity} cannot adopt backend ${input.observedBackendId}: attempt ` +
+      `${input.otherAttemptId} already records that worker. Cross-attempt adoption could make two runs ` +
+      `wait on one terminal, so nothing was written.`
+    );
+  }
+  return null;
+}
+
+/**
+ * Operator retry rule (HCO-95).
+ *
+ * A retry settles the dead attempt row; the next resume creates a fresh node
+ * attempt and a fresh deterministic worker. It is allowed only for a
+ * `launching`, `ambiguous`, or `closed` row on an unclaimed run, with no
+ * accepted report, and only when both transport scopes answered and every
+ * matching candidate is provably gone. A live, unknown, or unreadable worker
+ * refuses instead: the operator must adopt or close that worker first.
+ */
+export function coAgentRetryRefusal(input: {
+  runId: string;
+  nodeId: string;
+  attemptId: string;
+  launchStatus: CoAgentAttemptLaunchStatus;
+  hasReport: boolean;
+  claimedBy?: string | null;
+  proof: CoAgentWorkerProof;
+}): string | null {
+  const identity = `Co-agent attempt ${input.attemptId} on run ${input.runId} node ${input.nodeId}`;
+  if (input.claimedBy !== undefined && input.claimedBy !== null) {
+    return (
+      `${identity} is still claimed by ${input.claimedBy}; the operator retry never overrides a run claim. ` +
+      `Stop that runner before retrying.`
+    );
+  }
+  if (input.hasReport && input.launchStatus !== "closed") {
+    return (
+      `${identity} already holds an accepted report, so nothing needs a retry. ` +
+      `Resume the run to replay that report, or retry the run once it is terminal.`
+    );
+  }
+  if (input.launchStatus === "launched" || input.launchStatus === "adopted") {
+    return (
+      `${identity} records a confirmed worker (launch status ${input.launchStatus}). ` +
+      `Retry only settles a dead row; inspect that worker, adopt it when live, or close it in the terminal backend and close the row first.`
+    );
+  }
+  const scopes = new Set(input.proof.checkedScopes);
+  for (const scope of CO_AGENT_RECOVERY_SCOPES) {
+    if (!scopes.has(scope)) {
+      return (
+        `${identity} cannot prove that no live worker exists: the ${scope} scope was not checked. ` +
+        `Nothing was written; retry only after both transport scopes answer.`
+      );
+    }
+  }
+  for (const candidate of input.proof.candidates) {
+    if (candidate.state === "live") {
+      return (
+        `${identity} cannot retry: terminal ${candidate.terminalName ?? "unknown"} ` +
+        `(backend ${candidate.backendId}) is live. Adopt that worker, or close it in the terminal backend first; ` +
+        `nothing was written and no worker was killed.`
+      );
+    }
+    if (!isCoAgentTerminalProvablyGone(candidate.state)) {
+      return (
+        `${identity} cannot retry: terminal ${candidate.terminalName ?? "unknown"} ` +
+        `(backend ${candidate.backendId}) reports state ${candidate.state || "unknown"}, which does not prove it is gone. ` +
+        `Nothing was written; inspect that terminal in the backend first.`
+      );
+    }
+  }
+  return null;
+}
+
 /**
  * Operator close rule (HCO-80).
  *
@@ -272,6 +588,7 @@ export function coAgentAttemptSummary(input: CoAgentAttemptSummaryInput): CoAgen
     nodeId: input.nodeId,
     launchStatus: input.launchStatus,
     terminalName: input.terminalName,
+    orchestratorKey: input.orchestratorKey,
     backendId,
     reportState: input.reportState ?? null,
     reminderCount: input.reminderCount,
@@ -383,6 +700,106 @@ export function isCoAgentCloseReceipt(
   );
 }
 
+/**
+ * Validate an adopt receipt against the request that asked for it. A receipt
+ * for another run, node, attempt, or backend would print a worker the operator
+ * did not adopt.
+ */
+export function isCoAgentAdoptReceipt(
+  value: unknown,
+  expected: {
+    runId?: string;
+    nodeId?: string;
+    attemptId?: string;
+    backendId?: string;
+  } = {},
+): value is CoAgentAdoptReceipt {
+  if (!isRecord(value)) return false;
+  const identityMatches =
+    (expected.runId === undefined || value.runId === expected.runId) &&
+    (expected.nodeId === undefined || value.nodeId === expected.nodeId) &&
+    (expected.attemptId === undefined || value.attemptId === expected.attemptId) &&
+    (expected.backendId === undefined || value.backendId === expected.backendId);
+  return (
+    value.schema === CO_AGENT_ADOPT_RECEIPT_SCHEMA &&
+    identityMatches &&
+    typeof value.runId === "string" &&
+    typeof value.nodeId === "string" &&
+    typeof value.attemptId === "string" &&
+    isCoAgentAttemptLaunchStatus(value.launchStatus) &&
+    isCoAgentAttemptLaunchStatus(value.previousLaunchStatus) &&
+    typeof value.alreadyAdopted === "boolean" &&
+    typeof value.terminalName === "string" &&
+    typeof value.backendId === "string" &&
+    value.backendId.length > 0 &&
+    typeof value.inboxKey === "string" &&
+    value.inboxKey.length > 0 &&
+    value.observedState === "live" &&
+    typeof value.observedAt === "string" &&
+    typeof value.orchestratorKey === "string" &&
+    value.orchestratorKey.length > 0 &&
+    isNonNegativeInteger(value.openAttemptCount) &&
+    typeof value.purgeUnblocked === "boolean"
+  );
+}
+
+/** Validate a retry receipt, including the worker proof it was based on. */
+export function isCoAgentRetryReceipt(
+  value: unknown,
+  expected: { runId?: string; nodeId?: string; attemptId?: string } = {},
+): value is CoAgentRetryReceipt {
+  if (!isRecord(value)) return false;
+  const identityMatches =
+    (expected.runId === undefined || value.runId === expected.runId) &&
+    (expected.nodeId === undefined || value.nodeId === expected.nodeId) &&
+    (expected.attemptId === undefined || value.attemptId === expected.attemptId);
+  return (
+    value.schema === CO_AGENT_RETRY_RECEIPT_SCHEMA &&
+    identityMatches &&
+    typeof value.runId === "string" &&
+    typeof value.nodeId === "string" &&
+    typeof value.attemptId === "string" &&
+    value.launchStatus === "closed" &&
+    isCoAgentAttemptLaunchStatus(value.previousLaunchStatus) &&
+    typeof value.alreadySettled === "boolean" &&
+    (value.reason === null || typeof value.reason === "string") &&
+    typeof value.terminalName === "string" &&
+    (value.backendId === null || typeof value.backendId === "string") &&
+    typeof value.orchestratorKey === "string" &&
+    value.orchestratorKey.length > 0 &&
+    isNonNegativeInteger(value.openAttemptCount) &&
+    typeof value.purgeUnblocked === "boolean" &&
+    isCoAgentWorkerProof(value.workerProof)
+  );
+}
+
+/** Validate the transport evidence a retry receipt carries. */
+export function isCoAgentWorkerProof(value: unknown): value is CoAgentWorkerProof {
+  if (!isRecord(value)) return false;
+  return (
+    Array.isArray(value.checkedScopes) &&
+    value.checkedScopes.every((scope) =>
+      (CO_AGENT_RECOVERY_SCOPES as readonly unknown[]).includes(scope),
+    ) &&
+    typeof value.observedAt === "string" &&
+    Array.isArray(value.candidates) &&
+    value.candidates.every(isCoAgentWorkerProofCandidate)
+  );
+}
+
+/** Validate one candidate in the retry proof. */
+export function isCoAgentWorkerProofCandidate(
+  value: unknown,
+): value is CoAgentWorkerProofCandidate {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.backendId === "string" &&
+    value.backendId.length > 0 &&
+    (value.terminalName === null || typeof value.terminalName === "string") &&
+    typeof value.state === "string"
+  );
+}
+
 function isCoAgentAttemptSummary(value: unknown): value is CoAgentAttemptSummary {
   if (!isRecord(value)) return false;
   return (
@@ -390,6 +807,8 @@ function isCoAgentAttemptSummary(value: unknown): value is CoAgentAttemptSummary
     typeof value.nodeId === "string" &&
     isCoAgentAttemptLaunchStatus(value.launchStatus) &&
     typeof value.terminalName === "string" &&
+    typeof value.orchestratorKey === "string" &&
+    value.orchestratorKey.length > 0 &&
     (value.backendId === null || typeof value.backendId === "string") &&
     (value.reportState === null || isCoAgentAttemptReportState(value.reportState)) &&
     isNonNegativeInteger(value.reminderCount) &&

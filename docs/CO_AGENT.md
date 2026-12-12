@@ -555,10 +555,13 @@ duplicate launch.
   same attempt and deterministic name. When an earlier attempt's worker
   vanished, that dead row is marked and closed, and the current attempt spawns
   its own worker.
-- Ambiguity is never a retry path. Several matching terminals or several open
-  rows keep their evidence open and produce a blocker. An unreadable backend
-  response marks the row `ambiguous` and closes it, so it cannot block a later
-  attempt forever; no worker is adopted or killed in either case.
+- Automatic recovery never retries ambiguity. Several matching terminals or
+  several open rows keep their evidence open and produce a blocker. An
+  unreadable backend response marks the row `ambiguous` and closes it, so it
+  cannot block a later attempt forever; no worker is adopted or killed in either
+  case. The explicit operator `adopt` or `retry` command is the only way out:
+  adopt binds the one worker the operator proved live, and retry settles the row
+  only after both scopes prove no worker is live or unknown.
 - A blocker names the run, node, attempt, stored terminal name, backend id when
   known, launch status, accepted-report state, and last observed state.
 - No recovery path kills a running worker. The recorded worker is left for
@@ -637,22 +640,25 @@ status or a turn number is shown.
 
 `pi-workflows co-agent` is the operator surface for attempt rows. It is a thin
 client of the run protocol: the workflow server reads and writes the
-`co_agent_attempts` row, and no part of this path controls a worker.
+`co_agent_attempts` row, and the operator's own client asks the terminal backend
+for evidence. No command starts, interrupts, kills, or messages a worker.
 
 ```bash
 pi-workflows co-agent list [runId] [--open] [--json]
 pi-workflows co-agent close <runId> <nodeId> [attemptId] [--reason <text>] [--json]
+pi-workflows co-agent adopt <runId> <nodeId> <attemptId> --backend <terminal> --yes [--json]
+pi-workflows co-agent retry <runId> <nodeId> <attemptId> [--reason <text>] --yes [--json]
 ```
 
 `list` prints one header per run — run id, run status, open attempt count, and
 whether the terminal run's participant inbox is unblocked — and then one line
 per attempt: node, attempt id, launch status, terminal name, backend id,
-accepted report state, reminder count, and the `retained`, `ambiguous`,
-`closed`, and `closable` facts. The last reminder time, the stored error, and
-the close refusal each get their own indented line. Without `runId` the command
-reads every run and prints only runs that hold a matching attempt; `--open`
-drops closed rows; `--json` prints the receipts exactly as the server returned
-them, as one array with one receipt per run.
+orchestrator key, accepted report state, reminder count, and the `retained`,
+`ambiguous`, `closed`, and `closable` facts. The last reminder time, the stored
+error, and the close refusal each get their own indented line. Without `runId`
+the command reads every run and prints only runs that hold a matching attempt;
+`--open` drops closed rows; `--json` prints the receipts exactly as the server
+returned them, as one array with one receipt per run.
 
 `close` marks one row `closed`. It requires the run and node, and the attempt id
 when a node has more than one row; without an attempt id it closes the newest
@@ -663,31 +669,62 @@ unblocked, the run's participant inbox key, and the terminal and backend
 identity with the limit repeated: if that worker is still live, close it in its
 terminal backend.
 
-A close also removes the run's participant inbox when the receipt says nothing
-blocks it any more — the run is terminal and no open row is left. The engine
-purges that inbox only at the run's terminal transition, and a retained row is
-only closable afterwards, so the operator close is the only path that can purge
-a finished run's leftover mailbox. Repeating `close` on the same row is the
-purge retry: the second call reports `alreadyClosed`, writes nothing to the row,
-and attempts the purge again.
+`adopt` binds the live terminal the operator named to the exact attempt. The
+operator client asks the backend for that backend id and refuses unless the
+terminal reports `live` and its name is the stored spawn name or carries the
+attempt hash. The server re-applies the same identity rule and additionally
+refuses a claimed run, an attempt that already holds an accepted report, a
+different worker on an attempt that already records one, and a backend id that
+another attempt already records. The row becomes `adopted` with the observed
+backend id, terminal name, and child inbox key, and one
+`co_agent_operator_adopted` run event records the previous status, observation
+time, and `operator: true`. Repeating the same adopt reports `alreadyAdopted`
+and writes nothing. The receipt schema is
+`pi-workflows.co-agent-adopt-receipt.v1`.
+
+`retry` settles a proved-dead attempt so the next resume creates a fresh node
+attempt and a fresh deterministic worker name. It is allowed only for a
+`launching`, `ambiguous`, or `closed` row on an unclaimed run with no accepted
+report. The operator client checks both transport scopes (`children` and
+`co-agents`) and sends every terminal that matches the attempt identity. The
+server refuses unless both scopes are present and every candidate is provably
+gone (`finished` or `killed`); a live, unknown, or unreadable worker refuses
+instead. The row becomes `closed` with a reason that names the evidence, and
+one `co_agent_operator_retried` run event stores the complete worker proof and
+`operator: true`. Repeating a retry on a closed row reports `alreadySettled` and
+writes nothing. The receipt schema is
+`pi-workflows.co-agent-retry-receipt.v1`.
+
+`adopt` and `retry` both require `--yes`. Without it the command prints the run,
+node, attempt, stored terminal, recorded backend, and requested backend, then
+refuses without contacting the backend or the server. `--json` prints the
+receipt exactly as the server returned it. A retry's `--json` output is one
+`pi-workflows.co-agent-retry-output.v1` object: `{ schema, receipt, purge }`.
+
+A close or retry also removes the run's participant inbox when its receipt says
+nothing blocks it any more — the run is terminal and no open row is left. The
+engine purges that inbox only at the run's terminal transition, and a retained
+row is only closable afterwards, so the operator command is the only path that
+can purge a finished run's leftover mailbox. Repeating `close` or `retry` on the
+same row is the purge retry: it reports `alreadyClosed` or `alreadySettled`,
+writes nothing to the row, and attempts the purge again.
 
 `close` does not stop the worker. It marks a durable row, so a worker that is
 still live keeps running and can recreate the participant inbox after a purge.
 When the receipt says the worker is still live, close it in its terminal backend
 first and then repeat the `close` command to purge the recreated mailbox.
 
-The workflow server never opens the transport state root, so the purge runs in
-the operator's own client through the `pi-co-agent` API, and its outcome is
-part of the output: `purged`, `skipped` with the reason, or `failed` with the
-error. A skip never reads as a purge, and a purge never runs while another
-attempt could still report. `--json` prints one
-`pi-workflows.co-agent-close-output.v1` object: `{ schema, receipt, purge }`.
+The workflow server never opens the transport state root, so the backend probe
+and the purge run in the operator's own client through the `pi-co-agent` API,
+and the purge outcome is part of the output: `purged`, `skipped` with the
+reason, or `failed` with the error. A skip never reads as a purge, and a purge
+never runs while another attempt could still report.
 
 ### Exact safety limits
 
-- A close is refused while any runner owns the run claim. The store checks the
-  lease owner, so the operator path never overrides a claim and cannot race a
-  runner that is still writing attempt rows.
+- An operator write is refused while any runner owns the run claim. The store
+  checks the lease owner, so the operator path never overrides a claim and
+  cannot race a runner that is still writing attempt rows.
 - A close is refused while the run is not terminal and the row carries a worker
   (`launching`, `launched`, or `adopted`). Only `launched` and `adopted` record a
   confirmed worker; `launching` is a launch intent or a crashed spawn. Any of
@@ -700,16 +737,22 @@ attempt could still report. `--json` prints one
   `launching` row that a crashed runner left behind.
 - Closing an already closed row reports `alreadyClosed` and writes nothing. It is
   a reported no-op, never a silent one.
-- The command never kills, interrupts, adopts, messages, or retries a worker.
-  `pi-co-agent` ships no CLI, the workflow server never opens its state root, and
-  no backend command is run for an operator close.
-- The close itself writes only the durable row. The inbox purge runs after it in
-  the operator client, and only when the receipt reports the run terminal with no
-  open attempt row left; another open attempt, a non-terminal run, a missing
-  transport package, or a purge error all leave the mailbox in place and say so
-  in the output. The server never opens the transport state root and never runs a
-  backend command, and the engine's terminal-transition cleanup still applies its
-  liveness probe when it runs first.
+- Adopt requires a live terminal whose name matches the stored name or the
+  attempt hash. A finished, killed, unknown, or foreign terminal refuses, and a
+  backend id already recorded by another attempt refuses as cross-attempt
+  adoption. The command never spawns, kills, or messages a worker.
+- Retry requires complete proof from both transport scopes and every candidate
+  provably gone. A live, unknown, or partially read worker refuses. Retry
+  settles the row only; it never spawns a replacement, kills a worker, or
+  duplicates an attempt. The next resume creates the fresh attempt.
+- The close, adopt, and retry writes change only the durable row and its run
+  event. The inbox purge runs after a close or retry in the operator client, and
+  only when the receipt reports the run terminal with no open attempt row left;
+  another open attempt, a non-terminal run, a missing transport package, or a
+  purge error all leave the mailbox in place and say so in the output. The
+  server never opens the transport state root and never runs a backend command,
+  and the engine's terminal-transition cleanup still applies its liveness probe
+  when it runs first.
 
 ### HCO-80 review notes
 
@@ -726,9 +769,12 @@ attempt could still report. `--json` prints one
   the blocking row, but it cannot make the engine run a cleanup it does not
   attempt.
 - N4 (an unknown state is treated as provably gone, and a settled retained row
-  can replay for a new attempt): the close is idempotent per row and reports
-  `alreadyClosed` instead of repeating a write. No operator retry or adopt
-  command is shipped, so no operator path can duplicate an attempt.
+  can replay for a new attempt): HCO-95 closes this through the operator surface.
+  Adopt refuses a name that does not carry the attempt identity and a backend id
+  another attempt records. Retry refuses any candidate state that is not
+  `finished` or `killed` and any partial scope answer, so an unknown state is
+  never proof. Repeating a retry on a closed row reports `alreadySettled` and
+  writes nothing.
 
 ## Other current limits
 
@@ -745,8 +791,10 @@ attempt could still report. `--json` prints one
 - The node never creates a worktree and never pins the directory durably.
   Choose `projectCwd` explicitly; use a resolver when it comes from the run
   input or an earlier node.
-- There is no operator adopt or retry command. A recovery blocker retried the
-  run, or a node with `recovery: "idempotent"`, is still the relaunch path.
+- Adopt binds an existing live worker; it does not start one. Retry settles a
+  dead row; the next resume starts the fresh worker. A recovery blocker's text
+  names both commands, and a node with `recovery: "idempotent"` still launches
+  automatically when policy allows it.
 - An aborted co-agent node gets a bounded cleanup grace,
   `coAgentAbortCleanupGraceMs`, 60 seconds by default, because a real backend
   needs seconds to interrupt and close. When it expires, the run still goes

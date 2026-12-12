@@ -6,9 +6,12 @@
  * recorded.
  */
 import type {
+  CoAgentAdoptReceipt,
   CoAgentAttemptList,
   CoAgentCloseOutput,
   CoAgentInboxPurgeOutcome,
+  CoAgentRetryOutput,
+  CoAgentWorkerProof,
 } from "../state/co-agent.js";
 
 /** JSON output for `co-agent list`: one receipt per run, in the order it was read. */
@@ -33,6 +36,7 @@ export function renderCoAgentAttemptList(receipt: CoAgentAttemptList): string {
     lines.push(
       `node=${attempt.nodeId} attempt=${attempt.attemptId} launch=${attempt.launchStatus} ` +
         `terminal=${attempt.terminalName} backend=${attempt.backendId ?? "unknown"} ` +
+        `orchestrator=${attempt.orchestratorKey} ` +
         `report=${attempt.reportState ?? "none"} reminders=${attempt.reminderCount} ` +
         `retained=${yesNo(attempt.retained)} ambiguous=${yesNo(attempt.ambiguous)} ` +
         `closed=${yesNo(attempt.closed)} closable=${yesNo(attempt.closable)}`,
@@ -71,6 +75,71 @@ export function renderCoAgentCloseReceipt(output: CoAgentCloseOutput): string {
     "If that worker is still live, close it in its terminal backend. The workflow never kills, interrupts, or adopts a worker from this command.",
   );
   return lines.join("\n");
+}
+
+/** JSON output for `co-agent adopt`: the durable receipt the server returned. */
+export function coAgentAdoptReceiptJson(receipt: CoAgentAdoptReceipt): string {
+  return `${JSON.stringify(receipt)}\n`;
+}
+
+/**
+ * Adopt output: what was bound, what the row held before, and the identity the
+ * backend reported. Adopting never starts or stops a worker, so the note says
+ * that a live worker keeps running under its node.
+ */
+export function renderCoAgentAdoptReceipt(receipt: CoAgentAdoptReceipt): string {
+  const lines = [
+    `${receipt.alreadyAdopted ? "already adopted" : "adopted"} run=${receipt.runId} ` +
+      `node=${receipt.nodeId} attempt=${receipt.attemptId} launch=${receipt.launchStatus} ` +
+      `previous=${receipt.previousLaunchStatus} openAttempts=${receipt.openAttemptCount} ` +
+      `purgeUnblocked=${yesNo(receipt.purgeUnblocked)}`,
+    `worker: terminal=${receipt.terminalName} backend=${receipt.backendId} inbox=${receipt.inboxKey}`,
+    `observed: state=${receipt.observedState} at=${receipt.observedAt}`,
+    `orchestrator=${receipt.orchestratorKey}`,
+    "The worker was not started, interrupted, or killed. Resume the run so its node adopts this attempt instead of spawning another worker.",
+  ];
+  return lines.join("\n");
+}
+
+/** JSON output for `co-agent retry`: the durable receipt plus the local purge. */
+export function coAgentRetryOutputJson(output: CoAgentRetryOutput): string {
+  return `${JSON.stringify(output)}\n`;
+}
+
+/**
+ * Retry output: the settled row, the proof it was based on, the inbox outcome,
+ * and the next step. A retry never spawns a worker; the next resume creates a
+ * fresh attempt, so the operator must resume or restart the run afterwards.
+ */
+export function renderCoAgentRetryReceipt(output: CoAgentRetryOutput): string {
+  const { receipt } = output;
+  const lines = [
+    `${receipt.alreadySettled ? "already settled" : "settled"} run=${receipt.runId} ` +
+      `node=${receipt.nodeId} attempt=${receipt.attemptId} launch=${receipt.launchStatus} ` +
+      `previous=${receipt.previousLaunchStatus} openAttempts=${receipt.openAttemptCount} ` +
+      `purgeUnblocked=${yesNo(receipt.purgeUnblocked)}`,
+  ];
+  if (receipt.reason !== null) lines.push(`reason=${oneLine(receipt.reason)}`);
+  lines.push(
+    `worker: terminal=${receipt.terminalName} backend=${receipt.backendId ?? "unknown"}`,
+    `proof: ${describeWorkerProof(receipt.workerProof)}`,
+    `inbox: ${describePurge(output.purge)}`,
+    "No worker was spawned, killed, or messaged. The next resume of this node creates a fresh attempt and a fresh worker name; resume or restart the run to retry.",
+  );
+  return lines.join("\n");
+}
+
+/** One line naming both checked scopes and every matching terminal. */
+function describeWorkerProof(proof: CoAgentWorkerProof): string {
+  const scopes = proof.checkedScopes.join("+");
+  if (proof.candidates.length === 0) return `checked ${scopes}; no matching terminal`;
+  const candidates = proof.candidates
+    .map(
+      (candidate) =>
+        `${candidate.terminalName ?? "unknown"} (${candidate.backendId}, ${candidate.state})`,
+    )
+    .join(", ");
+  return `checked ${scopes}; ${candidates}`;
 }
 
 /** One line, because a skipped purge must never look like a purged one. */

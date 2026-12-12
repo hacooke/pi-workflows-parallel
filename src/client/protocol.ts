@@ -28,6 +28,8 @@ export const CLIENT_OPERATIONS = [
   "session.record",
   "coAgent.list",
   "coAgent.close",
+  "coAgent.adopt",
+  "coAgent.retry",
   "channel.status",
   "channel.reload",
   "channel.recover",

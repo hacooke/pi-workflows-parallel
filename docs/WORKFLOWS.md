@@ -592,16 +592,21 @@ attempt's row was closed without a report, and adopts the worker or replays the
 accepted report when the row still owns one.
 
 An operator can inspect retained, ambiguous, and closed attempts with
-`pi-workflows co-agent list [runId]`, and mark one row closed with
-`pi-workflows co-agent close <runId> <nodeId> [attemptId]`. The close writes
-only the durable row and then purges the finished run's participant inbox in the
-operator client when no open row is left; it never kills, interrupts, or adopts a
-worker, and it refuses a running attempt or a claimed run. There is still no
-operator adopt or retry command, no remote worker target, and no exit-based
-completion. See
+`pi-workflows co-agent list [runId]`, mark one row closed with
+`pi-workflows co-agent close <runId> <nodeId> [attemptId]`, bind a proven live
+worker with `pi-workflows co-agent adopt <runId> <nodeId> <attemptId> --backend
+<terminal> --yes`, or settle a proved-dead attempt with
+`pi-workflows co-agent retry <runId> <nodeId> <attemptId> --yes`. Every write
+changes only the durable row; adopt requires a live terminal whose name carries
+the attempt identity, and retry requires both transport scopes to prove that no
+worker is live or unknown. Neither command spawns, kills, or interrupts a
+worker, and both refuse a claimed run. The next resume creates a fresh attempt
+after a retry, and a close or retry purges the finished run's participant inbox
+in the operator client when no open row is left. There is still no remote worker
+target and no exit-based completion. See
 [docs/CO_AGENT.md](CO_AGENT.md) for the node fields, report schema, completion
 and reminder rules, recovery and ambiguity behaviour, retention, durable state,
-viewer projection, and the exact close limits.
+viewer projection, and the exact operator limits.
 
 ## Edges and routing
 

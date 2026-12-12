@@ -361,15 +361,21 @@ inbox:
 pi-workflows co-agent list            # every run with an attempt
 pi-workflows co-agent list <runId> --json
 pi-workflows co-agent close <runId> <nodeId> [attemptId]
+pi-workflows co-agent adopt <runId> <nodeId> <attemptId> --backend <terminal> --yes
+pi-workflows co-agent retry <runId> <nodeId> <attemptId> --yes
 ```
 
-The close writes only the durable attempt row: it never kills, interrupts, or
-adopts a worker, and it refuses an attempt on a running workflow or a claimed
-run, so a live worker is only ever closed in its own terminal backend. Once the
-last open row of a finished run is closed, the command also purges that run's
-participant inbox through the co-agent API, and it prints `purged`, `skipped`,
-or `failed` with the reason. The workflow server never opens the transport state
-root. There is no operator adopt or retry command.
+Every command writes only the durable attempt row: none kills, interrupts, or
+spawns a worker, and each refuses a claimed run. `close` settles one row.
+`adopt` binds a live terminal whose name carries the attempt identity to that
+exact attempt, and refuses a finished or foreign terminal, a second worker on
+the same attempt, or a backend another attempt records. `retry` settles a
+proved-dead attempt after both transport scopes prove that no matching worker is
+live or unknown; the next resume creates a fresh attempt. Once the last open row
+of a finished run is settled, `close` and `retry` also purge that run's
+participant inbox through the co-agent API, and print `purged`, `skipped`, or
+`failed` with the reason. The workflow server never opens the transport state
+root.
 
 Co-agent nodes require `@hacooke/pi-co-agent` 0.3.0. The package pins that exact
 published version, and the runtime is imported statically. The

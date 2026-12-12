@@ -9,19 +9,37 @@ import { syncHerdrPlugin } from "../herdr/setup.js";
 import { serverLockPath, stopRecordedServer } from "../server/lock.js";
 import {
   CO_AGENT_CLOSE_OUTPUT_SCHEMA,
+  CO_AGENT_RETRY_OUTPUT_SCHEMA,
+  coAgentAdoptRefusal,
+  coAgentRetryRefusal,
+  type CoAgentAdoptReceipt,
   type CoAgentAttemptList,
+  type CoAgentAttemptSummary,
   type CoAgentCloseOutput,
   type CoAgentInboxPurgeOutcome,
+  type CoAgentRetryOutput,
 } from "../state/co-agent.js";
 import type { JsonValue } from "../state/json.js";
 import { verifyInactiveBackup } from "./backup.js";
 import {
+  coAgentAdoptReceiptJson,
   coAgentAttemptListJson,
   coAgentCloseOutputJson,
+  coAgentRetryOutputJson,
+  renderCoAgentAdoptReceipt,
   renderCoAgentAttemptList,
   renderCoAgentCloseReceipt,
+  renderCoAgentRetryReceipt,
 } from "./co-agent-output.js";
 import { purgeCoAgentRunInbox, type CoAgentInboxPurge } from "./co-agent-purge.js";
+import {
+  defaultCoAgentRecoveryTransport,
+  observeAdoptableTerminal,
+  observeRetryProof,
+  recoveryTransportError,
+  type CoAgentRecoveryRow,
+  type CoAgentRecoveryTransport,
+} from "./co-agent-recovery.js";
 import { renderClientView, runViewer } from "./tui.js";
 
 const CLI_CLIENT_ID = "pi-workflows-cli";
@@ -35,6 +53,8 @@ Usage:
   pi-workflows resource-manager <resource-manager> <key>
   pi-workflows co-agent list [runId] [--open] [--json]
   pi-workflows co-agent close <runId> <nodeId> [attemptId] [--reason <text>] [--json]
+  pi-workflows co-agent adopt <runId> <nodeId> <attemptId> --backend <terminal> --yes [--json]
+  pi-workflows co-agent retry <runId> <nodeId> <attemptId> [--reason <text>] --yes [--json]
   pi-workflows state status
   pi-workflows state verify [inactive-backup]
   pi-workflows state backup <destination>
@@ -56,9 +76,11 @@ export type CliArgs = {
   resourceManagerName?: string;
   resourceKey?: string;
   herdrAction?: string;
-  coAgentAction?: "list" | "close";
+  coAgentAction?: "list" | "close" | "adopt" | "retry";
   nodeId?: string;
   attemptId?: string;
+  backendId?: string;
+  confirmed?: boolean;
   openOnly?: boolean;
   reason?: string;
   serverAction?: "start" | "status" | "stop" | "run";
@@ -99,6 +121,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let pruneDryRun = false;
   let openOnly = false;
   let reason: string | undefined;
+  let backendId: string | undefined;
+  let confirmed = false;
   const positionals: string[] = [];
   const piArgs: string[] = [];
 
@@ -111,6 +135,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
     else if (arg === "--dry-run") pruneDryRun = true;
     else if (arg === "--open") openOnly = true;
     else if (arg === "--reason") reason = requiredValue(args, "--reason");
+    else if (arg === "--backend") backendId = requiredValue(args, "--backend");
+    else if (arg === "--yes" || arg === "-y") confirmed = true;
     else if (arg === "--once") once = true;
     else if (arg === "--json") json = true;
     else if (arg === "--help" || arg === "-h") return { command: "help", once, json };
@@ -121,6 +147,9 @@ export function parseCliArgs(argv: string[]): CliArgs {
 
   if (command !== "co-agent" && (openOnly || reason !== undefined)) {
     throw new Error("--open and --reason are available only for co-agent");
+  }
+  if (command !== "co-agent" && (backendId !== undefined || confirmed)) {
+    throw new Error("--backend and --yes are available only for co-agent adopt and retry");
   }
   if (command !== "herdr" && command !== "co-agent" && json) {
     throw new Error("--json is available only for herdr sync and co-agent");
@@ -205,7 +234,14 @@ export function parseCliArgs(argv: string[]): CliArgs {
     return { command, herdrAction: positionals[0] as string, once, json };
   }
   if (command === "co-agent")
-    return parseCoAgentArgs(positionals, { once, json, openOnly, reason });
+    return parseCoAgentArgs(positionals, {
+      once,
+      json,
+      openOnly,
+      reason,
+      backendId,
+      confirmed,
+    });
   if (positionals.length > 1) throw new Error(`Unexpected argument: ${positionals[1]}`);
   return {
     command,
@@ -217,18 +253,29 @@ export function parseCliArgs(argv: string[]): CliArgs {
 
 /**
  * `co-agent list [runId]` reads every run when no run id is given, because an
- * operator normally starts from "what is still blocking this workflow". `close`
- * requires the run and node, and accepts the attempt id when a node has more
- * than one, so an operator can never close "whatever was newest" by accident.
+ * operator normally starts from "what is still blocking this workflow".
+ * `close`, `adopt`, and `retry` all name the run and node. `close` accepts the
+ * attempt id when a node has several rows; `adopt` and `retry` require it, so a
+ * worker can never be bound to, or a row settled as, "whatever was newest".
+ * `adopt` requires `--backend` and both `adopt` and `retry` require `--yes`.
  */
 function parseCoAgentArgs(
   positionals: string[],
-  shared: { once: boolean; json: boolean; openOnly: boolean; reason: string | undefined },
+  shared: {
+    once: boolean;
+    json: boolean;
+    openOnly: boolean;
+    reason: string | undefined;
+    backendId: string | undefined;
+    confirmed: boolean;
+  },
 ): CliArgs {
   const action = positionals[0];
   if (action === "list") {
     if (positionals.length > 2) throw new Error("co-agent list accepts at most one run id");
     if (shared.reason !== undefined) throw new Error("co-agent list does not accept --reason");
+    if (shared.backendId !== undefined) throw new Error("co-agent list does not accept --backend");
+    if (shared.confirmed) throw new Error("co-agent list does not accept --yes");
     return {
       command: "co-agent",
       coAgentAction: "list",
@@ -238,18 +285,46 @@ function parseCoAgentArgs(
       json: shared.json,
     };
   }
-  if (action !== "close") throw new Error("co-agent requires the list or close action");
-  if (positionals.length < 3 || positionals.length > 4) {
-    throw new Error("co-agent close requires <runId> <nodeId> [attemptId]");
+  if (action === "close") {
+    if (positionals.length < 3 || positionals.length > 4) {
+      throw new Error("co-agent close requires <runId> <nodeId> [attemptId]");
+    }
+    if (shared.openOnly) throw new Error("co-agent close does not accept --open");
+    if (shared.backendId !== undefined) throw new Error("co-agent close does not accept --backend");
+    if (shared.confirmed) throw new Error("co-agent close does not accept --yes");
+    return {
+      command: "co-agent",
+      coAgentAction: "close",
+      runId: positionals[1] as string,
+      nodeId: positionals[2] as string,
+      ...(positionals[3] === undefined ? {} : { attemptId: positionals[3] }),
+      ...(shared.reason === undefined ? {} : { reason: shared.reason }),
+      once: shared.once,
+      json: shared.json,
+    };
   }
-  if (shared.openOnly) throw new Error("co-agent close does not accept --open");
+  if (action !== "adopt" && action !== "retry") {
+    throw new Error("co-agent requires the list, close, adopt, or retry action");
+  }
+  if (positionals.length !== 4) {
+    throw new Error(`co-agent ${action} requires <runId> <nodeId> <attemptId>`);
+  }
+  if (shared.openOnly) throw new Error(`co-agent ${action} does not accept --open`);
+  if (action === "adopt" && shared.backendId === undefined) {
+    throw new Error("co-agent adopt requires --backend <terminal>");
+  }
+  if (action === "retry" && shared.backendId !== undefined) {
+    throw new Error("co-agent retry does not accept --backend; it proves the worker set itself");
+  }
   return {
     command: "co-agent",
-    coAgentAction: "close",
+    coAgentAction: action,
     runId: positionals[1] as string,
     nodeId: positionals[2] as string,
-    ...(positionals[3] === undefined ? {} : { attemptId: positionals[3] }),
-    ...(shared.reason === undefined ? {} : { reason: shared.reason }),
+    attemptId: positionals[3] as string,
+    ...(shared.backendId === undefined ? {} : { backendId: shared.backendId }),
+    ...(shared.reason === undefined || action === "adopt" ? {} : { reason: shared.reason }),
+    confirmed: shared.confirmed,
     once: shared.once,
     json: shared.json,
   };
@@ -358,23 +433,32 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 }
 
 /**
- * Operator co-agent command (HCO-80). Both actions go through the workflow
- * server: `list` reads the durable attempt rows, and `close` asks the server to
- * mark one row closed.
+ * Operator co-agent command (HCO-80, HCO-95). Every action goes through the
+ * workflow server: `list` reads the durable attempt rows, `close` and `retry`
+ * settle one row, and `adopt` binds one proven live worker to one row.
  *
- * The close also purges the run's participant inbox, because the engine purges
- * it only at the run's terminal transition and a retained row is only closable
- * afterwards. The server never opens the transport state root, so that purge
- * runs here, through the co-agent API, and only when the receipt says the run is
- * terminal with no open row left. Its outcome is printed either way. Neither
- * action controls a worker, so the output always names the worker an operator
- * would have to close in the terminal backend if it is still live.
+ * The server owns the row and the run claim but never opens the transport state
+ * root, so the operator's own client asks the terminal backend for the evidence
+ * and then asks the server to write. `adopt` requires a live terminal whose name
+ * carries the attempt's identity; `retry` requires both listing scopes to answer
+ * and every matching worker to be provably gone. A close and a retry then purge
+ * the run's participant inbox in this client when the receipt says nothing is
+ * left open, because the engine purges it only at the run's terminal transition.
+ * No action starts, interrupts, kills, or messages a worker.
  */
 export async function runCoAgentCommand(
   client: CoAgentOperatorClient,
   args: CliArgs,
   deps: CoAgentCommandDeps = {},
 ): Promise<void> {
+  if (args.coAgentAction === "adopt") {
+    await runCoAgentAdopt(client, args, deps);
+    return;
+  }
+  if (args.coAgentAction === "retry") {
+    await runCoAgentRetry(client, args, deps);
+    return;
+  }
   if (args.coAgentAction === "close") {
     if (args.runId === undefined || args.nodeId === undefined) {
       throw new Error("co-agent close requires <runId> <nodeId> [attemptId]");
@@ -408,17 +492,154 @@ export async function runCoAgentCommand(
   process.stdout.write(`${receipts.map(renderCoAgentAttemptList).join("\n\n")}\n`);
 }
 
-/** The two client calls the operator command makes; tests pass a stub instead. */
+/** The client calls the operator command makes; tests pass a stub instead. */
 export type CoAgentOperatorClient = Pick<
   WorkflowClient,
-  "listCoAgentAttempts" | "closeCoAgentAttempt"
+  "listCoAgentAttempts" | "closeCoAgentAttempt" | "adoptCoAgentAttempt" | "retryCoAgentAttempt"
 >;
 
-/** Injected seams: the run snapshot for an all-runs list, and the inbox purge. */
+/** Injected seams: run snapshot, inbox purge, and transport evidence. */
 export type CoAgentCommandDeps = {
   listRuns?: () => Promise<JsonValue>;
   purge?: CoAgentInboxPurge;
+  transport?: CoAgentRecoveryTransport;
 };
+
+/**
+ * One named attempt of a run. Adopt and retry name the attempt explicitly, so
+ * the command never resolves "the newest row" for an action that binds a worker
+ * or settles durable state.
+ */
+async function namedCoAgentAttempt(
+  client: CoAgentOperatorClient,
+  args: CliArgs,
+): Promise<{ row: CoAgentRecoveryRow; attempt: CoAgentAttemptSummary }> {
+  if (args.runId === undefined || args.nodeId === undefined || args.attemptId === undefined) {
+    throw new Error(`co-agent ${args.coAgentAction} requires <runId> <nodeId> <attemptId>`);
+  }
+  const runId = args.runId;
+  const nodeId = args.nodeId;
+  const attemptId = args.attemptId;
+  const list = await client.listCoAgentAttempts(runId);
+  const attempt = list.attempts.find((row) => row.attemptId === attemptId && row.nodeId === nodeId);
+  if (attempt === undefined) {
+    throw new Error(`Run ${runId} node ${nodeId} has no co-agent attempt ${attemptId}`);
+  }
+  return {
+    row: {
+      runId,
+      nodeId,
+      attemptId,
+      terminalName: attempt.terminalName,
+      backendId: attempt.backendId,
+      orchestratorKey: attempt.orchestratorKey,
+    },
+    attempt,
+  };
+}
+
+/**
+ * Confirmation gate shared by adopt and retry. It prints the exact identity the
+ * operator is about to change and refuses without `--yes`, so a wrong run, node,
+ * attempt, or backend cannot be acted on by a single unprompted command.
+ */
+function requireRecoveryConfirmation(args: CliArgs, attempt: CoAgentAttemptSummary): void {
+  if (args.confirmed === true) return;
+  const backend = args.backendId === undefined ? "none" : args.backendId;
+  throw new Error(
+    `Refusing to ${args.coAgentAction} without confirmation: run=${args.runId} ` +
+      `node=${args.nodeId} attempt=${args.attemptId} launch=${attempt.launchStatus} ` +
+      `terminal=${attempt.terminalName} recordedBackend=${attempt.backendId ?? "unknown"} ` +
+      `requestedBackend=${backend}. Repeat the same command with --yes to confirm.`,
+  );
+}
+
+/** Load the injected transport, or the real co-agent client on first use. */
+async function recoveryTransport(deps: CoAgentCommandDeps): Promise<CoAgentRecoveryTransport> {
+  if (deps.transport !== undefined) return deps.transport;
+  try {
+    return await defaultCoAgentRecoveryTransport();
+  } catch (error) {
+    throw new Error(recoveryTransportError(error));
+  }
+}
+
+/** `adopt`: bind the live terminal the operator named to the named attempt. */
+async function runCoAgentAdopt(
+  client: CoAgentOperatorClient,
+  args: CliArgs,
+  deps: CoAgentCommandDeps,
+): Promise<void> {
+  const { row, attempt } = await namedCoAgentAttempt(client, args);
+  requireRecoveryConfirmation(args, attempt);
+  if (args.backendId === undefined) {
+    throw new Error("co-agent adopt requires --backend <terminal>");
+  }
+  const transport = await recoveryTransport(deps);
+  const observation = await observeAdoptableTerminal(transport, row, args.backendId);
+  const refusal = coAgentAdoptRefusal({
+    runId: row.runId,
+    nodeId: row.nodeId,
+    attemptId: row.attemptId,
+    launchStatus: attempt.launchStatus,
+    storedTerminalName: row.terminalName,
+    storedBackendId: row.backendId,
+    hasReport: attempt.reportState !== null,
+    observedBackendId: observation.backendId,
+    observedTerminalName: observation.terminalName,
+    observedState: observation.observedState,
+  });
+  if (refusal !== null) throw new Error(refusal);
+  const receipt: CoAgentAdoptReceipt = await client.adoptCoAgentAttempt({
+    runId: row.runId,
+    nodeId: row.nodeId,
+    attemptId: row.attemptId,
+    backendId: observation.backendId,
+    terminalName: observation.terminalName,
+    inboxKey: observation.inboxKey,
+    observedAt: observation.observedAt,
+  });
+  process.stdout.write(
+    args.json ? coAgentAdoptReceiptJson(receipt) : `${renderCoAgentAdoptReceipt(receipt)}\n`,
+  );
+}
+
+/** `retry`: prove no live worker, settle the dead row, and let a resume relaunch. */
+async function runCoAgentRetry(
+  client: CoAgentOperatorClient,
+  args: CliArgs,
+  deps: CoAgentCommandDeps,
+): Promise<void> {
+  const { row, attempt } = await namedCoAgentAttempt(client, args);
+  requireRecoveryConfirmation(args, attempt);
+  const transport = await recoveryTransport(deps);
+  const workerProof = await observeRetryProof(transport, row);
+  const refusal = coAgentRetryRefusal({
+    runId: row.runId,
+    nodeId: row.nodeId,
+    attemptId: row.attemptId,
+    launchStatus: attempt.launchStatus,
+    hasReport: attempt.reportState !== null,
+    proof: workerProof,
+  });
+  if (refusal !== null) throw new Error(refusal);
+  const receipt = await client.retryCoAgentAttempt({
+    runId: row.runId,
+    nodeId: row.nodeId,
+    attemptId: row.attemptId,
+    workerProof,
+    ...(args.reason === undefined ? {} : { reason: args.reason }),
+  });
+  const purge = await purgeAfterClose(receipt, deps.purge ?? purgeCoAgentRunInbox);
+  const output: CoAgentRetryOutput = {
+    schema: CO_AGENT_RETRY_OUTPUT_SCHEMA,
+    receipt,
+    purge,
+  };
+  process.stdout.write(
+    args.json ? coAgentRetryOutputJson(output) : `${renderCoAgentRetryReceipt(output)}\n`,
+  );
+}
 
 /**
  * Purge the run inbox only when the close left a terminal run with no open row.

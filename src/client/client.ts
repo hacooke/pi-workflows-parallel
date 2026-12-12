@@ -7,10 +7,15 @@ import net, { type Socket } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  isCoAgentAdoptReceipt,
   isCoAgentAttemptList,
   isCoAgentCloseReceipt,
+  isCoAgentRetryReceipt,
+  type CoAgentAdoptReceipt,
   type CoAgentAttemptList,
   type CoAgentCloseReceipt,
+  type CoAgentRetryReceipt,
+  type CoAgentWorkerProof,
 } from "../state/co-agent.js";
 import { workflowStatePath } from "../state/database.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
@@ -244,6 +249,91 @@ export class WorkflowClient {
     if (!durable || !isCoAgentCloseReceipt(response.receipt, expected)) {
       throw new Error(
         response.error ?? `Workflow server returned ${response.outcome} for the close`,
+      );
+    }
+    return response.receipt;
+  }
+
+  /**
+   * Operator adopt (HCO-95): bind the live terminal the operator observed to the
+   * named attempt. The server writes only the durable row and refuses identity,
+   * claim, report, or cross-attempt conflicts. The request is durable and
+   * idempotent, so a retry reports the same adoption.
+   */
+  async adoptCoAgentAttempt(options: {
+    runId: string;
+    nodeId: string;
+    attemptId: string;
+    backendId: string;
+    terminalName: string;
+    inboxKey: string;
+    observedAt: string;
+    idempotencyKey?: string;
+  }): Promise<CoAgentAdoptReceipt> {
+    const response = await this.requestDurable({
+      operation: "coAgent.adopt",
+      runId: options.runId,
+      idempotencyKey: options.idempotencyKey ?? `co-agent-adopt-${randomUUID()}`,
+      payload: {
+        nodeId: options.nodeId,
+        attemptId: options.attemptId,
+        backendId: options.backendId,
+        terminalName: options.terminalName,
+        inboxKey: options.inboxKey,
+        observedState: "live",
+        observedAt: options.observedAt,
+      },
+    });
+    const durable = response.outcome === "accepted" || response.outcome === "adopted";
+    const expected = {
+      runId: options.runId,
+      nodeId: options.nodeId,
+      attemptId: options.attemptId,
+      backendId: options.backendId,
+    };
+    if (!durable || !isCoAgentAdoptReceipt(response.receipt, expected)) {
+      throw new Error(
+        response.error ?? `Workflow server returned ${response.outcome} for the adopt`,
+      );
+    }
+    return response.receipt;
+  }
+
+  /**
+   * Operator retry (HCO-95): settle a proved-dead attempt so the next resume
+   * creates a fresh attempt. The server writes only the durable row and refuses
+   * a claimed run, a confirmed worker, an accepted report, or transport evidence
+   * that does not prove the worker is gone. The request is durable and
+   * idempotent, so a retry reports the same settlement.
+   */
+  async retryCoAgentAttempt(options: {
+    runId: string;
+    nodeId: string;
+    attemptId: string;
+    workerProof: CoAgentWorkerProof;
+    reason?: string;
+    idempotencyKey?: string;
+  }): Promise<CoAgentRetryReceipt> {
+    const response = await this.requestDurable({
+      operation: "coAgent.retry",
+      runId: options.runId,
+      idempotencyKey: options.idempotencyKey ?? `co-agent-retry-${randomUUID()}`,
+      payload: {
+        nodeId: options.nodeId,
+        attemptId: options.attemptId,
+        workerProof: options.workerProof,
+        ...(options.reason === undefined ? {} : { reason: options.reason }),
+      },
+    });
+    const durable = response.outcome === "accepted" || response.outcome === "adopted";
+    const expected = {
+      runId: options.runId,
+      nodeId: options.nodeId,
+      attemptId: options.attemptId,
+    };
+    if (!durable || !isCoAgentRetryReceipt(response.receipt, expected)) {
+      throw new Error(
+        response.error ?? `Workflow server returned ${response.outcome} for the retry`,
       );
     }
     return response.receipt;

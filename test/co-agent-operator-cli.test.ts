@@ -38,9 +38,65 @@ describe("pi-workflows co-agent command arguments", () => {
     expect(parseCliArgs(["co-agent", "close", "run-1", "fixer"]).attemptId).toBeUndefined();
   });
 
+  it("parses adopt and retry with their required confirmation flags", () => {
+    expect(
+      parseCliArgs([
+        "co-agent",
+        "adopt",
+        "run-1",
+        "fixer",
+        "attempt-1",
+        "--backend",
+        "terminal-1",
+        "--yes",
+      ]),
+    ).toMatchObject({
+      coAgentAction: "adopt",
+      runId: "run-1",
+      nodeId: "fixer",
+      attemptId: "attempt-1",
+      backendId: "terminal-1",
+      confirmed: true,
+    });
+    expect(
+      parseCliArgs(["co-agent", "retry", "run-1", "fixer", "attempt-1", "--yes", "--json"]),
+    ).toMatchObject({
+      coAgentAction: "retry",
+      attemptId: "attempt-1",
+      confirmed: true,
+      json: true,
+    });
+    expect(
+      parseCliArgs([
+        "co-agent",
+        "retry",
+        "run-1",
+        "fixer",
+        "attempt-1",
+        "--reason",
+        "worker is gone",
+        "--yes",
+      ]).reason,
+    ).toBe("worker is gone");
+  });
+
   it("rejects an incomplete or contradictory call", () => {
-    expect(() => parseCliArgs(["co-agent"])).toThrow(/list or close/);
-    expect(() => parseCliArgs(["co-agent", "adopt"])).toThrow(/list or close/);
+    expect(() => parseCliArgs(["co-agent"])).toThrow(/list, close, adopt, or retry/);
+    expect(() => parseCliArgs(["co-agent", "adopt"])).toThrow(/<runId> <nodeId> <attemptId>/);
+    expect(() => parseCliArgs(["co-agent", "adopt", "run-1", "fixer", "attempt-1"])).toThrow(
+      /--backend/,
+    );
+    expect(() =>
+      parseCliArgs(["co-agent", "retry", "run-1", "fixer", "attempt-1", "--backend", "terminal-1"]),
+    ).toThrow(/does not accept --backend/);
+    expect(() =>
+      parseCliArgs(["co-agent", "adopt", "run-1", "fixer", "attempt-1", "--open"]),
+    ).toThrow(/--open/);
+    expect(() =>
+      parseCliArgs(["co-agent", "retry", "run-1", "fixer", "attempt-1", "--backend"]),
+    ).toThrow(/requires a value/);
+    expect(() => parseCliArgs(["co-agent", "list", "--yes"])).toThrow(/--yes/);
+    expect(() => parseCliArgs(["view", "run-1", "--yes"])).toThrow(/only for co-agent/);
     expect(() => parseCliArgs(["co-agent", "list", "run-1", "run-2"])).toThrow(/one run id/);
     expect(() => parseCliArgs(["co-agent", "list", "--reason", "why"])).toThrow(/--reason/);
     expect(() => parseCliArgs(["co-agent", "close", "run-1"])).toThrow(/<runId> <nodeId>/);
@@ -65,6 +121,7 @@ describe("pi-workflows co-agent output", () => {
     nodeId: "fixer",
     launchStatus: "launched" as const,
     terminalName: "co-agent-attempt-1",
+    orchestratorKey: "pi-workflows-run-run-1",
     backendId: "backend-1",
     reminderCount: 2,
     lastReminderAt: 1_700_000_000_000,

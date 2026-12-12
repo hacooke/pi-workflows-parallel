@@ -308,7 +308,7 @@ CREATE TABLE server_commands (
     'channel.reload', 'channel.recover',
     'resourceManager.list', 'resourceManager.get', 'resourceManager.apply', 'resourceManager.reconcile', 'resourceManager.delete',
     'server.status', 'server.stop', 'state.backup', 'state.prune',
-    'coAgent.close'
+    'coAgent.close', 'coAgent.adopt', 'coAgent.retry'
   )),
   idempotency_key TEXT NOT NULL,
   request_fingerprint BLOB NOT NULL CHECK (length(request_fingerprint) = 32),

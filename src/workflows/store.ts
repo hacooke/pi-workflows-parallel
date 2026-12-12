@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeAttemptTime, closeRunTime } from "../state/attempt-time.js";
 import {
+  coAgentTerminalMatchesAttempt,
   isCoAgentAttemptLaunchStatus,
   isCoAgentAttemptReportState,
   type CoAgentAttemptLaunchStatus,
   type CoAgentAttemptReportState,
   type CoAgentAttemptRowInput,
+  type CoAgentWorkerProof,
 } from "../state/co-agent.js";
 import { StateDatabase, workflowStatePath } from "../state/database.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
@@ -254,6 +256,27 @@ export type CoAgentReportReminderRequest = {
 export type CoAgentCloseRequest = { attemptId: string; error?: string };
 
 /**
+ * Operator adopt request (HCO-95). The caller has already asked the terminal
+ * backend and observed a live worker; the store records that exact identity
+ * and never contacts a backend itself.
+ */
+export type CoAgentOperatorAdoptRequest = {
+  attemptId: string;
+  backendId: string;
+  terminalName: string;
+  inboxKey: string;
+  observedAt: string;
+};
+
+/**
+ * Operator retry request (HCO-95). The proof is the transport evidence the
+ * operator client collected; the store records it with the settling event.
+ */
+export type CoAgentOperatorRetryRequest = CoAgentCloseRequest & {
+  workerProof: CoAgentWorkerProof;
+};
+
+/**
  * Operator projection of one attempt row. The server's list and close receipts
  * and the tests both read through this function, so a column cannot reach one
  * receipt and not the other, and no caller rebuilds the optional-field shape.
@@ -265,6 +288,7 @@ export function coAgentAttemptRowInput(record: CoAgentAttemptRecord): CoAgentAtt
     nodeId: record.nodeId,
     launchStatus: record.launchStatus,
     terminalName: record.terminalName,
+    orchestratorKey: record.orchestratorKey,
     ...(record.backendId === undefined ? {} : { backendId: record.backendId }),
     ...(record.report === undefined ? {} : { reportState: record.report.state }),
     reminderCount: record.reminderCount,
@@ -1409,6 +1433,158 @@ export class WorkflowRunStore {
                WHERE attempt_id = ? AND launch_status <> 'closed'`,
             )
             .run(request.error ?? current.error, now, request.attemptId);
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /**
+   * Operator adopt (HCO-95): bind one proven live worker to one attempt row.
+   *
+   * The store is the last authority: it refuses a claimed run, a row that
+   * already accepted a report, a second backend id on the same row, a name that
+   * does not carry this attempt's identity, and a worker another attempt already
+   * records. The backend probe happens in the operator client, never here, so a
+   * caller cannot make the server spawn, kill, or message a worker.
+   */
+  adoptCoAgentAttemptAsOperator(
+    runId: string,
+    request: CoAgentOperatorAdoptRequest,
+  ): CoAgentAttemptRecord {
+    assertCoAgentText(request.backendId, "co-agent backend id");
+    assertCoAgentText(request.terminalName, "co-agent terminal name");
+    assertCoAgentText(request.inboxKey, "co-agent inbox key");
+    assertCoAgentText(request.observedAt, "co-agent observation time");
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
+      if (current.report !== undefined) {
+        throw new Error(
+          `Co-agent attempt ${current.attemptId} already holds an accepted report; there is no worker to adopt`,
+        );
+      }
+      if (
+        !coAgentTerminalMatchesAttempt(
+          {
+            runId,
+            nodeId: current.nodeId,
+            attemptId: current.attemptId,
+            terminalName: current.terminalName,
+          },
+          request.terminalName,
+        )
+      ) {
+        throw new Error(
+          `Co-agent terminal ${request.terminalName} does not match attempt ${current.attemptId} (stored terminal ${current.terminalName})`,
+        );
+      }
+      const other = this.state.connection
+        .prepare(
+          "SELECT attempt_id AS attemptId FROM co_agent_attempts WHERE backend_id = ? AND attempt_id <> ? LIMIT 1",
+        )
+        .get(request.backendId, current.attemptId) as { attemptId?: unknown } | undefined;
+      if (typeof other?.attemptId === "string") {
+        throw new Error(
+          `Co-agent backend ${request.backendId} is already recorded by attempt ${other.attemptId}; cross-attempt adoption is refused`,
+        );
+      }
+      if (current.backendId !== undefined && current.backendId !== request.backendId) {
+        throw new Error(
+          `Co-agent attempt ${current.attemptId} already records worker ${current.backendId} (launch status ${current.launchStatus}); it cannot adopt ${request.backendId} as a second identity`,
+        );
+      }
+      if (
+        current.launchStatus === "adopted" &&
+        current.backendId === request.backendId &&
+        current.terminalName === request.terminalName &&
+        current.inboxKey === request.inboxKey
+      ) {
+        return current;
+      }
+      this.commitCoAgentTransition({
+        runId,
+        nodeId: current.nodeId,
+        attemptId: current.attemptId,
+        type: "co_agent_operator_adopted",
+        payload: {
+          previousLaunchStatus: current.launchStatus,
+          previousBackendId: current.backendId ?? null,
+          backendId: request.backendId,
+          terminalName: request.terminalName,
+          inboxKey: request.inboxKey,
+          terminalState: "live",
+          observedAt: request.observedAt,
+          operator: true,
+        },
+        authority: "operator",
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET backend_id = ?, terminal_name = ?, inbox_key = ?, launch_status = 'adopted',
+                   error = NULL, spawned_at = COALESCE(spawned_at, ?), updated_at = ?
+               WHERE attempt_id = ?`,
+            )
+            .run(
+              request.backendId,
+              request.terminalName,
+              request.inboxKey,
+              now,
+              now,
+              request.attemptId,
+            );
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /**
+   * Operator retry (HCO-95): settle a proved-dead attempt so the next resume of
+   * the node creates a fresh attempt. The write is one `closed` row plus a
+   * `co_agent_operator_retried` event carrying the operator's transport proof.
+   * A live, unknown, or confirmed worker is refused by the caller's rule and
+   * re-checked here against the recorded identity.
+   */
+  retryCoAgentAttemptAsOperator(
+    runId: string,
+    request: CoAgentOperatorRetryRequest,
+  ): CoAgentAttemptRecord {
+    if (request.error !== undefined) assertCoAgentText(request.error, "co-agent error");
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
+      if (current.launchStatus === "closed") return current;
+      if (current.report !== undefined) {
+        throw new Error(
+          `Co-agent attempt ${current.attemptId} already holds an accepted report; retry only settles a dead attempt`,
+        );
+      }
+      if (current.launchStatus !== "launching" && current.launchStatus !== "ambiguous") {
+        throw new Error(
+          `Co-agent attempt ${current.attemptId} records a confirmed worker (launch status ${current.launchStatus}); inspect or close that worker first`,
+        );
+      }
+      this.commitCoAgentTransition({
+        runId: current.runId,
+        nodeId: current.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_operator_retried",
+        payload: {
+          launchStatus: current.launchStatus,
+          error: request.error ?? null,
+          backendId: current.backendId ?? null,
+          workerProof: request.workerProof,
+          operator: true,
+        },
+        authority: "operator",
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET launch_status = 'closed', error = ?, updated_at = ?
+               WHERE attempt_id = ? AND launch_status <> 'closed'`,
+            )
+            .run(request.error ?? current.error ?? null, now, request.attemptId);
         },
       });
       return this.requireCoAgentAttempt(request.attemptId);

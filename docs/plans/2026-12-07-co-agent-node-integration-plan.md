@@ -47,9 +47,11 @@ record.
 - There is no remote worker target. HCO-80 later added the operator
   `pi-workflows co-agent list`/`close` surface: the server writes only the
   durable attempt row, and the operator client purges the finished run's inbox
-  afterwards through the co-agent API. Nothing in that path controls a worker,
-  and there is still no operator adopt or retry command. `docs/CO_AGENT.md` is
-  the current reference.
+  afterwards through the co-agent API. HCO-95 added `adopt` (bind a proven live
+  worker whose name carries the attempt identity) and `retry` (settle a
+  proved-dead row after both transport scopes prove no worker is live or
+  unknown). None of these commands spawns, kills, or messages a worker.
+  `docs/CO_AGENT.md` is the current reference.
 
 ### Documentation reconciliation record
 

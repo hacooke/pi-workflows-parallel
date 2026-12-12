@@ -1,4 +1,5 @@
 import type { TerminalInfo } from "@hacooke/pi-co-agent";
+import { coAgentAttemptHash } from "../../state/co-agent.js";
 import { isClaimLostError } from "../errors.js";
 import type {
   CoAgentAdoptRequest,
@@ -9,8 +10,10 @@ import type {
 } from "../store.js";
 import type { CoAgentNodeDefinition, CoAgentRecovery } from "../types.js";
 import { coAgentInboxKeyOf, type CoAgentClient } from "./client.js";
-import { coAgentSpawnHash } from "./naming.js";
 import type { CoAgentWorker } from "./runtime.js";
+
+/** Re-exported for the runtime and tests: the token lives in the state layer. */
+export { coAgentAttemptHash };
 
 /**
  * Restart recovery for a co-agent node attempt.
@@ -465,7 +468,7 @@ function operatorStep(
     error,
     recorded,
     `Affected rows: ${described}.`,
-    `Next step: check the stored terminal in your terminal backend. Nothing here kills it. Mark the affected attempt rows closed with pi-workflows co-agent close <runId> ${options.nodeId} <attemptId>, which writes the durable row only. Then retry the run to give node ${options.nodeId} a fresh attempt, or set recovery: "idempotent" on the node to allow an automatic relaunch next time. There is no operator adopt command, and no command here kills a worker.`,
+    `Next step: check the stored terminal in your terminal backend. Nothing here kills it. If that worker is live, bind it with pi-workflows co-agent adopt <runId> ${options.nodeId} <attemptId> --backend <terminal> --yes, or mark a dead row closed with pi-workflows co-agent close <runId> ${options.nodeId} <attemptId>. To let the node run again, settle the dead row with pi-workflows co-agent retry <runId> ${options.nodeId} <attemptId> --yes and then resume the run, or set recovery: "idempotent" on the node to allow an automatic relaunch next time. No command here kills a worker or spawns a duplicate.`,
   ].join(" ");
 }
 
@@ -520,22 +523,6 @@ async function findCandidateTerminals(
 function matchesHash(terminal: TerminalInfo, hash: string): boolean {
   const name = terminal.name ?? "";
   return name.toLowerCase().includes(hash);
-}
-
-/** Attempt hash recorded in the row's terminal name, recomputed only if absent. */
-export function coAgentAttemptHash(row: {
-  runId: string;
-  nodeId: string;
-  attemptId: string;
-  terminalName: string;
-}): string {
-  const token = /(?:^|[^0-9a-f])([0-9a-f]{8})(?:[^0-9a-f]|$)/.exec(row.terminalName);
-  if (token?.[1] !== undefined) return token[1];
-  return coAgentSpawnHash({
-    runId: row.runId,
-    nodeId: row.nodeId,
-    attemptId: row.attemptId,
-  });
 }
 
 function attemptHash(owner: CoAgentAttemptRecord): string {

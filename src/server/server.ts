@@ -61,11 +61,17 @@ import {
 } from "../resource-managers/workflows.js";
 import { closeRunTime } from "../state/attempt-time.js";
 import {
+  CO_AGENT_ADOPT_RECEIPT_SCHEMA,
   CO_AGENT_CLOSE_RECEIPT_SCHEMA,
+  CO_AGENT_RETRY_RECEIPT_SCHEMA,
+  coAgentAdoptRefusal,
   coAgentAttemptList,
   coAgentAttemptSummary,
   coAgentPurgeUnblocked,
+  coAgentRetryRefusal,
+  isCoAgentWorkerProof,
   type CoAgentAttemptRowInput,
+  type CoAgentWorkerProof,
 } from "../state/co-agent.js";
 import { StateDatabase, workflowStatePath } from "../state/database.js";
 import { canonicalJson, type JsonValue } from "../state/json.js";
@@ -96,6 +102,7 @@ import {
   type CoAgentBeginLaunchRequest,
   type CoAgentCloseRequest,
   type CoAgentCompleteLaunchRequest,
+  type CoAgentOperatorRetryRequest,
   type CoAgentReportReminderRequest,
   type CoAgentReportRequest,
 } from "../workflows/store.js";
@@ -966,6 +973,10 @@ export class WorkflowServer {
           return this.listCoAgentAttempts(request);
         case "coAgent.close":
           return await this.closeCoAgentAttempt(request);
+        case "coAgent.adopt":
+          return await this.adoptCoAgentAttempt(request);
+        case "coAgent.retry":
+          return await this.retryCoAgentAttempt(request);
         case "state.status":
           return clientResponse(request.requestId, "accepted", this.stateStatusReceipt());
         case "state.verify": {
@@ -1107,6 +1118,140 @@ export class WorkflowServer {
     });
   }
 
+  /**
+   * Operator adoption of a proven live worker (HCO-95).
+   *
+   * The server is still transport-free: the operator client probes the backend
+   * and sends the observed identity, and this handler re-applies the durable
+   * safety rule before it writes. A claimed run, a name that does not carry the
+   * attempt's identity, a second worker on a bound attempt, an attempt with an
+   * accepted report, or a backend id already recorded by another attempt all
+   * refuse with the conflict named. Adopting never spawns, kills, or messages a
+   * worker; it only binds the row the next resume will read.
+   */
+  private async adoptCoAgentAttempt(request: ClientRequest): Promise<ClientResponse> {
+    return await this.executeMaintenanceCommand(request, async () => {
+      const runId = requireRunId(request);
+      const payload = requireRecord(request.payload, "coAgent.adopt payload");
+      const nodeId = requireString(payload.nodeId, "nodeId");
+      const attemptId = requireString(payload.attemptId, "attemptId");
+      const backendId = requireString(payload.backendId, "backendId");
+      const terminalName = requireString(payload.terminalName, "terminalName");
+      const inboxKey = requireString(payload.inboxKey, "inboxKey");
+      const observedState = requireString(payload.observedState, "observedState");
+      const observedAt = requireString(payload.observedAt, "observedAt");
+      const state = this.runStore.readRunState(runId);
+      if (state === null) throw new Error(`Workflow run not found: ${runId}`);
+      const attempt = this.coAgentNamedAttempt(runId, nodeId, attemptId);
+      const refusal = coAgentAdoptRefusal({
+        runId,
+        nodeId,
+        attemptId,
+        launchStatus: attempt.launchStatus,
+        storedTerminalName: attempt.terminalName,
+        storedBackendId: attempt.backendId ?? null,
+        hasReport: attempt.report !== undefined,
+        observedBackendId: backendId,
+        observedTerminalName: terminalName,
+        observedState,
+        claimedBy: this.coAgentClaimOwner(runId),
+        otherAttemptId: this.coAgentBackendOwner(backendId, attemptId),
+      });
+      if (refusal !== null) throw new Error(refusal);
+      const adopted = this.runStore.adoptCoAgentAttemptAsOperator(runId, {
+        attemptId,
+        backendId,
+        terminalName,
+        inboxKey,
+        observedAt,
+      });
+      return toJsonValue({
+        schema: CO_AGENT_ADOPT_RECEIPT_SCHEMA,
+        runId,
+        nodeId,
+        attemptId,
+        launchStatus: adopted.launchStatus,
+        previousLaunchStatus: attempt.launchStatus,
+        alreadyAdopted:
+          attempt.launchStatus === adopted.launchStatus &&
+          attempt.backendId === adopted.backendId &&
+          attempt.terminalName === adopted.terminalName &&
+          attempt.inboxKey === adopted.inboxKey,
+        terminalName: adopted.terminalName,
+        backendId: adopted.backendId ?? backendId,
+        inboxKey: adopted.inboxKey ?? inboxKey,
+        observedState: "live",
+        observedAt,
+        orchestratorKey: adopted.orchestratorKey,
+        ...this.coAgentOpenFacts(runId, state.status),
+      });
+    });
+  }
+
+  /**
+   * Operator retry of a proved-dead attempt (HCO-95).
+   *
+   * The retry settles the row so the next resume creates a fresh attempt; it
+   * never spawns, kills, or duplicates a worker. The server re-checks the
+   * transport evidence the operator client collected: both scopes must have
+   * answered, and every candidate must be provably gone. A live or unknown
+   * worker, a confirmed worker, a claimed run, or an accepted report refuses.
+   */
+  private async retryCoAgentAttempt(request: ClientRequest): Promise<ClientResponse> {
+    return await this.executeMaintenanceCommand(request, async () => {
+      const runId = requireRunId(request);
+      const payload = requireRecord(request.payload, "coAgent.retry payload");
+      const nodeId = requireString(payload.nodeId, "nodeId");
+      const attemptId = requireString(payload.attemptId, "attemptId");
+      if (!isCoAgentWorkerProof(payload.workerProof)) {
+        throw new Error("coAgent.retry workerProof is missing or malformed");
+      }
+      const workerProof: CoAgentWorkerProof = payload.workerProof;
+      const state = this.runStore.readRunState(runId);
+      if (state === null) throw new Error(`Workflow run not found: ${runId}`);
+      const attempt = this.coAgentNamedAttempt(runId, nodeId, attemptId);
+      const refusal = coAgentRetryRefusal({
+        runId,
+        nodeId,
+        attemptId,
+        launchStatus: attempt.launchStatus,
+        hasReport: attempt.report !== undefined,
+        claimedBy: this.coAgentClaimOwner(runId),
+        proof: workerProof,
+      });
+      if (refusal !== null) throw new Error(refusal);
+      const receipt = {
+        schema: CO_AGENT_RETRY_RECEIPT_SCHEMA,
+        runId,
+        nodeId,
+        attemptId,
+        launchStatus: "closed" as const,
+        previousLaunchStatus: attempt.launchStatus,
+        alreadySettled: attempt.launchStatus === "closed",
+        reason:
+          attempt.launchStatus === "closed" ? null : this.coAgentRetryReason(payload, workerProof),
+        terminalName: attempt.terminalName,
+        backendId: attempt.backendId ?? null,
+        orchestratorKey: attempt.orchestratorKey,
+        workerProof,
+        ...this.coAgentOpenFacts(runId, state.status),
+      };
+      if (attempt.launchStatus === "closed") return toJsonValue(receipt);
+      const settled = this.runStore.retryCoAgentAttemptAsOperator(runId, {
+        attemptId,
+        ...(receipt.reason === null ? {} : { error: receipt.reason }),
+        workerProof,
+      } satisfies CoAgentOperatorRetryRequest);
+      return toJsonValue({
+        ...receipt,
+        launchStatus: settled.launchStatus,
+        terminalName: settled.terminalName,
+        backendId: settled.backendId ?? null,
+        ...this.coAgentOpenFacts(runId, state.status),
+      });
+    });
+  }
+
   /** The attempt an operator named, or the newest attempt of the named node. */
   private coAgentCloseTarget(
     runId: string,
@@ -1133,6 +1278,70 @@ export class WorkflowServer {
       );
     }
     return attempt;
+  }
+
+  /**
+   * Exact attempt an operator action named. Adopt and retry require the attempt
+   * id, so neither can settle "whatever was newest" when a node has several
+   * rows, including a closed one.
+   */
+  private coAgentNamedAttempt(
+    runId: string,
+    nodeId: string,
+    attemptId: string,
+  ): CoAgentAttemptRecord {
+    const attempt = this.runStore
+      .listCoAgentAttempts(runId)
+      .find((row) => row.attemptId === attemptId);
+    if (attempt === undefined) {
+      throw new Error(`Run ${runId} has no co-agent attempt ${attemptId}`);
+    }
+    if (attempt.nodeId !== nodeId) {
+      throw new Error(
+        `Co-agent attempt ${attempt.attemptId} belongs to node ${attempt.nodeId}, not ${nodeId}`,
+      );
+    }
+    return attempt;
+  }
+
+  /** Lease owner of the run, or `null` while no runner owns it. */
+  private coAgentClaimOwner(runId: string): string | null {
+    const row = this.state.connection
+      .prepare(
+        `SELECT l.owner_id AS ownerId
+         FROM leases l JOIN runs r ON r.resource_id = l.resource_id
+         WHERE r.run_id = ?`,
+      )
+      .get(runId) as { ownerId?: unknown } | undefined;
+    return typeof row?.ownerId === "string" && row.ownerId.length > 0 ? row.ownerId : null;
+  }
+
+  /** Another attempt that already records this backend id, across runs. */
+  private coAgentBackendOwner(backendId: string, attemptId: string): string | null {
+    const row = this.state.connection
+      .prepare(
+        "SELECT attempt_id AS attemptId FROM co_agent_attempts WHERE backend_id = ? AND attempt_id <> ? LIMIT 1",
+      )
+      .get(backendId, attemptId) as { attemptId?: unknown } | undefined;
+    return typeof row?.attemptId === "string" ? row.attemptId : null;
+  }
+
+  /**
+   * Why the row was settled. The default names the transport evidence so the
+   * durable error keeps the proof even after the worker state changes.
+   */
+  private coAgentRetryReason(payload: Record<string, unknown>, proof: CoAgentWorkerProof): string {
+    if (payload.reason !== undefined) return requireString(payload.reason, "reason");
+    const candidates =
+      proof.candidates.length === 0
+        ? "no matching terminal"
+        : proof.candidates
+            .map(
+              (candidate) =>
+                `${candidate.terminalName ?? "unknown"} (${candidate.backendId}, ${candidate.state})`,
+            )
+            .join(", ");
+    return `retried by operator; no live worker proved (checked ${proof.checkedScopes.join("+")}; ${candidates})`;
   }
 
   /**
@@ -2036,6 +2245,8 @@ export class WorkflowServer {
       case "state.prune":
       case "coAgent.list":
       case "coAgent.close":
+      case "coAgent.adopt":
+      case "coAgent.retry":
         throw new Error(`${request.operation} must use the live client connection`);
     }
   }

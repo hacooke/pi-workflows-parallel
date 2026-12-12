@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { CO_AGENT_NAME_PREFIX } from "@hacooke/pi-co-agent";
+import { CO_AGENT_NAME_HASH_LENGTH, coAgentAttemptToken } from "../../state/co-agent.js";
 
 /**
  * Logical worker naming and per-run participant keys.
@@ -8,6 +8,9 @@ import { CO_AGENT_NAME_PREFIX } from "@hacooke/pi-co-agent";
  * logical name and the backend adds the prefix and sanitises/truncates once.
  * This module therefore never adds the prefix itself, and it sizes the logical
  * name so the prefixed result still fits the backend's terminal-name limit.
+ *
+ * The attempt hash itself lives in `src/state` because the server's operator
+ * adopt/retry checks read the same durable identity without importing Pi.
  */
 
 /** Longest backend terminal name this package targets (herdr: 32 chars). */
@@ -17,7 +20,7 @@ export const CO_AGENT_BACKEND_NAME_LIMIT = 32;
 export const CO_AGENT_LOGICAL_NAME_MAX = CO_AGENT_BACKEND_NAME_LIMIT - CO_AGENT_NAME_PREFIX.length;
 
 /** Hex characters of attempt hash kept in a logical spawn name. */
-export const CO_AGENT_NAME_HASH_LENGTH = 8;
+export { CO_AGENT_NAME_HASH_LENGTH };
 
 /** Prefix of the per-run participant inbox key. Owned by this package. */
 export const CO_AGENT_RUN_KEY_PREFIX = "pi-workflows-run-";
@@ -38,10 +41,7 @@ export type CoAgentSpawnNameInput = {
  * never be recomputed from a different input.
  */
 export function coAgentSpawnHash(input: CoAgentSpawnNameInput): string {
-  return createHash("sha256")
-    .update(`${input.runId}\u0000${input.nodeId}\u0000${input.attemptId}`)
-    .digest("hex")
-    .slice(0, CO_AGENT_NAME_HASH_LENGTH);
+  return coAgentAttemptToken(input);
 }
 
 /**
