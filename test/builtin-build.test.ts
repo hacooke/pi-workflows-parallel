@@ -25,14 +25,18 @@ import buildWorkflow from "../src/builtins/build.workflow.js";
 import { builtinWorkflowCatalog } from "../src/builtins/catalog.js";
 import { BUILTIN_WORKFLOW_METADATA } from "../src/builtins/metadata.js";
 import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
+import { CO_AGENT_EXTENSIONS_ENV } from "../src/workflows/co-agent/extensions.js";
 import { coAgentReportDataIssues } from "../src/workflows/co-agent/report-schema.js";
-import { coAgentReportContractPrompt } from "../src/workflows/co-agent/runtime.js";
+import {
+  coAgentReportContractPrompt,
+  workflowStatusBridgePath,
+} from "../src/workflows/co-agent/runtime.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
 import { compute, defineWorkflow, includeWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { validateWorkflowDefinition } from "../src/workflows/graph.js";
 import { HumanDecisionStore } from "../src/workflows/human-decision.js";
-import { WorkflowRunStore } from "../src/workflows/store.js";
+import { createDefinitionSnapshot, WorkflowRunStore } from "../src/workflows/store.js";
 import {
   CO_AGENT_RESULT_SCHEMA,
   type ActionNodeDefinition,
@@ -133,6 +137,7 @@ const buildInputFields = {
   requirePlanApproval: true,
   maxRepairRounds: 2,
   nodeTimeoutMinutes: 30,
+  extensions: [],
 };
 
 const unattendedInputFields = {
@@ -149,6 +154,7 @@ function acceptedReport(overrides: Partial<BuildAccepted> = {}): BuildAccepted {
     accepted: true,
     acceptedBy: "human",
     workerModel: null,
+    workerExtensions: [],
     task: "Reject the empty value",
     projectCwd: "/absolute/path/to/repository",
     baseBranch: "main",
@@ -172,6 +178,7 @@ function blockedReport(overrides: Partial<BuildBlocked> = {}): BuildBlocked {
     approvalMode: "human",
     reason: "verification-blocked",
     workerModel: null,
+    workerExtensions: [],
     task: "Reject the empty value",
     projectCwd: "/absolute/path/to/repository",
     baseBranch: "main",
@@ -199,6 +206,7 @@ function unacceptedReport(overrides: Partial<BuildUnaccepted> = {}): BuildUnacce
     acceptedBy: null,
     note: "An independent reviewing agent approved this change. No person accepted it.",
     workerModel: null,
+    workerExtensions: [],
     task: "Reject the empty value",
     projectCwd: "/absolute/path/to/repository",
     baseBranch: "main",
@@ -320,6 +328,7 @@ describe("build input", () => {
       requirePlanApproval: true,
       maxRepairRounds: 2,
       nodeTimeoutMinutes: 30,
+      extensions: [],
     });
     expect(parseBuildAuthority({ commit: true }).commit).toBe(true);
     for (const field of ["push", "openPullRequest", "merge", "release", "deploy"] as const) {
@@ -404,6 +413,50 @@ describe("build input", () => {
     );
   });
 
+  it("accepts worker extension paths and rejects the shapes a co-agent node rejects", async () => {
+    const directory = await makeGitRepo("build-input-extensions");
+    const base = {
+      task: "Do the work",
+      projectCwd: directory,
+      baseBranch: "main",
+      scope: "One file",
+    };
+    // Omitted means no run-level extension: every worker loads the bridge and
+    // the server environment allowlist only, exactly as before this field.
+    expect(parseBuildInput(base).extensions).toEqual([]);
+    const authored = ["ext/opencode-go.js", "/opt/pi/extensions/provider.js"];
+    expect(parseBuildInput({ ...base, extensions: authored }).extensions).toEqual(authored);
+    // The start checks the shape with the shared co-agent rule and leaves the
+    // path probe to the node runtime, which resolves it against the run's
+    // projectCwd before each launch intent.
+    expect(parseBuildInput({ ...base, extensions: ["ext/provider.js"] }).extensions).toEqual([
+      "ext/provider.js",
+    ]);
+
+    // One shared rule, so both surfaces use the same wording for each mistake.
+    expect(() => parseBuildInput({ ...base, extensions: "" })).toThrow(
+      /build extensions must be an array of filesystem paths/u,
+    );
+    expect(() => parseBuildInput({ ...base, extensions: 42 })).toThrow(
+      /build extensions must be an array of filesystem paths/u,
+    );
+    expect(() => parseBuildInput({ ...base, extensions: [""] })).toThrow(
+      /build extensions\[0\] must be a non-empty filesystem path/u,
+    );
+    expect(() => parseBuildInput({ ...base, extensions: [" "] })).toThrow(
+      /build extensions\[0\] must be a non-empty filesystem path/u,
+    );
+    expect(() => parseBuildInput({ ...base, extensions: [7] })).toThrow(
+      /build extensions\[0\] must be a non-empty filesystem path/u,
+    );
+    expect(() => parseBuildInput({ ...base, extensions: ["../x.js"] })).toThrow(
+      /build extensions\[0\] "\.\.\/x\.js" must not contain a '\.\.' segment/u,
+    );
+    expect(() =>
+      parseBuildInput({ ...base, extensions: ["ext/provider.js", "ext/provider.js"] }),
+    ).toThrow(/build extensions lists "ext\/provider\.js" more than once/u);
+  });
+
   it("keeps the human default and rejects contradictions in unattended mode", async () => {
     const directory = await makeGitRepo("build-input-approval-mode");
     const base = {
@@ -485,6 +538,49 @@ describe("build worker model pin", () => {
       expect(resolve(pinnedContext), workerNodeIds[index]).toBe(pinned);
       expect(resolve(unpinnedContext), workerNodeIds[index]).toBeUndefined();
     }
+  });
+});
+
+describe("build worker extensions", () => {
+  const workerNodeIds = ["plan", "implement", "verify", "review"] as const;
+
+  /** The authored `extensions` of one worker node, as the runtime will call it. */
+  function resolverOf(nodeId: string): (context: WorkflowNodeContext) => string[] | undefined {
+    const node = buildWorkflow.nodes[nodeId] as CoAgentNodeDefinition;
+    expect(node.nodeType, nodeId).toBe("co-agent");
+    expect(node.extensions, nodeId).toBeTypeOf("function");
+    return node.extensions as (context: WorkflowNodeContext) => string[] | undefined;
+  }
+
+  it("gives the four worker nodes one shared resolver reading the run input", () => {
+    const authored = ["ext/opencode-go.js", "/opt/pi/extensions/provider.js"];
+    const authoredContext = context({ input: { ...buildInputFields, extensions: authored } });
+    const emptyContext = context({ input: buildInputFields });
+    const resolvers = workerNodeIds.map((nodeId) => resolverOf(nodeId));
+    // One helper, so no worker node can drift onto another extension list or
+    // stop applying the run-level list at all.
+    expect(new Set(resolvers).size).toBe(1);
+    for (const [index, resolve] of resolvers.entries()) {
+      expect(resolve(authoredContext), workerNodeIds[index]).toEqual(authored);
+      // An empty list means the bridge and the environment allowlist only.
+      expect(resolve(emptyContext), workerNodeIds[index]).toEqual([]);
+    }
+  });
+
+  it("records the run's extension list in the durable definition as dynamic", () => {
+    const node = buildWorkflow.nodes.plan as CoAgentNodeDefinition;
+    const snapshot = createDefinitionSnapshot(
+      defineWorkflow({
+        name: "build-worker-extensions-snapshot",
+        startAt: "plan",
+        nodes: { plan: node },
+        edges: [],
+      }),
+    );
+    // A value only a run input can choose stays out of the durable record, so
+    // the same definition digests the same whatever a run authored.
+    expect(snapshot.nodes.plan).toMatchObject({ extensionsDynamic: true });
+    expect(snapshot.nodes.plan?.extensions).toBeUndefined();
   });
 });
 
@@ -673,6 +769,7 @@ describe("build worker report contracts", () => {
       approvalMode: "human",
       reason: "plan-stopped",
       workerModel: null,
+      workerExtensions: [],
       task: "Reject the empty value",
       projectCwd: "/absolute/path/to/repository",
       baseBranch: "main",
@@ -757,6 +854,7 @@ describe("build worker report contracts", () => {
       scope: "One file",
       authority: parseBuildAuthority(undefined),
       workerModel: pinned,
+      workerExtensions: [],
       plan,
       decision: { choice: "stop", provenance: "human" },
       rounds: { plan: 1, implement: 0, verify: 0, review: 0 },
@@ -770,6 +868,52 @@ describe("build worker report contracts", () => {
     for (const workerModel of ["", "nonsense", " anthropic/x", "anthropic/x/y", 7]) {
       expect(() => parseBuildUnaccepted({ ...unacceptedReport(), workerModel })).toThrow(
         /workerModel must be/u,
+      );
+    }
+  });
+
+  it("records the run's worker extensions in every durable report", () => {
+    const authored = ["ext/opencode-go.js", "/opt/pi/extensions/provider.js"];
+    const stopped = {
+      schema: BUILD_REPORT_SCHEMA,
+      status: "stopped",
+      approvalMode: "human",
+      reason: "plan-stopped",
+      workerModel: null,
+      workerExtensions: [],
+      task: "Reject the empty value",
+      projectCwd: "/absolute/path/to/repository",
+      baseBranch: "main",
+      scope: "One file",
+      authority: parseBuildAuthority(undefined),
+      decision: { choice: "stop", provenance: "human" },
+      rounds: { plan: 1, implement: 0, verify: 0, review: 0 },
+    };
+    // An empty array is meaningful evidence: the run authored none, so every
+    // worker loaded the bridge and the environment allowlist only.
+    expect(parseBuildAccepted(acceptedReport()).workerExtensions).toEqual([]);
+    expect(parseBuildUnaccepted(unacceptedReport()).workerExtensions).toEqual([]);
+    expect(parseBuildBlocked(blockedReport()).workerExtensions).toEqual([]);
+    expect(parseBuildStopped(stopped).workerExtensions).toEqual([]);
+    // A supplied list round-trips unchanged and in authored order.
+    for (const report of [
+      parseBuildAccepted({ ...acceptedReport(), workerExtensions: authored }),
+      parseBuildUnaccepted({ ...unacceptedReport(), workerExtensions: authored }),
+      parseBuildBlocked({ ...blockedReport(), workerExtensions: authored }),
+      parseBuildStopped({ ...stopped, workerExtensions: authored }),
+    ]) {
+      expect(report.workerExtensions).toEqual(authored);
+    }
+
+    // A report cannot drop the field or record an entry the start would reject.
+    const missing: Record<string, unknown> = { ...acceptedReport() };
+    delete missing.workerExtensions;
+    expect(() => parseBuildAccepted(missing)).toThrow(
+      /workerExtensions must be an array of filesystem paths/u,
+    );
+    for (const workerExtensions of ["ext/a.js", [""], [" "], [7], ["../x.js"], ["a.js", "a.js"]]) {
+      expect(() => parseBuildUnaccepted({ ...unacceptedReport(), workerExtensions })).toThrow(
+        /workerExtensions/u,
       );
     }
   });
@@ -1856,6 +2000,110 @@ describe("build unattended mode with a scripted co-agent transport", () => {
     ]);
   });
 
+  it("spawns every worker with the bridge, then the environment allowlist, then the run's extensions", async () => {
+    const bridge = workflowStatusBridgePath();
+    const environmentExtension = path.join(
+      await makeTempDir("build-worker-extensions-environment"),
+      "provider.js",
+    );
+    writeFileSync(environmentExtension, "export default function provider() {}\n");
+    const authored = ["ext/opencode-go.js"];
+    const recorded: string[][] = [];
+    for (const [label, extensions] of [
+      ["build-worker-extensions-supplied", authored],
+      ["build-worker-extensions-omitted", undefined],
+    ] as const) {
+      const workspace = await makeGitRepo(label);
+      // The run's own extension is authored relative to its projectCwd, and the
+      // runtime resolves it against the directory this attempt actually uses.
+      const runExtension = path.join(workspace, "ext", "opencode-go.js");
+      mkdirSync(path.dirname(runExtension), { recursive: true });
+      writeFileSync(runExtension, "export default function provider() {}\n");
+      const harness = await createScenarioClient({
+        workspace,
+        actions: [
+          { report: { state: "completed", message: "planned", data: plan } },
+          { report: { state: "completed", message: "implemented", data: implementation } },
+          { report: { state: "completed", message: "passed", data: verification } },
+          { report: { state: "completed", message: "approved", data: review } },
+        ],
+      });
+      const store = new WorkflowRunStore(await makeStateDatabasePath(label));
+      try {
+        const run = await engine(store, harness.client, {
+          extensionsEnv: { [CO_AGENT_EXTENSIONS_ENV]: JSON.stringify([environmentExtension]) },
+        }).run(
+          buildWorkflow,
+          {
+            task: "Reject the empty value",
+            projectCwd: workspace,
+            baseBranch: "main",
+            scope: "Only the parser",
+            approvalMode: "none",
+            ...(extensions === undefined ? {} : { extensions }),
+          },
+          { runId: `${label}-run` },
+        );
+        expect(run.state.status, label).toBe("completed");
+        expect(harness.calls.spawns, label).toHaveLength(4);
+        // The bridge always loads first, an environment default never displaces
+        // it, and the run's entries supplement both instead of replacing them.
+        // Every worker of the run carries the same list.
+        const expected = [
+          bridge,
+          environmentExtension,
+          ...(extensions === undefined ? [] : [runExtension]),
+        ];
+        expect(
+          harness.calls.spawns.map((spawn) => spawn.extensions),
+          label,
+        ).toEqual([expected, expected, expected, expected]);
+        const output = parseBuildUnaccepted(run.state.finalOutput);
+        expect(output.workerExtensions, label).toEqual(extensions ?? []);
+        recorded.push(output.workerExtensions);
+      } finally {
+        store.close();
+      }
+    }
+    // The run that authored no extension is unchanged: bridge and environment
+    // allowlist only. The other one records exactly what it authored.
+    expect(recorded).toEqual([authored, []]);
+  });
+
+  it("refuses an unusable run extension before the launch intent, so no worker starts", async () => {
+    const workspace = await makeGitRepo("build-worker-extensions-missing");
+    const harness = await createScenarioClient({
+      workspace,
+      actions: [{ report: { state: "completed", message: "planned", data: plan } }],
+    });
+    const store = new WorkflowRunStore(
+      await makeStateDatabasePath("build-worker-extensions-missing"),
+    );
+    const runId = "build-worker-extensions-missing-run";
+    try {
+      const run = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only the parser",
+          approvalMode: "none",
+          extensions: ["ext/missing.js"],
+        },
+        { runId },
+      );
+      // The start accepted the shape; the node's own pre-launch check refused
+      // the path, so nothing spawned and there is no attempt row to recover.
+      expect(run.state.status).toBe("failed");
+      expect(run.state.error).toMatch(/ext\/missing\.js.* does not exist/u);
+      expect(harness.calls.spawns).toEqual([]);
+      expect(store.listCoAgentAttempts(runId)).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
   it("still requires an approving agent review and repairs a change request", async () => {
     const workspace = await makeGitRepo("build-unaccepted-repair");
     mkdirSync(path.join(workspace, "src"), { recursive: true });
@@ -2295,11 +2543,15 @@ describe("build skill", () => {
   });
 });
 
-function engine(store: WorkflowRunStore, client: CoAgentClient): WorkflowEngine {
+function engine(
+  store: WorkflowRunStore,
+  client: CoAgentClient,
+  coAgent: { extensionsEnv?: Readonly<Record<string, string | undefined>> } = {},
+): WorkflowEngine {
   return new WorkflowEngine({
     store,
     executor: new ScriptedExecutor(),
-    coAgent: { client, waitSliceMs: 10 },
+    coAgent: { client, waitSliceMs: 10, extensionsEnv: {}, ...coAgent },
   });
 }
 

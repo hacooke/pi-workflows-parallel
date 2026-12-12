@@ -182,6 +182,11 @@ export type ScenarioClientCalls = {
     parentKey?: string;
     /** Resolved worker model the node passed, or absent when it passed none. */
     model?: string;
+    /**
+     * Exact extension list the node passed: the bridge, then the environment
+     * allowlist, then the node's own entries.
+     */
+    extensions: string[];
   }>;
   interrupts: string[];
   closes: string[];
@@ -283,6 +288,7 @@ export async function createScenarioClient(options: {
         prompt: params.prompt,
         ...(params.parentKey === undefined ? {} : { parentKey: params.parentKey }),
         ...(params.model === undefined ? {} : { model: params.model }),
+        extensions: params.extensions ?? [],
       });
       terminals.set(backendId, { address: backendId, name: terminalName, state: "live" });
       workers.set(backendId, {

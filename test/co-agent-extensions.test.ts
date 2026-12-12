@@ -18,7 +18,11 @@ import { coAgent, compute, defineWorkflow, includeWorkflow } from "../src/workfl
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { validateWorkflowDefinition } from "../src/workflows/graph.js";
 import { createDefinitionSnapshot, WorkflowRunStore } from "../src/workflows/store.js";
-import type { CoAgentNodeDefinition } from "../src/workflows/types.js";
+import type {
+  CoAgentNodeDefinition,
+  WorkflowNodeContext,
+  WorkflowRunState,
+} from "../src/workflows/types.js";
 import { createScenarioClient } from "./co-agent-helpers.js";
 import { makeStateDatabasePath, makeTempDir, ScriptedExecutor } from "./helpers.js";
 
@@ -204,7 +208,7 @@ describe("co-agent node extension paths", () => {
       resolveCoAgentExtensions({
         bridgePath: bridge,
         environment: [link],
-        node: { extensions: ["bridge.ts"] },
+        nodeExtensions: ["bridge.ts"],
         projectCwd: project,
         nodeId: "review",
       }),
@@ -247,7 +251,7 @@ describe("co-agent worker extension resolution order", () => {
       resolveCoAgentExtensions({
         bridgePath: bridge,
         environment: [defaultExtension],
-        node: node(project, ["ext/workflow.js"]),
+        nodeExtensions: ["ext/workflow.js"],
         projectCwd: project,
         nodeId: "review",
       }),
@@ -261,7 +265,7 @@ describe("co-agent worker extension resolution order", () => {
       resolveCoAgentExtensions({
         bridgePath: bridge,
         environment: [bridge],
-        node: node(project, [bridge]),
+        nodeExtensions: [bridge],
         projectCwd: project,
         nodeId: "review",
       }),
@@ -278,7 +282,7 @@ describe("co-agent worker extension resolution order", () => {
       resolveCoAgentExtensions({
         bridgePath: bridge,
         environment: [shared],
-        node: node(project, [shared, "ext/own.js"]),
+        nodeExtensions: [shared, "ext/own.js"],
         projectCwd: project,
         nodeId: "review",
       }),
@@ -288,7 +292,7 @@ describe("co-agent worker extension resolution order", () => {
       resolveCoAgentExtensions({
         bridgePath: bridge,
         environment: [],
-        node: node(project, []),
+        nodeExtensions: [],
         projectCwd: project,
         nodeId: "review",
       }),
@@ -428,6 +432,112 @@ describe("co-agent extension validation before a run or launch", () => {
       store.close();
     }
   }, 15_000);
+
+  it("resolves an extensions resolver before the launch intent and marks it dynamic", async () => {
+    const project = await makeTempDir("extension-resolver-project");
+    const own = writeExtension(project, "ext/own.js");
+    const workflow = defineWorkflow({
+      name: "extension-resolver",
+      startAt: "review",
+      exits: { done: { from: "review", validate: (value: unknown) => value } },
+      nodes: {
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "Review the change",
+          projectCwd: project,
+          // The list only exists at run time, so validate cannot probe it and
+          // the runtime must resolve it in the same pre-launch step as `model`.
+          extensions: () => ["ext/own.js"],
+          reportData: "none",
+        }),
+      },
+      edges: [],
+    });
+    // A resolver is skipped by the static checks instead of being read as an
+    // invalid list, and it is recorded as dynamic rather than pinned.
+    expect(() => validateWorkflowDefinition(workflow)).not.toThrow();
+    expect(createDefinitionSnapshot(workflow).nodes.review).toMatchObject({
+      projectCwd: project,
+      extensionsDynamic: true,
+    });
+
+    const harness = await createScenarioClient({
+      workspace: project,
+      actions: [{ report: { state: "completed", message: "done" } }],
+    });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("extension-resolver-state"));
+    try {
+      const engine = new WorkflowEngine({
+        executor: new ScriptedExecutor(),
+        store,
+        coAgent: { client: harness.client, waitSliceMs: 10, extensionsEnv: {} },
+      });
+      const { state } = await engine.run(workflow, {}, { runId: "run-extension-resolver" });
+      expect(state.status).toBe("completed");
+      expect(harness.calls.spawns[0]?.extensions).toEqual([workflowStatusBridgePath(), own]);
+    } finally {
+      store.close();
+    }
+  }, 15_000);
+
+  it("refuses a resolver that returns an unusable list before the launch intent", async () => {
+    const project = await makeTempDir("extension-bad-resolver-project");
+    const cases: Array<{ name: string; value: unknown; pattern: RegExp }> = [
+      {
+        name: "not an array",
+        value: "ext/own.js",
+        pattern: /must be an array of filesystem paths/u,
+      },
+      {
+        name: "a traversal entry",
+        value: ["../outside.js"],
+        pattern: /must not contain a '\.\.' segment/u,
+      },
+      {
+        name: "a duplicate entry",
+        value: ["ext/own.js", "ext/own.js"],
+        pattern: /lists "ext\/own\.js" more than once/u,
+      },
+    ];
+    for (const bad of cases) {
+      const workflow = defineWorkflow({
+        name: "extension-bad-resolver",
+        startAt: "review",
+        exits: { done: { from: "review", validate: (value: unknown) => value } },
+        nodes: {
+          review: coAgent({
+            role: "reviewer",
+            prompt: () => "Review the change",
+            projectCwd: project,
+            // A resolver is only trusted after the runtime re-applies the rule.
+            extensions: () => bad.value as string[],
+            reportData: "none",
+          }),
+        },
+        edges: [],
+      });
+      const harness = await createScenarioClient({
+        workspace: project,
+        actions: [{ report: { state: "completed", message: "done" } }],
+      });
+      const store = new WorkflowRunStore(
+        await makeStateDatabasePath(`extension-bad-resolver-${bad.name.replaceAll(" ", "-")}`),
+      );
+      try {
+        const engine = new WorkflowEngine({
+          executor: new ScriptedExecutor(),
+          store,
+          coAgent: { client: harness.client, waitSliceMs: 10, extensionsEnv: {} },
+        });
+        const { state } = await engine.run(workflow, {}, { runId: "run-extension-bad-resolver" });
+        expect(state.status, bad.name).toBe("failed");
+        expect(state.error, bad.name).toMatch(bad.pattern);
+        expect(harness.calls.spawns, bad.name).toEqual([]);
+      } finally {
+        store.close();
+      }
+    }
+  }, 20_000);
 });
 
 describe("co-agent extensions in composition and the definition snapshot", () => {
@@ -458,13 +568,79 @@ describe("co-agent extensions in composition and the definition snapshot", () =>
     const mounted = compiled.nodes["child/review"] as CoAgentNodeDefinition;
     expect(mounted.extensions).toEqual(["ext/provider.js", "/opt/pi/extensions/extra.js"]);
     // Not aliased: mutating the authored list cannot change the mounted node.
-    (child.nodes.review as CoAgentNodeDefinition).extensions?.push("ext/late.js");
+    const authoredExtensions = child.nodes.review.extensions as string[];
+    authoredExtensions.push("ext/late.js");
     expect(mounted.extensions).toEqual(["ext/provider.js", "/opt/pi/extensions/extra.js"]);
 
     const snapshot = createDefinitionSnapshot(compiled);
     expect(snapshot.nodes["child/review"]).toMatchObject({
       extensions: ["ext/provider.js", "/opt/pi/extensions/extra.js"],
     });
+  });
+
+  it("projects an extensions resolver through the include scope", async () => {
+    const child = defineWorkflow({
+      name: "extension-composed-resolver",
+      startAt: "review",
+      exits: { done: { from: "review", validate: (value: unknown) => value } },
+      nodes: {
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "Review",
+          projectCwd: "/repo",
+          extensions: (context) => (context.input as { extensions: string[] }).extensions,
+          reportData: "none",
+        }),
+      },
+      edges: [],
+    });
+    const parent = defineWorkflow({
+      name: "extension-composed-resolver-parent",
+      startAt: "start",
+      nodes: {
+        start: compute({ run: () => ({ extensions: ["/opt/pi/extensions/provider.js"] }) }),
+      },
+      includes: { child: includeWorkflow(child) },
+      edges: [{ from: "start", to: "child" }],
+    });
+    const compiled = compileWorkflowDefinition(parent);
+    const mounted = compiled.nodes["child/review"] as CoAgentNodeDefinition;
+    expect(typeof mounted.extensions).toBe("function");
+    const resolve = mounted.extensions as (context: WorkflowNodeContext) => string[];
+    const state = {
+      runId: "run-extension-resolver",
+      workflowName: parent.name,
+      status: "running",
+      input: {},
+      outputs: {},
+      results: {},
+      steps: [
+        {
+          attemptId: "attempt-entry",
+          nodeId: "child",
+          nodeType: "compute",
+          outcome: "ok",
+          startedAt: "2026-12-07T00:00:00.000Z",
+          finishedAt: "2026-12-07T00:00:00.000Z",
+          prompt: null,
+          output: {
+            schema: "pi-workflows.include-entry.v1",
+            input: { extensions: ["/opt/pi/extensions/provider.js"] },
+          },
+        },
+      ],
+    } as unknown as WorkflowRunState;
+    // The mounted resolver reads the included workflow's own input, never the
+    // parent's, exactly like the `projectCwd` and `model` resolvers.
+    expect(
+      resolve({
+        input: { extensions: ["/parent/only.js"] },
+        outputs: {},
+        results: {},
+        state,
+        signal: new AbortController().signal,
+      }),
+    ).toEqual(["/opt/pi/extensions/provider.js"]);
   });
 
   it("registers a provider and model when the child loads the fake extension", async () => {
@@ -490,7 +666,7 @@ describe("co-agent extensions in composition and the definition snapshot", () =>
       resolveCoAgentExtensions({
         bridgePath: bridge,
         environment: [file],
-        node: node(project, []),
+        nodeExtensions: [],
         projectCwd: project,
         nodeId: "review",
       }),

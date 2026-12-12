@@ -69,8 +69,8 @@ export function* workflowDefinitionProblems(
 /**
  * Every statically knowable fault of one co-agent node, in node order: the
  * worker directory first, then its skill paths, then its extension paths. A
- * node whose `projectCwd` is a resolver is skipped here because only the
- * runtime knows the directory, and it applies the same checks before the
+ * node whose `projectCwd` or `extensions` is a resolver is skipped here because
+ * only the runtime knows the values, and it applies the same checks before the
  * launch intent.
  */
 function* staticCoAgentProblems(workflow: WorkflowDefinition): Generator<WorkflowAuthoringError> {
@@ -93,6 +93,7 @@ function* staticCoAgentProblems(workflow: WorkflowDefinition): Generator<Workflo
       yield coAgentSkillProblem(error, nodeId);
       continue;
     }
+    if (typeof node.extensions === "function") continue;
     try {
       resolveNodeExtensions(node.extensions, node.projectCwd, nodeId);
     } catch (error) {

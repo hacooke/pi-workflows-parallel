@@ -537,6 +537,23 @@ async function resolveWorkerModel(
 }
 
 /**
+ * Every extension entry this attempt's worker must load itself.
+ *
+ * An `extensions` resolver sees the normal node context, like `prompt`, and runs
+ * once per attempt before the launch intent. Its result is not trusted: the
+ * shape rule, the resolution against this attempt's `projectCwd`, and the
+ * filesystem probe all run again here, so a value a run input chose cannot spawn
+ * a worker on an extension the node never proved usable.
+ */
+async function resolveAuthoredExtensions(
+  node: CoAgentNodeDefinition,
+  context: WorkflowNodeContext,
+): Promise<unknown> {
+  const authored = node.extensions;
+  return typeof authored === "function" ? await authored(context) : authored;
+}
+
+/**
  * Exact `extensions` list for one worker, computed before the launch intent.
  *
  * Order: the workflow bridge, then the environment allowlist, then the node's
@@ -544,13 +561,15 @@ async function resolveWorkerModel(
  * records which worker could not start; a node path failure already carries the
  * node, the authored entry, the resolved path, and the rule it broke.
  */
-function resolveWorkerExtensions(init: {
+async function resolveWorkerExtensions(init: {
   node: CoAgentNodeDefinition;
+  context: WorkflowNodeContext;
   projectCwd: string;
   nodeId: string;
   bridgePath: string;
   env: Readonly<Record<string, string | undefined>>;
-}): string[] {
+}): Promise<string[]> {
+  const nodeExtensions = await resolveAuthoredExtensions(init.node, init.context);
   let environment: string[];
   try {
     environment = resolveCoAgentEnvironmentExtensions(init.env);
@@ -562,7 +581,7 @@ function resolveWorkerExtensions(init: {
   return resolveCoAgentExtensions({
     bridgePath: init.bridgePath,
     environment,
-    node: init.node,
+    nodeExtensions,
     projectCwd: init.projectCwd,
     nodeId: init.nodeId,
   });
@@ -592,8 +611,9 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   // node's own extensions, deduplicated by resolved path. Every fallible part is
   // resolved here, before the launch intent, so a bad path spawns no worker and
   // leaves no `launching` row.
-  const extensions = resolveWorkerExtensions({
+  const extensions = await resolveWorkerExtensions({
     node,
+    context,
     projectCwd,
     nodeId,
     bridgePath,
