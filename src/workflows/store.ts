@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeAttemptTime, closeRunTime } from "../state/attempt-time.js";
 import {
+  coAgentAdoptedInboxKey,
+  coAgentProofIsStale,
+  coAgentRunClaim,
   coAgentTerminalMatchesAttempt,
   isCoAgentAttemptLaunchStatus,
   isCoAgentAttemptReportState,
@@ -257,15 +260,22 @@ export type CoAgentCloseRequest = { attemptId: string; error?: string };
 
 /**
  * Operator adopt request (HCO-95). The caller has already asked the terminal
- * backend and observed a live worker; the store records that exact identity
- * and never contacts a backend itself.
+ * backend and observed a live worker; the store records that exact identity and
+ * never contacts a backend itself. The inbox key is not a caller field: the
+ * store derives it from the observed terminal, or keeps the key the row already
+ * records for this backend id, so a renamed worker keeps the mailbox it drains.
  */
 export type CoAgentOperatorAdoptRequest = {
   attemptId: string;
   backendId: string;
   terminalName: string;
-  inboxKey: string;
   observedAt: string;
+};
+
+/** One operator adoption: the row as stored, and whether this call wrote it. */
+export type CoAgentOperatorAdoptResult = {
+  attempt: CoAgentAttemptRecord;
+  wrote: boolean;
 };
 
 /**
@@ -1442,19 +1452,22 @@ export class WorkflowRunStore {
   /**
    * Operator adopt (HCO-95): bind one proven live worker to one attempt row.
    *
-   * The store is the last authority: it refuses a claimed run, a row that
+   * The store is the last authority: it refuses a live run claim, a row that
    * already accepted a report, a second backend id on the same row, a name that
    * does not carry this attempt's identity, and a worker another attempt already
-   * records. The backend probe happens in the operator client, never here, so a
-   * caller cannot make the server spawn, kill, or message a worker.
+   * records. It derives the inbox key from the observed terminal, or keeps the
+   * key the row already records for this backend id: a worker resolves its inbox
+   * key once, from the name it was spawned under, so a rename must not move the
+   * mailbox the live worker drains. The backend probe happens in the operator
+   * client, never here, so a caller cannot make the server spawn, kill, or
+   * message a worker.
    */
   adoptCoAgentAttemptAsOperator(
     runId: string,
     request: CoAgentOperatorAdoptRequest,
-  ): CoAgentAttemptRecord {
+  ): CoAgentOperatorAdoptResult {
     assertCoAgentText(request.backendId, "co-agent backend id");
     assertCoAgentText(request.terminalName, "co-agent terminal name");
-    assertCoAgentText(request.inboxKey, "co-agent inbox key");
     assertCoAgentText(request.observedAt, "co-agent observation time");
     return this.state.transaction(() => {
       const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
@@ -1493,14 +1506,20 @@ export class WorkflowRunStore {
           `Co-agent attempt ${current.attemptId} already records worker ${current.backendId} (launch status ${current.launchStatus}); it cannot adopt ${request.backendId} as a second identity`,
         );
       }
+      // A confirmed runtime spawn is never relabelled as an operator adoption:
+      // the row already names this worker, so the call is a reported no-op.
       if (
-        current.launchStatus === "adopted" &&
         current.backendId === request.backendId &&
-        current.terminalName === request.terminalName &&
-        current.inboxKey === request.inboxKey
+        (current.launchStatus === "launched" || current.launchStatus === "adopted")
       ) {
-        return current;
+        return { attempt: current, wrote: false };
       }
+      const inboxKey = coAgentAdoptedInboxKey({
+        backendId: request.backendId,
+        terminalName: request.terminalName,
+        recordedBackendId: current.backendId ?? null,
+        recordedInboxKey: current.inboxKey ?? null,
+      });
       this.commitCoAgentTransition({
         runId,
         nodeId: current.nodeId,
@@ -1509,9 +1528,12 @@ export class WorkflowRunStore {
         payload: {
           previousLaunchStatus: current.launchStatus,
           previousBackendId: current.backendId ?? null,
+          previousTerminalName: current.terminalName,
+          previousInboxKey: current.inboxKey ?? null,
+          previousError: current.error ?? null,
           backendId: request.backendId,
           terminalName: request.terminalName,
-          inboxKey: request.inboxKey,
+          inboxKey,
           terminalState: "live",
           observedAt: request.observedAt,
           operator: true,
@@ -1525,17 +1547,10 @@ export class WorkflowRunStore {
                    error = NULL, spawned_at = COALESCE(spawned_at, ?), updated_at = ?
                WHERE attempt_id = ?`,
             )
-            .run(
-              request.backendId,
-              request.terminalName,
-              request.inboxKey,
-              now,
-              now,
-              request.attemptId,
-            );
+            .run(request.backendId, request.terminalName, inboxKey, now, now, request.attemptId);
         },
       });
-      return this.requireCoAgentAttempt(request.attemptId);
+      return { attempt: this.requireCoAgentAttempt(request.attemptId), wrote: true };
     });
   }
 
@@ -1544,7 +1559,10 @@ export class WorkflowRunStore {
    * the node creates a fresh attempt. The write is one `closed` row plus a
    * `co_agent_operator_retried` event carrying the operator's transport proof.
    * A live, unknown, or confirmed worker is refused by the caller's rule and
-   * re-checked here against the recorded identity.
+   * re-checked here against the recorded identity, and a proof observed before
+   * the row's last transition is refused so a replayed probe cannot settle it.
+   * The row's previous error stays in the event even when the operator supplies
+   * their own reason, exactly like an operator close.
    */
   retryCoAgentAttemptAsOperator(
     runId: string,
@@ -1564,6 +1582,14 @@ export class WorkflowRunStore {
           `Co-agent attempt ${current.attemptId} records a confirmed worker (launch status ${current.launchStatus}); inspect or close that worker first`,
         );
       }
+      if (coAgentProofIsStale(request.workerProof.observedAt, current.updatedAt)) {
+        throw new Error(
+          `Co-agent attempt ${current.attemptId} cannot be settled by a worker proof observed at ` +
+            `${request.workerProof.observedAt}: the row was last recorded at ${new Date(current.updatedAt).toISOString()}, ` +
+            `so that proof is stale or replayed; collect the evidence again`,
+        );
+      }
+      const error = request.error ?? current.error ?? null;
       this.commitCoAgentTransition({
         runId: current.runId,
         nodeId: current.nodeId,
@@ -1571,7 +1597,8 @@ export class WorkflowRunStore {
         type: "co_agent_operator_retried",
         payload: {
           launchStatus: current.launchStatus,
-          error: request.error ?? null,
+          error,
+          previousError: current.error ?? null,
           backendId: current.backendId ?? null,
           workerProof: request.workerProof,
           operator: true,
@@ -1584,7 +1611,7 @@ export class WorkflowRunStore {
                SET launch_status = 'closed', error = ?, updated_at = ?
                WHERE attempt_id = ? AND launch_status <> 'closed'`,
             )
-            .run(request.error ?? current.error ?? null, now, request.attemptId);
+            .run(error, now, request.attemptId);
         },
       });
       return this.requireCoAgentAttempt(request.attemptId);
@@ -3605,16 +3632,25 @@ export class WorkflowRunStore {
    * Operator authority: a run may be changed without its claim only while no
    * runner owns it. A live owner is a refusal, never an override, so the
    * operator surface cannot race a runner that is still writing attempt rows.
+   * An expired lease is not a live claim, because claim acquisition tolerates
+   * one and a crashed runner leaves its owner id behind.
    */
   private assertUnclaimedRun(run: RunRow): void {
     const lease = this.state.connection
-      .prepare("SELECT owner_id AS ownerId FROM leases WHERE resource_id = ?")
+      .prepare(
+        "SELECT owner_id AS ownerId, expires_at AS expiresAt FROM leases WHERE resource_id = ?",
+      )
       .get(run.resourceId);
     /* istanbul ignore if -- exact schema and internal query shape */
     if (!isRecord(lease)) throw new Error("Workflow run lease is missing");
-    if (typeof lease.ownerId === "string" && lease.ownerId.length > 0) {
+    const claim = coAgentRunClaim(lease);
+    if (claim !== null) {
+      const expiry =
+        claim.expiresAt === null
+          ? "whose lease records no expiry"
+          : `until ${new Date(claim.expiresAt).toISOString()}`;
       throw new Error(
-        `Workflow run ${run.runId} is still claimed by ${lease.ownerId}; the operator close never overrides a run claim`,
+        `Workflow run ${run.runId} is still claimed by ${claim.ownerId} ${expiry}; the operator surface never overrides a run claim while that lease is live`,
       );
     }
   }

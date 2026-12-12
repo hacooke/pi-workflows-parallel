@@ -114,6 +114,104 @@ export function coAgentTerminalMatchesAttempt(
   return terminalName.toLowerCase().includes(coAgentAttemptHash(row));
 }
 
+/** Prefix `pi-co-agent` gives every managed worker terminal name. */
+export const CO_AGENT_TERMINAL_NAME_PREFIX = "co-agent-";
+
+/**
+ * Inbox key a backend terminal reports under, from its address and its current
+ * name. `pi-co-agent` owns this rule (a prefixed name is its own key, any other
+ * terminal is `inbox-<address>`, and the key is sanitized), and a parity test
+ * pins this copy to `coAgentInboxKeyOf`, so the server can derive the key it
+ * records without opening the transport state root or trusting a caller.
+ */
+export function coAgentInboxKeyFromTerminal(input: {
+  backendId: string;
+  terminalName?: string | undefined;
+}): string {
+  const name = input.terminalName ?? "";
+  const raw = name.startsWith(CO_AGENT_TERMINAL_NAME_PREFIX) ? name : `inbox-${input.backendId}`;
+  const sanitized = raw.replace(/[^a-zA-Z0-9._-]/g, "-");
+  /* istanbul ignore if -- the `inbox-` prefix or the counted prefix makes an empty, `.` or `..` key impossible */
+  if (sanitized.length === 0 || sanitized === "." || sanitized === "..") {
+    throw new Error(`Invalid co-agent inbox key: ${JSON.stringify(raw)}`);
+  }
+  return sanitized;
+}
+
+/**
+ * Inbox key one attempt row records for the worker an operator adopts.
+ *
+ * A row that already records this backend id keeps its recorded key. A worker
+ * resolves its inbox key once, from the name it was spawned under, so a worker
+ * renamed afterwards still drains the mailbox recorded for it; runtime recovery
+ * prefers the recorded key for the same reason. Only a row with no key for this
+ * worker derives one from the observed terminal name.
+ */
+export function coAgentAdoptedInboxKey(input: {
+  backendId: string;
+  terminalName?: string | undefined;
+  recordedBackendId?: string | null | undefined;
+  recordedInboxKey?: string | null | undefined;
+}): string {
+  const recordedInboxKey = input.recordedInboxKey;
+  if (
+    input.recordedBackendId !== undefined &&
+    input.recordedBackendId !== null &&
+    input.recordedBackendId === input.backendId &&
+    recordedInboxKey !== undefined &&
+    recordedInboxKey !== null &&
+    recordedInboxKey.length > 0
+  ) {
+    return recordedInboxKey;
+  }
+  return coAgentInboxKeyFromTerminal(input);
+}
+
+/** The runner that still holds one run's lease, as the operator rules read it. */
+export type CoAgentRunClaim = { ownerId: string; expiresAt: number | null };
+
+/**
+ * The live lease owner of a run, or `null` while nothing holds it.
+ *
+ * Claim acquisition already tolerates an expired lease: a runner may take a run
+ * whose recorded owner stopped heartbeating. The operator surface reads the
+ * same condition through this one predicate, because a runner that crashes
+ * mid-node leaves `owner_id` set with an expired `expires_at` and only a clean
+ * release clears the columns. An owner recorded without an expiry is still a
+ * claim: nothing proves that runner gone. The store re-applies this before it
+ * writes, so an expired lease can never be mistaken for a live one in either
+ * layer.
+ */
+export function coAgentRunClaim(
+  lease: { ownerId?: unknown; expiresAt?: unknown },
+  now: number = Date.now(),
+): CoAgentRunClaim | null {
+  if (typeof lease.ownerId !== "string" || lease.ownerId.length === 0) return null;
+  if (typeof lease.expiresAt !== "number" || !Number.isFinite(lease.expiresAt)) {
+    return { ownerId: lease.ownerId, expiresAt: null };
+  }
+  if (lease.expiresAt <= now) return null;
+  return { ownerId: lease.ownerId, expiresAt: lease.expiresAt };
+}
+
+/**
+ * True when a worker proof was observed before the attempt row's last recorded
+ * transition, so it describes an older state than the row it would settle. A
+ * replayed probe or a saved shell-history command must never authorise a write.
+ */
+export function coAgentProofIsStale(observedAt: string, rowUpdatedAt: number): boolean {
+  const observed = Date.parse(observedAt);
+  if (!Number.isFinite(observed)) return true;
+  return observed < rowUpdatedAt;
+}
+
+/** One refusal phrase naming the live owner and when its lease ends. */
+function describeClaim(claim: CoAgentRunClaim): string {
+  return claim.expiresAt === null
+    ? `is still claimed by ${claim.ownerId}, whose lease records no expiry`
+    : `is still claimed by ${claim.ownerId} until ${new Date(claim.expiresAt).toISOString()}`;
+}
+
 /**
  * Both transport scopes the operator recovery evidence must consult. A spawn
  * record is written after the terminal exists, so the child scope alone can be
@@ -362,6 +460,12 @@ export type CoAgentRetryReceipt = {
   /** The row was already closed, so this call wrote nothing. */
   alreadySettled: boolean;
   reason: string | null;
+  /**
+   * The failure the row recorded before the retry. A retry settles a dead row,
+   * so the diagnostic that blocked the node stays readable even when the
+   * operator supplied their own reason.
+   */
+  previousError: string | null;
   terminalName: string;
   backendId: string | null;
   orchestratorKey: string;
@@ -383,13 +487,17 @@ export type CoAgentRetryOutput = {
  * Allowed: a `launching`, `ambiguous`, or `closed` row whose stored report is
  * absent and whose named terminal is live and carries this attempt's identity.
  * The operator is choosing the worker the runtime could not disambiguate, so
- * the row records that exact backend id and becomes `adopted`.
+ * the row records that exact backend id and becomes `adopted`. A `launched` or
+ * `adopted` row that already records the observed backend id is a reported
+ * no-op: it keeps its launch status, because a confirmed runtime spawn is never
+ * relabelled as an operator adoption.
  *
- * Refused: a claimed run, a terminal that is not live, a name that does not
+ * Refused: a live run claim, a terminal that is not live, a name that does not
  * match the stored name or attempt hash, an attempt that already holds an
- * accepted report, a different worker than one already bound to the row, and a
- * backend id already recorded by another attempt. Every refusal names the
- * conflict; none adopts blindly and none kills or duplicates a worker.
+ * accepted report, a confirmed worker other than the observed one, a different
+ * worker than one already bound to the row, and a backend id already recorded by
+ * another attempt. Every refusal names the conflict; none adopts blindly and
+ * none kills or duplicates a worker.
  */
 export function coAgentAdoptRefusal(input: {
   runId: string;
@@ -402,14 +510,14 @@ export function coAgentAdoptRefusal(input: {
   observedBackendId: string;
   observedTerminalName: string;
   observedState: string;
-  claimedBy?: string | null;
+  claim?: CoAgentRunClaim | null;
   otherAttemptId?: string | null;
 }): string | null {
   const identity = `Co-agent attempt ${input.attemptId} on run ${input.runId} node ${input.nodeId}`;
-  if (input.claimedBy !== undefined && input.claimedBy !== null) {
+  if (input.claim !== undefined && input.claim !== null) {
     return (
-      `${identity} is still claimed by ${input.claimedBy}; the operator adopt never overrides a run claim. ` +
-      `Stop that runner before adopting, or let its own recovery adopt the worker.`
+      `${identity} ${describeClaim(input.claim)}; the operator adopt never overrides a live run claim. ` +
+      `Stop that runner, or wait until its lease expires, then repeat the command.`
     );
   }
   if (input.observedState !== "live") {
@@ -450,7 +558,21 @@ export function coAgentAdoptRefusal(input: {
     input.storedBackendId === undefined || input.storedBackendId === null
       ? null
       : input.storedBackendId;
-  if (storedBackendId !== null && storedBackendId !== input.observedBackendId) {
+  const sameRecordedWorker =
+    storedBackendId !== null && storedBackendId === input.observedBackendId;
+  if (
+    (input.launchStatus === "launched" || input.launchStatus === "adopted") &&
+    !sameRecordedWorker
+  ) {
+    return (
+      `${identity} already records a confirmed worker as launch status ${input.launchStatus} ` +
+      `(backend ${storedBackendId ?? "unknown"}), so it cannot adopt backend ${input.observedBackendId}. ` +
+      `Adopt binds only a launching, ambiguous, or closed row that records no live worker; ` +
+      `one attempt owns one worker, so nothing was written. Inspect the recorded worker instead, ` +
+      `or close it in its terminal backend and close the row first.`
+    );
+  }
+  if (storedBackendId !== null && !sameRecordedWorker) {
     return (
       `${identity} already records backend ${storedBackendId} as launch status ` +
       `${input.launchStatus}. It cannot adopt backend ${input.observedBackendId}: one attempt owns one worker, ` +
@@ -483,14 +605,26 @@ export function coAgentRetryRefusal(input: {
   attemptId: string;
   launchStatus: CoAgentAttemptLaunchStatus;
   hasReport: boolean;
-  claimedBy?: string | null;
+  /** The row's last recorded transition; a proof observed before it is stale. */
+  updatedAt?: number;
+  claim?: CoAgentRunClaim | null;
   proof: CoAgentWorkerProof;
 }): string | null {
   const identity = `Co-agent attempt ${input.attemptId} on run ${input.runId} node ${input.nodeId}`;
-  if (input.claimedBy !== undefined && input.claimedBy !== null) {
+  if (input.claim !== undefined && input.claim !== null) {
     return (
-      `${identity} is still claimed by ${input.claimedBy}; the operator retry never overrides a run claim. ` +
-      `Stop that runner before retrying.`
+      `${identity} ${describeClaim(input.claim)}; the operator retry never overrides a live run claim. ` +
+      `Stop that runner, or wait until its lease expires, then repeat the command.`
+    );
+  }
+  if (
+    input.updatedAt !== undefined &&
+    coAgentProofIsStale(input.proof.observedAt, input.updatedAt)
+  ) {
+    return (
+      `${identity} cannot retry: the worker proof was observed at ${input.proof.observedAt}, before this row was ` +
+      `last recorded at ${new Date(input.updatedAt).toISOString()}. A proof older than the row is replayed or stale ` +
+      `and does not describe the state it would settle; collect the evidence again. Nothing was written.`
     );
   }
   if (input.hasReport && input.launchStatus !== "closed") {
@@ -763,6 +897,7 @@ export function isCoAgentRetryReceipt(
     isCoAgentAttemptLaunchStatus(value.previousLaunchStatus) &&
     typeof value.alreadySettled === "boolean" &&
     (value.reason === null || typeof value.reason === "string") &&
+    (value.previousError === null || typeof value.previousError === "string") &&
     typeof value.terminalName === "string" &&
     (value.backendId === null || typeof value.backendId === "string") &&
     typeof value.orchestratorKey === "string" &&

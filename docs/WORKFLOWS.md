@@ -695,9 +695,11 @@ worker with `pi-workflows co-agent adopt <runId> <nodeId> <attemptId> --backend
 <terminal> --yes`, or settle a proved-dead attempt with
 `pi-workflows co-agent retry <runId> <nodeId> <attemptId> --yes`. Every write
 changes only the durable row; adopt requires a live terminal whose name carries
-the attempt identity, and retry requires both transport scopes to prove that no
-worker is live or unknown. Neither command spawns, kills, or interrupts a
-worker, and both refuse a claimed run. The next resume creates a fresh attempt
+the attempt identity and no second live terminal matching the same attempt, and
+retry requires both transport scopes to prove that no worker is live or unknown
+plus a proof observed after the row's last transition. Neither command spawns,
+kills, or interrupts a worker, and both refuse a live run claim (an expired lease
+is not one). The next resume creates a fresh attempt
 after a retry, and a close or retry purges the finished run's participant inbox
 in the operator client when no open row is left. There is still no remote worker
 target and no exit-based completion. See

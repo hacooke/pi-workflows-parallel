@@ -120,6 +120,7 @@ export function renderCoAgentRetryReceipt(output: CoAgentRetryOutput): string {
       `purgeUnblocked=${yesNo(receipt.purgeUnblocked)}`,
   ];
   if (receipt.reason !== null) lines.push(`reason=${oneLine(receipt.reason)}`);
+  if (receipt.previousError !== null) lines.push(`previousError=${oneLine(receipt.previousError)}`);
   lines.push(
     `worker: terminal=${receipt.terminalName} backend=${receipt.backendId ?? "unknown"}`,
     `proof: ${describeWorkerProof(receipt.workerProof)}`,

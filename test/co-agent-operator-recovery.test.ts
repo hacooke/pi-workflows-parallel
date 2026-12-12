@@ -3,9 +3,13 @@ import {
   CO_AGENT_ADOPT_RECEIPT_SCHEMA,
   CO_AGENT_RETRY_RECEIPT_SCHEMA,
   coAgentAdoptRefusal,
+  coAgentAdoptedInboxKey,
   coAgentAttemptHash,
   coAgentAttemptToken,
+  coAgentInboxKeyFromTerminal,
+  coAgentProofIsStale,
   coAgentRetryRefusal,
+  coAgentRunClaim,
   coAgentTerminalMatchesAttempt,
   isCoAgentAdoptReceipt,
   isCoAgentRetryReceipt,
@@ -93,9 +97,12 @@ describe("co-agent operator adopt rule", () => {
   });
 
   it("refuses a claimed run, a non-live terminal, and a foreign terminal", () => {
-    expect(coAgentAdoptRefusal({ ...base, claimedBy: "runner-1" })).toContain(
-      "never overrides a run claim",
-    );
+    expect(
+      coAgentAdoptRefusal({
+        ...base,
+        claim: { ownerId: "runner-1", expiresAt: Date.now() + 60_000 },
+      }),
+    ).toContain("never overrides a live run claim");
     expect(coAgentAdoptRefusal({ ...base, observedState: "finished" })).toContain("not live");
     expect(coAgentAdoptRefusal({ ...base, observedTerminalName: "co-agent-other" })).toContain(
       "does not match the stored terminal",
@@ -112,7 +119,7 @@ describe("co-agent operator adopt rule", () => {
         launchStatus: "adopted",
         storedBackendId: "backend-2",
       }),
-    ).toContain("one attempt owns one worker");
+    ).toContain("already records a confirmed worker");
     expect(
       coAgentAdoptRefusal({
         ...base,
@@ -163,9 +170,12 @@ describe("co-agent operator retry rule", () => {
   });
 
   it("refuses a claimed run, a report, and a confirmed worker", () => {
-    expect(coAgentRetryRefusal({ ...base, claimedBy: "runner-1" })).toContain(
-      "never overrides a run claim",
-    );
+    expect(
+      coAgentRetryRefusal({
+        ...base,
+        claim: { ownerId: "runner-1", expiresAt: Date.now() + 60_000 },
+      }),
+    ).toContain("never overrides a live run claim");
     expect(coAgentRetryRefusal({ ...base, hasReport: true })).toContain(
       "already holds an accepted report",
     );
@@ -207,6 +217,157 @@ describe("co-agent operator retry rule", () => {
   });
 });
 
+describe("co-agent operator claim rule", () => {
+  const now = 1_700_000_000_000;
+  const adoptBase = {
+    runId: "run-1",
+    nodeId: "fixer",
+    attemptId: "attempt-1",
+    launchStatus: "ambiguous" as const,
+    storedTerminalName: terminalName,
+    storedBackendId: null,
+    hasReport: false,
+    observedBackendId: "backend-1",
+    observedTerminalName: terminalName,
+    observedState: "live",
+  };
+  const retryBase = {
+    runId: "run-1",
+    nodeId: "fixer",
+    attemptId: "attempt-1",
+    launchStatus: "ambiguous" as const,
+    hasReport: false,
+    proof: proof(),
+  };
+
+  it("reads a live lease as a claim and an expired one as unclaimed", () => {
+    expect(coAgentRunClaim({ ownerId: "runner-1", expiresAt: now + 1 }, now)).toEqual({
+      ownerId: "runner-1",
+      expiresAt: now + 1,
+    });
+    // A crashed runner leaves its owner id behind with an expired lease. Claim
+    // acquisition tolerates that state, so the operator rule must too, or the
+    // crash case is the one case adopt and retry can never repair.
+    expect(coAgentRunClaim({ ownerId: "dead-runner", expiresAt: now }, now)).toBeNull();
+    expect(coAgentRunClaim({ ownerId: "dead-runner", expiresAt: now - 1 }, now)).toBeNull();
+    expect(coAgentRunClaim({ ownerId: null, expiresAt: now + 1 }, now)).toBeNull();
+    expect(coAgentRunClaim({ ownerId: "", expiresAt: now + 1 }, now)).toBeNull();
+    // An owner without an expiry is still a claim: nothing proves it gone.
+    expect(coAgentRunClaim({ ownerId: "runner-1", expiresAt: null }, now)).toEqual({
+      ownerId: "runner-1",
+      expiresAt: null,
+    });
+    expect(coAgentRunClaim({ ownerId: "runner-1" }, now)).toEqual({
+      ownerId: "runner-1",
+      expiresAt: null,
+    });
+    expect(coAgentRunClaim({ ownerId: 7, expiresAt: "soon" }, now)).toBeNull();
+    expect(coAgentRunClaim({ ownerId: "runner-1", expiresAt: "soon" }, now)).toEqual({
+      ownerId: "runner-1",
+      expiresAt: null,
+    });
+  });
+
+  it("names the lease expiry and the actionable next step in both refusals", () => {
+    const claim = { ownerId: "runner-1", expiresAt: now + 60_000 };
+    for (const refusal of [
+      coAgentAdoptRefusal({ ...adoptBase, claim }),
+      coAgentRetryRefusal({ ...retryBase, claim }),
+    ]) {
+      expect(refusal).toContain("is still claimed by runner-1 until 2023-11-14T22:14:20.000Z");
+      expect(refusal).toContain("wait until its lease expires");
+      expect(refusal).toContain("never overrides a live run claim");
+    }
+    expect(
+      coAgentAdoptRefusal({ ...adoptBase, claim: { ownerId: "runner-1", expiresAt: null } }),
+    ).toContain("whose lease records no expiry");
+  });
+});
+
+describe("co-agent worker proof staleness", () => {
+  const retryBase = {
+    runId: "run-1",
+    nodeId: "fixer",
+    attemptId: "attempt-1",
+    launchStatus: "ambiguous" as const,
+    hasReport: false,
+    proof: proof(),
+  };
+
+  it("refuses a proof observed before the row's last transition", () => {
+    const updatedAt = Date.parse("2026-12-12T12:00:00.000Z");
+    expect(coAgentProofIsStale("2026-12-12T11:59:59.999Z", updatedAt)).toBe(true);
+    expect(coAgentProofIsStale("2026-12-12T12:00:00.000Z", updatedAt)).toBe(false);
+    expect(coAgentProofIsStale("2026-12-12T12:00:01.000Z", updatedAt)).toBe(false);
+    expect(coAgentProofIsStale("not-a-time", updatedAt)).toBe(true);
+
+    const refusal = coAgentRetryRefusal({
+      ...retryBase,
+      updatedAt,
+      proof: proof({ observedAt: "2026-12-12T11:00:00.000Z" }),
+    });
+    expect(refusal).toContain("replayed or stale");
+    expect(refusal).toContain("2026-12-12T12:00:00.000Z");
+    expect(
+      coAgentRetryRefusal({
+        ...retryBase,
+        updatedAt,
+        proof: proof({ observedAt: "2026-12-12T12:00:05.000Z" }),
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("co-agent adopted inbox key", () => {
+  it("derives the key a backend terminal reports under", () => {
+    expect(coAgentInboxKeyFromTerminal({ backendId: "term-1" })).toBe("inbox-term-1");
+    expect(coAgentInboxKeyFromTerminal({ backendId: "term-1", terminalName: "shell" })).toBe(
+      "inbox-term-1",
+    );
+    expect(
+      coAgentInboxKeyFromTerminal({ backendId: "term-1", terminalName: "co-agent-abc-fixer" }),
+    ).toBe("co-agent-abc-fixer");
+    expect(coAgentInboxKeyFromTerminal({ backendId: "a/b", terminalName: "co-agent-1 2" })).toBe(
+      "co-agent-1-2",
+    );
+    expect(coAgentInboxKeyFromTerminal({ backendId: "terminal with spaces" })).toBe(
+      "inbox-terminal-with-spaces",
+    );
+  });
+
+  it("keeps the recorded key of a renamed worker and derives one only when absent", () => {
+    // A worker resolves its inbox key once, from its spawn name, so the row's
+    // recorded key is the mailbox it drains even after it is renamed.
+    expect(
+      coAgentAdoptedInboxKey({
+        backendId: "backend-1",
+        terminalName: "co-agent-renamed-fixer",
+        recordedBackendId: "backend-1",
+        recordedInboxKey: "co-agent-spawned-fixer",
+      }),
+    ).toBe("co-agent-spawned-fixer");
+    expect(
+      coAgentAdoptedInboxKey({
+        backendId: "backend-1",
+        terminalName: "co-agent-renamed-fixer",
+        recordedBackendId: "backend-2",
+        recordedInboxKey: "co-agent-spawned-fixer",
+      }),
+    ).toBe("co-agent-renamed-fixer");
+    expect(
+      coAgentAdoptedInboxKey({
+        backendId: "backend-1",
+        terminalName: "co-agent-renamed-fixer",
+        recordedBackendId: "backend-1",
+        recordedInboxKey: null,
+      }),
+    ).toBe("co-agent-renamed-fixer");
+    expect(coAgentAdoptedInboxKey({ backendId: "backend-1", recordedInboxKey: "co-agent-x" })).toBe(
+      "inbox-backend-1",
+    );
+  });
+});
+
 describe("co-agent operator recovery receipts", () => {
   const adopt = {
     schema: CO_AGENT_ADOPT_RECEIPT_SCHEMA,
@@ -235,6 +396,7 @@ describe("co-agent operator recovery receipts", () => {
     previousLaunchStatus: "ambiguous" as const,
     alreadySettled: false,
     reason: "retried by operator",
+    previousError: null,
     terminalName,
     backendId: null,
     orchestratorKey: "pi-workflows-run-run-1",
@@ -253,6 +415,7 @@ describe("co-agent operator recovery receipts", () => {
     expect(isCoAgentRetryReceipt({ ...retry, workerProof: { checkedScopes: ["children"] } })).toBe(
       false,
     );
+    expect(isCoAgentRetryReceipt({ ...retry, previousError: 7 })).toBe(false);
     expect(isCoAgentWorkerProof(proof())).toBe(true);
   });
 });

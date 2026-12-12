@@ -99,6 +99,21 @@ describe("pi-workflows co-agent command arguments", () => {
     expect(() => parseCliArgs(["view", "run-1", "--yes"])).toThrow(/only for co-agent/);
     expect(() => parseCliArgs(["co-agent", "list", "run-1", "run-2"])).toThrow(/one run id/);
     expect(() => parseCliArgs(["co-agent", "list", "--reason", "why"])).toThrow(/--reason/);
+    // A silently dropped flag is worse than a refusal: adopt writes no reason,
+    // so the operator is told instead of losing the text they typed.
+    expect(() =>
+      parseCliArgs([
+        "co-agent",
+        "adopt",
+        "run-1",
+        "fixer",
+        "attempt-1",
+        "--backend",
+        "terminal-1",
+        "--reason",
+        "why",
+      ]),
+    ).toThrow("co-agent adopt does not accept --reason");
     expect(() => parseCliArgs(["co-agent", "close", "run-1"])).toThrow(/<runId> <nodeId>/);
     expect(() => parseCliArgs(["co-agent", "close", "run-1", "fixer", "a", "b"])).toThrow(
       /<runId> <nodeId>/,

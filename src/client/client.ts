@@ -257,8 +257,10 @@ export class WorkflowClient {
   /**
    * Operator adopt (HCO-95): bind the live terminal the operator observed to the
    * named attempt. The server writes only the durable row and refuses identity,
-   * claim, report, or cross-attempt conflicts. The request is durable and
-   * idempotent, so a retry reports the same adoption.
+   * claim, report, or cross-attempt conflicts. The inbox key is the server's
+   * derivation, not a client field: it keeps the key the row already records for
+   * this backend id, so a renamed worker keeps the mailbox it drains. The request
+   * is durable and idempotent, so a retry reports the same adoption.
    */
   async adoptCoAgentAttempt(options: {
     runId: string;
@@ -266,7 +268,6 @@ export class WorkflowClient {
     attemptId: string;
     backendId: string;
     terminalName: string;
-    inboxKey: string;
     observedAt: string;
     idempotencyKey?: string;
   }): Promise<CoAgentAdoptReceipt> {
@@ -279,7 +280,6 @@ export class WorkflowClient {
         attemptId: options.attemptId,
         backendId: options.backendId,
         terminalName: options.terminalName,
-        inboxKey: options.inboxKey,
         observedState: "live",
         observedAt: options.observedAt,
       },

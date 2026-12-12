@@ -345,6 +345,9 @@ function parseCoAgentArgs(
   if (action === "retry" && shared.backendId !== undefined) {
     throw new Error("co-agent retry does not accept --backend; it proves the worker set itself");
   }
+  if (action === "adopt" && shared.reason !== undefined) {
+    throw new Error("co-agent adopt does not accept --reason");
+  }
   return {
     command: "co-agent",
     coAgentAction: action,
@@ -352,7 +355,7 @@ function parseCoAgentArgs(
     nodeId: positionals[2] as string,
     attemptId: positionals[3] as string,
     ...(shared.backendId === undefined ? {} : { backendId: shared.backendId }),
-    ...(shared.reason === undefined || action === "adopt" ? {} : { reason: shared.reason }),
+    ...(shared.reason === undefined ? {} : { reason: shared.reason }),
     confirmed: shared.confirmed,
     once: shared.once,
     json: shared.json,
@@ -701,7 +704,6 @@ async function runCoAgentAdopt(
     attemptId: row.attemptId,
     backendId: observation.backendId,
     terminalName: observation.terminalName,
-    inboxKey: observation.inboxKey,
     observedAt: observation.observedAt,
   });
   process.stdout.write(
@@ -725,6 +727,7 @@ async function runCoAgentRetry(
     attemptId: row.attemptId,
     launchStatus: attempt.launchStatus,
     hasReport: attempt.reportState !== null,
+    updatedAt: Date.parse(attempt.updatedAt),
     proof: workerProof,
   });
   if (refusal !== null) throw new Error(refusal);

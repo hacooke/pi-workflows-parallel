@@ -672,15 +672,33 @@ terminal backend.
 `adopt` binds the live terminal the operator named to the exact attempt. The
 operator client asks the backend for that backend id and refuses unless the
 terminal reports `live` and its name is the stored spawn name or carries the
-attempt hash. The server re-applies the same identity rule and additionally
-refuses a claimed run, an attempt that already holds an accepted report, a
-different worker on an attempt that already records one, and a backend id that
-another attempt already records. The row becomes `adopted` with the observed
-backend id, terminal name, and child inbox key, and one
-`co_agent_operator_adopted` run event records the previous status, observation
-time, and `operator: true`. Repeating the same adopt reports `alreadyAdopted`
-and writes nothing. The receipt schema is
-`pi-workflows.co-agent-adopt-receipt.v1`.
+attempt hash. It then reads both listing scopes and refuses while a second live
+terminal matches the same attempt hash, because binding one of several live
+workers would leave an unmanaged duplicate; a duplicate the backend reports as
+`finished` or `killed` is not a second live worker.
+
+The server re-applies the same identity rule and additionally refuses a live run
+claim, an attempt that already holds an accepted report, a different worker on
+an attempt that already records one, and a backend id that another attempt
+already records. Adopt binds a `launching`, `ambiguous`, or `closed` row. A
+`launched` or `adopted` row that already records the observed backend id is a
+reported no-op: it reports `alreadyAdopted`, keeps its launch status, and writes
+nothing, so a confirmed runtime spawn is never relabelled as an operator
+adoption. A `launched` or `adopted` row that records a _different_ worker is
+refused instead.
+
+The row becomes `adopted` with the observed backend id, terminal name, and child
+inbox key, and one `co_agent_operator_adopted` run event records the previous
+launch status, backend id, terminal name, inbox key, and error together with the
+new identity, the observation time, and `operator: true`. The inbox key is not a
+client field: the server keeps the key the row already records for this backend
+id, and derives one from the observed terminal only when the row has none. A
+worker resolves its inbox key once, from the name it was spawned under, so a
+worker renamed afterwards still drains the recorded mailbox; runtime recovery
+prefers the recorded key for the same reason. Repeating the same adopt reports
+`alreadyAdopted` and writes nothing. The receipt schema is
+`pi-workflows.co-agent-adopt-receipt.v1`, and it names the inbox key the row now
+records.
 
 `retry` settles a proved-dead attempt so the next resume creates a fresh node
 attempt and a fresh deterministic worker name. It is allowed only for a
@@ -689,17 +707,27 @@ report. The operator client checks both transport scopes (`children` and
 `co-agents`) and sends every terminal that matches the attempt identity. The
 server refuses unless both scopes are present and every candidate is provably
 gone (`finished` or `killed`); a live, unknown, or unreadable worker refuses
-instead. The row becomes `closed` with a reason that names the evidence, and
-one `co_agent_operator_retried` run event stores the complete worker proof and
-`operator: true`. Repeating a retry on a closed row reports `alreadySettled` and
-writes nothing. The receipt schema is
+instead, and so does a proof observed _before_ the row's last recorded
+transition, because a replayed probe does not describe the state it would
+settle.
+
+The row becomes `closed` with a reason that names the evidence. The default
+reason mirrors `close`: `retried by operator; earlier error: <row error>; no live
+worker proved (...)`, so the diagnostic that blocked the node survives the
+retry. An explicit `--reason` replaces the row text, and the receipt and the
+`co_agent_operator_retried` run event still carry `previousError` alongside the
+complete worker proof and `operator: true`. Repeating a retry on a closed row
+reports `alreadySettled` and writes nothing. The receipt schema is
 `pi-workflows.co-agent-retry-receipt.v1`.
 
 `adopt` and `retry` both require `--yes`. Without it the command prints the run,
-node, attempt, stored terminal, recorded backend, and requested backend, then
-refuses without contacting the backend or the server. `--json` prints the
-receipt exactly as the server returned it. A retry's `--json` output is one
+node, attempt, stored terminal, recorded backend, and requested backend from one
+read-only `coAgent.list`, then refuses without contacting the terminal backend or
+asking the server to write. `--json` prints the receipt exactly as the server
+returned it. A retry's `--json` output is one
 `pi-workflows.co-agent-retry-output.v1` object: `{ schema, receipt, purge }`.
+`adopt` accepts no `--reason`: an adoption records no failure of its own, and
+the flag is refused instead of being dropped. `retry` accepts `--reason`.
 
 A close or retry also removes the run's participant inbox when its receipt says
 nothing blocks it any more — the run is terminal and no open row is left. The
@@ -722,9 +750,12 @@ never runs while another attempt could still report.
 
 ### Exact safety limits
 
-- An operator write is refused while any runner owns the run claim. The store
-  checks the lease owner, so the operator path never overrides a claim and
-  cannot race a runner that is still writing attempt rows.
+- An operator write is refused while a runner holds a _live_ run claim. One
+  shared predicate decides that in the server rule and in the store
+  transaction, and it reads the lease the way claim acquisition does: an owner
+  whose `expires_at` has passed is not a claim, so the crash case adopt and
+  retry exist for stays repairable. A lease with an owner and no expiry is still
+  a claim. The refusal names the owner, the expiry, and the next step.
 - A close is refused while the run is not terminal and the row carries a worker
   (`launching`, `launched`, or `adopted`). Only `launched` and `adopted` record a
   confirmed worker; `launching` is a launch intent or a crashed spawn. Any of
@@ -738,11 +769,13 @@ never runs while another attempt could still report.
 - Closing an already closed row reports `alreadyClosed` and writes nothing. It is
   a reported no-op, never a silent one.
 - Adopt requires a live terminal whose name matches the stored name or the
-  attempt hash. A finished, killed, unknown, or foreign terminal refuses, and a
-  backend id already recorded by another attempt refuses as cross-attempt
-  adoption. The command never spawns, kills, or messages a worker.
-- Retry requires complete proof from both transport scopes and every candidate
-  provably gone. A live, unknown, or partially read worker refuses. Retry
+  attempt hash, and no second live terminal matching the same attempt. A
+  finished, killed, unknown, or foreign terminal refuses, and a backend id
+  already recorded by another attempt refuses as cross-attempt adoption. The
+  command never spawns, kills, or messages a worker.
+- Retry requires complete proof from both transport scopes, every candidate
+  provably gone, and a proof observed at or after the row's last recorded
+  transition. A live, unknown, partially read, or stale worker refuses. Retry
   settles the row only; it never spawns a replacement, kills a worker, or
   duplicates an attempt. The next resume creates the fresh attempt.
 - The close, adopt, and retry writes change only the durable row and its run

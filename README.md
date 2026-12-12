@@ -384,10 +384,13 @@ pi-workflows co-agent retry <runId> <nodeId> <attemptId> --yes
 Every command writes only the durable attempt row: none kills, interrupts, or
 spawns a worker, and each refuses a claimed run. `close` settles one row.
 `adopt` binds a live terminal whose name carries the attempt identity to that
-exact attempt, and refuses a finished or foreign terminal, a second worker on
-the same attempt, or a backend another attempt records. `retry` settles a
-proved-dead attempt after both transport scopes prove that no matching worker is
-live or unknown; the next resume creates a fresh attempt. Once the last open row
+exact attempt, and refuses a finished or foreign terminal, a second live
+terminal matching the same attempt, a second worker on the same attempt, or a
+backend another attempt records. It keeps the inbox key the row already records
+for that backend id, so a renamed worker keeps the mailbox it drains. `retry`
+settles a proved-dead attempt after both transport scopes prove that no matching
+worker is live or unknown, and keeps the row's earlier error in the settling
+reason; the next resume creates a fresh attempt. Once the last open row
 of a finished run is settled, `close` and `retry` also purge that run's
 participant inbox through the co-agent API, and print `purged`, `skipped`, or
 `failed` with the reason. The workflow server never opens the transport state

@@ -263,6 +263,62 @@ describe("co-agent operator store surface", () => {
   });
 });
 
+describe("co-agent operator claim rule in the store", () => {
+  it("treats an expired but unreleased lease as unclaimed", async () => {
+    const { store, runId, attemptId } = await claimedRun("co-agent-operator-expired-claim");
+    launchAttempt(store, runId, attemptId, "work", "backend-expired");
+    // A runner that crashes mid-node leaves its owner id behind with an expired
+    // lease; only a clean release clears the columns.
+    store.state.connection
+      .prepare(
+        `UPDATE leases
+         SET owner_id = 'crashed-runner', token_hash = ?, expires_at = ?
+         WHERE resource_id = (SELECT resource_id FROM runs WHERE run_id = ?)`,
+      )
+      .run(Buffer.alloc(32), Date.now() - 1_000, runId);
+
+    const adopted = store.adoptCoAgentAttemptAsOperator(runId, {
+      attemptId,
+      backendId: "backend-expired",
+      terminalName: `co-agent-${attemptId}`,
+      observedAt: new Date().toISOString(),
+    });
+    expect(adopted.wrote).toBe(false);
+    expect(store.listCoAgentAttempts(runId)[0]).toMatchObject({
+      launchStatus: "launched",
+      backendId: "backend-expired",
+    });
+
+    const closed = store.closeCoAgentAttemptAsOperator(runId, {
+      attemptId,
+      error: "closed by operator",
+    });
+    expect(closed).toMatchObject({ launchStatus: "closed", error: "closed by operator" });
+  });
+
+  it("still refuses a live lease and names the expiry", async () => {
+    const { store, runId, attemptId } = await claimedRun("co-agent-operator-live-claim");
+    launchAttempt(store, runId, attemptId, "work", "backend-claimed");
+    const expiresAt = Date.now() + 60_000;
+    store.state.connection
+      .prepare(
+        `UPDATE leases
+         SET owner_id = 'live-runner', token_hash = ?, expires_at = ?
+         WHERE resource_id = (SELECT resource_id FROM runs WHERE run_id = ?)`,
+      )
+      .run(Buffer.alloc(32), expiresAt, runId);
+
+    expect(() =>
+      store.closeCoAgentAttemptAsOperator(runId, { attemptId, error: "closed by operator" }),
+    ).toThrow(
+      new RegExp(
+        `still claimed by live-runner until ${new Date(expiresAt).toISOString().replace(/[.]/g, "\\.")}.*never overrides a run claim while that lease is live`,
+      ),
+    );
+    expect(store.findOpenCoAgentAttempts(runId)).toHaveLength(1);
+  });
+});
+
 describe("co-agent operator close rule", () => {
   const base = {
     runId: "run-1",

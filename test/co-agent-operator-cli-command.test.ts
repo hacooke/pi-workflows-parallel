@@ -297,7 +297,6 @@ describe("pi-workflows co-agent adopt command", () => {
       attemptId: string;
       backendId: string;
       terminalName: string;
-      inboxKey: string;
       observedAt: string;
     }) => Promise<CoAgentAdoptReceipt>;
     retry?: (request: {
@@ -361,7 +360,7 @@ describe("pi-workflows co-agent adopt command", () => {
     ]);
 
   it("binds a live matching terminal and prints the exact worker", async () => {
-    const requests: Array<{ backendId: string; terminalName: string; inboxKey: string }> = [];
+    const requests: Array<{ backendId: string; terminalName: string }> = [];
     const stdout = captureStdout();
     try {
       await runCoAgentCommand(
@@ -379,7 +378,8 @@ describe("pi-workflows co-agent adopt command", () => {
         backendId: "backend-1",
         terminalName: "co-agent-attempt-1",
       });
-      expect(requests[0]?.inboxKey).toEqual(expect.any(String));
+      // The inbox key is the server's derivation, never a client field.
+      expect(requests[0]).not.toHaveProperty("inboxKey");
       expect(stdout.text()).toContain(
         "adopted run=run-1 node=fixer attempt=attempt-1 launch=adopted previous=launching",
       );
@@ -433,6 +433,52 @@ describe("pi-workflows co-agent adopt command", () => {
     expect(adopt).not.toHaveBeenCalled();
   });
 
+  it("refuses to adopt one of several live terminals that match the attempt", async () => {
+    const adopt = vi.fn();
+    const token = coAgentAttemptToken({
+      runId: "run-1",
+      nodeId: "fixer",
+      attemptId: "attempt-1",
+    });
+    await expect(
+      runCoAgentCommand(recoveryClient({ adopt }), parseAdopt(["--yes"]), {
+        transport: transport({
+          children: {
+            ok: true,
+            value: [{ address: "duplicate-backend", name: `${token}-fixer`, state: "live" }],
+          },
+        }),
+      }),
+    ).rejects.toThrow(/other live terminal\(s\) also match attempt attempt-1/);
+    expect(adopt).not.toHaveBeenCalled();
+
+    // A duplicate that is provably gone is not a second live worker.
+    const stdout = captureStdout();
+    try {
+      await runCoAgentCommand(recoveryClient({}), parseAdopt(["--yes"]), {
+        transport: transport({
+          children: {
+            ok: true,
+            value: [{ address: "dead-backend", name: `${token}-fixer`, state: "killed" }],
+          },
+        }),
+      });
+      expect(stdout.text()).toContain("adopted run=run-1");
+    } finally {
+      stdout.restore();
+    }
+  });
+
+  it("refuses to adopt when a listing scope cannot answer", async () => {
+    const adopt = vi.fn();
+    await expect(
+      runCoAgentCommand(recoveryClient({ adopt }), parseAdopt(["--yes"]), {
+        transport: transport({ childrenFail: "backend unavailable" }),
+      }),
+    ).rejects.toThrow(/could not prove that no second live worker exists/);
+    expect(adopt).not.toHaveBeenCalled();
+  });
+
   it("refuses a terminal the backend does not know", async () => {
     await expect(
       runCoAgentCommand(recoveryClient({}), parseAdopt(["--yes"]), {
@@ -456,6 +502,7 @@ function retryReceipt(overrides: Partial<CoAgentRetryReceipt> = {}): CoAgentRetr
     previousLaunchStatus: "ambiguous",
     alreadySettled: false,
     reason: "retried by operator; no live worker proved",
+    previousError: null,
     terminalName: "co-agent-attempt-1",
     backendId: null,
     orchestratorKey: "pi-workflows-run-run-1",
@@ -531,6 +578,27 @@ describe("pi-workflows co-agent retry command", () => {
       expect(stdout.text()).toContain("proof: checked children+co-agents; no matching terminal");
       expect(stdout.text()).toContain("inbox: purged pi-workflows-run-run-1");
       expect(stdout.text()).toContain("next resume of this node creates a fresh attempt");
+    } finally {
+      stdout.restore();
+    }
+  });
+
+  it("prints the row's earlier error next to the new reason", async () => {
+    const stdout = captureStdout();
+    try {
+      await runCoAgentCommand(
+        retryClient({
+          retry: async () =>
+            retryReceipt({
+              reason: "operator checked the backend",
+              previousError: "several workers matched",
+            }),
+        }),
+        parseRetry(["--yes", "--reason", "operator checked the backend"]),
+        { transport: transportForRetry() },
+      );
+      expect(stdout.text()).toContain("reason=operator checked the backend");
+      expect(stdout.text()).toContain("previousError=several workers matched");
     } finally {
       stdout.restore();
     }

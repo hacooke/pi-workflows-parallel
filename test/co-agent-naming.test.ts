@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { coAgentInboxKeyFromTerminal } from "../src/state/co-agent.js";
+import { coAgentInboxKeyOf } from "../src/workflows/co-agent/client.js";
 import {
   CO_AGENT_KEY_MAX_LENGTH,
   CO_AGENT_LOGICAL_NAME_MAX,
@@ -75,5 +77,30 @@ describe("coAgentOrchestratorKey", () => {
     expect(() => sanitizeCoAgentKey("a".repeat(CO_AGENT_KEY_MAX_LENGTH + 1))).toThrow(
       /at most 255 characters/,
     );
+  });
+});
+
+describe("coAgentInboxKeyFromTerminal", () => {
+  // The server is transport-free, so it derives the key itself. This parity case
+  // pins that copy to the rule `pi-co-agent` actually applies, or the recorded
+  // key could name a mailbox no worker drains.
+  it("agrees with the co-agent client for every terminal shape", () => {
+    const terminals = [
+      { address: "herdr:1", name: undefined },
+      { address: "herdr:1", name: "" },
+      { address: "herdr:1", name: "co-agent-abcdef12-review" },
+      { address: "herdr:1", name: "plain-shell" },
+      { address: "machine/terminal 7", name: undefined },
+      { address: "a.b_c-d", name: "co-agent-0011aabb-x" },
+      { address: "a/b", name: "co-agent-9 9" },
+    ];
+    for (const terminal of terminals) {
+      expect(
+        coAgentInboxKeyFromTerminal({
+          backendId: terminal.address,
+          ...(terminal.name === undefined ? {} : { terminalName: terminal.name }),
+        }),
+      ).toBe(coAgentInboxKeyOf({ address: terminal.address, name: terminal.name }));
+    }
   });
 });

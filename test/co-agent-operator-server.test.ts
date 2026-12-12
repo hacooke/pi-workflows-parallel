@@ -2,6 +2,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { WorkflowClient } from "../src/client/client.js";
 import { WorkflowServer } from "../src/server/server.js";
+import { coAgentAttemptToken } from "../src/state/co-agent.js";
 import { coAgentSpawnName } from "../src/workflows/co-agent/naming.js";
 import { agent, compute, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
@@ -21,6 +22,14 @@ const hangingWorkflow = defineWorkflow({
   nodes: { work: agent({ prompt: () => "work" }) },
   edges: [],
 });
+
+/**
+ * Observation time a proof uses. A retry refuses a proof observed before the
+ * row's last transition, so a fixed past timestamp would be read as replayed.
+ */
+function observedNow(): string {
+  return new Date().toISOString();
+}
 
 type AttemptFixture = {
   databasePath: string;
@@ -186,6 +195,65 @@ function attemptRows(
   }
 }
 
+/** Every column an operator action may change, for one attempt row. */
+function attemptDetail(
+  databasePath: string,
+  runId: string,
+  attemptId: string,
+): {
+  launchStatus: string;
+  backendId: string | null;
+  terminalName: string;
+  inboxKey: string | null;
+  error: string | null;
+  updatedAt: number;
+} {
+  const store = new WorkflowRunStore(databasePath);
+  try {
+    const row = store.state.connection
+      .prepare(
+        `SELECT launch_status AS launchStatus, backend_id AS backendId,
+                terminal_name AS terminalName, inbox_key AS inboxKey, error,
+                updated_at AS updatedAt
+         FROM co_agent_attempts WHERE run_id = ? AND attempt_id = ?`,
+      )
+      .get(runId, attemptId);
+    if (typeof row !== "object" || row === null) throw new Error("attempt row is missing");
+    return row as {
+      launchStatus: string;
+      backendId: string | null;
+      terminalName: string;
+      inboxKey: string | null;
+      error: string | null;
+      updatedAt: number;
+    };
+  } finally {
+    store.close();
+  }
+}
+
+/** Give the run's lease an owner and an expiry, as a crashed runner leaves it. */
+function setRunLease(
+  databasePath: string,
+  runId: string,
+  lease: { ownerId: string; expiresAt: number },
+): void {
+  const store = new WorkflowRunStore(databasePath);
+  try {
+    const now = Date.now();
+    store.state.connection
+      .prepare(
+        `UPDATE leases
+         SET generation = generation + 1, owner_type = 'session', owner_id = ?,
+             token_hash = ?, acquired_at = ?, heartbeat_at = ?, expires_at = ?
+         WHERE resource_id = (SELECT resource_id FROM runs WHERE run_id = ?)`,
+      )
+      .run(lease.ownerId, Buffer.alloc(32), now, now, lease.expiresAt, runId);
+  } finally {
+    store.close();
+  }
+}
+
 async function withServer<T>(
   fixture: AttemptFixture,
   body: (client: WorkflowClient) => Promise<T>,
@@ -335,8 +403,7 @@ describe("co-agent operator command over the client protocol", () => {
         attemptId: fixture.attemptId,
         backendId: "adopt-backend",
         terminalName: fixture.terminalName,
-        inboxKey: "adopt-inbox",
-        observedAt: "2026-12-12T12:00:00.000Z",
+        observedAt: observedNow(),
         idempotencyKey: "operator-adopt-1",
       });
       expect(receipt).toMatchObject({
@@ -348,7 +415,9 @@ describe("co-agent operator command over the client protocol", () => {
         alreadyAdopted: false,
         backendId: "adopt-backend",
         terminalName: fixture.terminalName,
-        inboxKey: "adopt-inbox",
+        // A row that recorded no worker derives the key from the observed
+        // terminal address, not from a caller-supplied field.
+        inboxKey: "inbox-adopt-backend",
         observedState: "live",
         openAttemptCount: 1,
         purgeUnblocked: false,
@@ -369,7 +438,13 @@ describe("co-agent operator command over the client protocol", () => {
           attemptId: fixture.attemptId,
           payload: {
             previousLaunchStatus: "launching",
+            previousBackendId: null,
+            previousTerminalName: fixture.terminalName,
+            previousInboxKey: null,
+            previousError: null,
             backendId: "adopt-backend",
+            terminalName: fixture.terminalName,
+            inboxKey: "inbox-adopt-backend",
             terminalState: "live",
             operator: true,
           },
@@ -390,8 +465,7 @@ describe("co-agent operator command over the client protocol", () => {
         attemptId: fixture.attemptId,
         backendId: "adopt-backend",
         terminalName: fixture.terminalName,
-        inboxKey: "adopt-inbox",
-        observedAt: "2026-12-12T12:00:00.000Z",
+        observedAt: observedNow(),
       });
       expect(first.alreadyAdopted).toBe(false);
       const second = await client.adoptCoAgentAttempt({
@@ -400,8 +474,7 @@ describe("co-agent operator command over the client protocol", () => {
         attemptId: fixture.attemptId,
         backendId: "adopt-backend",
         terminalName: fixture.terminalName,
-        inboxKey: "adopt-inbox",
-        observedAt: "2026-12-12T12:00:01.000Z",
+        observedAt: observedNow(),
       });
       expect(second).toMatchObject({ alreadyAdopted: true, launchStatus: "adopted" });
       expect(recoveryEvents(fixture.databasePath, fixture.runId)).toHaveLength(1);
@@ -419,8 +492,7 @@ describe("co-agent operator command over the client protocol", () => {
           attemptId: fixture.attemptId,
           backendId: "foreign-backend",
           terminalName: "co-agent-foreign",
-          inboxKey: "foreign-inbox",
-          observedAt: "2026-12-12T12:00:00.000Z",
+          observedAt: observedNow(),
         }),
       ).rejects.toThrow(/does not match the stored terminal/);
       expect(attemptRows(fixture.databasePath, fixture.runId)).toEqual([
@@ -440,8 +512,7 @@ describe("co-agent operator command over the client protocol", () => {
           attemptId: fixture.attemptId,
           backendId: "second-backend",
           terminalName: `co-agent-${fixture.attemptId}`,
-          inboxKey: "second-inbox",
-          observedAt: "2026-12-12T12:00:00.000Z",
+          observedAt: observedNow(),
         }),
       ).rejects.toThrow(/one attempt owns one worker/);
       expect(attemptRows(fixture.databasePath, fixture.runId)).toEqual([
@@ -475,7 +546,6 @@ describe("co-agent operator command over the client protocol", () => {
         attemptId: "other-attempt",
         backendId: "shared-backend",
         terminalName: otherName,
-        inboxKey: "other-inbox",
       });
     } finally {
       store.close();
@@ -488,8 +558,7 @@ describe("co-agent operator command over the client protocol", () => {
           attemptId: fixture.attemptId,
           backendId: "shared-backend",
           terminalName: fixture.terminalName,
-          inboxKey: "shared-inbox",
-          observedAt: "2026-12-12T12:00:00.000Z",
+          observedAt: observedNow(),
         }),
       ).rejects.toThrow(/other-attempt already records that worker/);
       expect(attemptRows(fixture.databasePath, fixture.runId)).toEqual([
@@ -523,8 +592,7 @@ describe("co-agent operator command over the client protocol", () => {
           attemptId: fixture.attemptId,
           backendId: "claim-backend",
           terminalName: fixture.terminalName,
-          inboxKey: "claim-inbox",
-          observedAt: "2026-12-12T12:00:00.000Z",
+          observedAt: observedNow(),
         }),
       ).rejects.toThrow(/claimed by live-runner/);
       await expect(
@@ -535,7 +603,7 @@ describe("co-agent operator command over the client protocol", () => {
           workerProof: {
             checkedScopes: ["children", "co-agents"],
             candidates: [],
-            observedAt: "2026-12-12T12:00:00.000Z",
+            observedAt: observedNow(),
           },
         }),
       ).rejects.toThrow(/claimed by live-runner/);
@@ -560,7 +628,7 @@ describe("co-agent operator command over the client protocol", () => {
     const proof = {
       checkedScopes: ["children", "co-agents"] as Array<"children" | "co-agents">,
       candidates: [{ backendId: "dead-backend", terminalName: "dead-worker", state: "finished" }],
-      observedAt: "2026-12-12T12:00:00.000Z",
+      observedAt: observedNow(),
     };
     await withServer(fixture, async (client) => {
       const receipt = await client.retryCoAgentAttempt({
@@ -621,7 +689,7 @@ describe("co-agent operator command over the client protocol", () => {
           workerProof: {
             checkedScopes: ["children", "co-agents"],
             candidates: [{ backendId: "live-backend", terminalName: "live-worker", state: "live" }],
-            observedAt: "2026-12-12T12:00:00.000Z",
+            observedAt: observedNow(),
           },
         }),
       ).rejects.toThrow(/is live/);
@@ -643,7 +711,7 @@ describe("co-agent operator command over the client protocol", () => {
           workerProof: {
             checkedScopes: ["children", "co-agents"],
             candidates: [],
-            observedAt: "2026-12-12T12:00:00.000Z",
+            observedAt: observedNow(),
           },
         }),
       ).rejects.toThrow(/records a confirmed worker/);
@@ -682,7 +750,7 @@ describe("co-agent operator command over the client protocol", () => {
         workerProof: {
           checkedScopes: ["children", "co-agents"],
           candidates: [],
-          observedAt: "2026-12-12T12:00:00.000Z",
+          observedAt: observedNow(),
         },
       });
       expect(receipt).toMatchObject({
@@ -708,8 +776,7 @@ describe("co-agent operator command over the client protocol", () => {
           attemptId: fixture.attemptId,
           backendId: "backend",
           terminalName: fixture.terminalName,
-          inboxKey: "inbox",
-          observedAt: "2026-12-12T12:00:00.000Z",
+          observedAt: observedNow(),
         }),
       ).rejects.toThrow(/not found|FOREIGN KEY constraint failed/);
       await expect(
@@ -720,7 +787,7 @@ describe("co-agent operator command over the client protocol", () => {
           workerProof: {
             checkedScopes: ["children", "co-agents"],
             candidates: [],
-            observedAt: "2026-12-12T12:00:00.000Z",
+            observedAt: observedNow(),
           },
         }),
       ).rejects.toThrow(/has no co-agent attempt/);
@@ -732,10 +799,259 @@ describe("co-agent operator command over the client protocol", () => {
           workerProof: {
             checkedScopes: ["children", "co-agents"],
             candidates: [{ backendId: "x", terminalName: null, state: "unknown" }],
-            observedAt: "2026-12-12T12:00:00.000Z",
+            observedAt: observedNow(),
           },
         }),
       ).rejects.toThrow(/does not prove it is gone/);
+    });
+  });
+
+  it("adopts on a run whose lease expired under a crashed runner", async () => {
+    const fixture = await launchingFixture("co-agent-operator-expired-lease");
+    setRunLease(fixture.databasePath, fixture.runId, {
+      ownerId: "crashed-runner",
+      expiresAt: Date.now() - 60_000,
+    });
+    await withServer(fixture, async (client) => {
+      // Claim acquisition tolerates this exact state, so the operator surface
+      // must too: a crash is the case adopt and retry exist for.
+      const receipt = await client.adoptCoAgentAttempt({
+        runId: fixture.runId,
+        nodeId: fixture.nodeId,
+        attemptId: fixture.attemptId,
+        backendId: "expired-lease-backend",
+        terminalName: fixture.terminalName,
+        observedAt: observedNow(),
+      });
+      expect(receipt).toMatchObject({
+        launchStatus: "adopted",
+        previousLaunchStatus: "launching",
+        backendId: "expired-lease-backend",
+        alreadyAdopted: false,
+      });
+      expect(attemptDetail(fixture.databasePath, fixture.runId, fixture.attemptId)).toMatchObject({
+        launchStatus: "adopted",
+        backendId: "expired-lease-backend",
+      });
+    });
+  });
+
+  it("reports a confirmed row that already records the observed worker without relabelling it", async () => {
+    const fixture = await retainedFixture("co-agent-operator-adopt-confirmed");
+    const recordedBackendId = "co-agent-operator-adopt-confirmed-backend";
+    const recordedTerminal = `co-agent-${fixture.attemptId}`;
+    await withServer(fixture, async (client) => {
+      const receipt = await client.adoptCoAgentAttempt({
+        runId: fixture.runId,
+        nodeId: fixture.nodeId,
+        attemptId: fixture.attemptId,
+        backendId: recordedBackendId,
+        terminalName: recordedTerminal,
+        observedAt: observedNow(),
+      });
+      expect(receipt).toMatchObject({
+        launchStatus: "launched",
+        previousLaunchStatus: "launched",
+        alreadyAdopted: true,
+        inboxKey: `co-agent-${fixture.attemptId}`,
+      });
+      // A confirmed runtime spawn is never relabelled as an operator adoption,
+      // and a repeated call writes nothing at all.
+      expect(recoveryEvents(fixture.databasePath, fixture.runId)).toEqual([]);
+      expect(attemptRows(fixture.databasePath, fixture.runId)).toEqual([
+        {
+          attemptId: fixture.attemptId,
+          launchStatus: "launched",
+          backendId: recordedBackendId,
+        },
+      ]);
+    });
+  });
+
+  it("refuses a client-supplied inbox key instead of writing it", async () => {
+    const fixture = await launchingFixture("co-agent-operator-adopt-inbox");
+    await withServer(fixture, async (client) => {
+      const response = await client.requestDurable({
+        operation: "coAgent.adopt",
+        runId: fixture.runId,
+        idempotencyKey: "operator-adopt-inbox",
+        payload: {
+          nodeId: fixture.nodeId,
+          attemptId: fixture.attemptId,
+          backendId: "inbox-backend",
+          terminalName: fixture.terminalName,
+          inboxKey: "mailbox-nobody-reads",
+          observedState: "live",
+          observedAt: observedNow(),
+        },
+      });
+      expect(response.outcome).toBe("rejected");
+      expect(response.error).toContain("does not accept an inbox key");
+      expect(attemptDetail(fixture.databasePath, fixture.runId, fixture.attemptId)).toMatchObject({
+        launchStatus: "launching",
+        backendId: null,
+        inboxKey: null,
+      });
+      expect(recoveryEvents(fixture.databasePath, fixture.runId)).toEqual([]);
+    });
+  });
+
+  it("keeps the recorded inbox key of a renamed worker", async () => {
+    const fixture = await retainedFixture("co-agent-operator-adopt-renamed");
+    const store = new WorkflowRunStore(fixture.databasePath);
+    try {
+      store.closeCoAgentAttempt(fixture.runId, {
+        attemptId: fixture.attemptId,
+        error: "worker was renamed after spawn",
+      });
+    } finally {
+      store.close();
+    }
+    const recordedBackendId = "co-agent-operator-adopt-renamed-backend";
+    const renamed = `co-agent-${coAgentAttemptToken({
+      runId: fixture.runId,
+      nodeId: fixture.nodeId,
+      attemptId: fixture.attemptId,
+    })}-fixer`;
+    await withServer(fixture, async (client) => {
+      const receipt = await client.adoptCoAgentAttempt({
+        runId: fixture.runId,
+        nodeId: fixture.nodeId,
+        attemptId: fixture.attemptId,
+        backendId: recordedBackendId,
+        terminalName: renamed,
+        observedAt: observedNow(),
+      });
+      // The worker resolved its inbox key once, from its spawn name, so the
+      // recorded key is the mailbox it drains. Deriving from the current name
+      // would bind a mailbox with no reader.
+      expect(receipt).toMatchObject({
+        launchStatus: "adopted",
+        terminalName: renamed,
+        backendId: recordedBackendId,
+        inboxKey: `co-agent-${fixture.attemptId}`,
+      });
+      expect(attemptDetail(fixture.databasePath, fixture.runId, fixture.attemptId)).toMatchObject({
+        terminalName: renamed,
+        inboxKey: `co-agent-${fixture.attemptId}`,
+      });
+    });
+  });
+
+  it("keeps the previous error when a retry settles the row", async () => {
+    const fixture = await launchingFixture("co-agent-operator-retry-error");
+    const store = new WorkflowRunStore(fixture.databasePath);
+    try {
+      store.markCoAgentAmbiguous(fixture.runId, {
+        attemptId: fixture.attemptId,
+        error: "several workers matched",
+      });
+    } finally {
+      store.close();
+    }
+    const proof = {
+      checkedScopes: ["children", "co-agents"] as Array<"children" | "co-agents">,
+      candidates: [],
+      observedAt: observedNow(),
+    };
+    await withServer(fixture, async (client) => {
+      const receipt = await client.retryCoAgentAttempt({
+        runId: fixture.runId,
+        nodeId: fixture.nodeId,
+        attemptId: fixture.attemptId,
+        workerProof: proof,
+      });
+      // The row error is what blocked the node; settling the row must not erase
+      // it, exactly like an operator close.
+      expect(receipt.previousError).toBe("several workers matched");
+      expect(receipt.reason).toContain("earlier error: several workers matched");
+      expect(receipt.reason).toContain("no live worker proved");
+      expect(attemptDetail(fixture.databasePath, fixture.runId, fixture.attemptId).error).toBe(
+        receipt.reason,
+      );
+      const events = recoveryEvents(fixture.databasePath, fixture.runId);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        type: "co_agent_operator_retried",
+        payload: {
+          payload: {
+            previousError: "several workers matched",
+            error: receipt.reason,
+            operator: true,
+          },
+        },
+      });
+    });
+  });
+
+  it("keeps the previous error in the event when the operator supplies a reason", async () => {
+    const fixture = await launchingFixture("co-agent-operator-retry-reason");
+    const store = new WorkflowRunStore(fixture.databasePath);
+    try {
+      store.markCoAgentAmbiguous(fixture.runId, {
+        attemptId: fixture.attemptId,
+        error: "several workers matched",
+      });
+    } finally {
+      store.close();
+    }
+    await withServer(fixture, async (client) => {
+      const receipt = await client.retryCoAgentAttempt({
+        runId: fixture.runId,
+        nodeId: fixture.nodeId,
+        attemptId: fixture.attemptId,
+        reason: "operator checked the backend",
+        workerProof: {
+          checkedScopes: ["children", "co-agents"],
+          candidates: [],
+          observedAt: observedNow(),
+        },
+      });
+      expect(receipt).toMatchObject({
+        reason: "operator checked the backend",
+        previousError: "several workers matched",
+      });
+      const events = recoveryEvents(fixture.databasePath, fixture.runId);
+      expect(events[0]).toMatchObject({
+        payload: {
+          payload: {
+            error: "operator checked the backend",
+            previousError: "several workers matched",
+          },
+        },
+      });
+    });
+  });
+
+  it("refuses a retry whose worker proof predates the row's last transition", async () => {
+    const fixture = await launchingFixture("co-agent-operator-retry-stale");
+    const store = new WorkflowRunStore(fixture.databasePath);
+    try {
+      store.markCoAgentAmbiguous(fixture.runId, {
+        attemptId: fixture.attemptId,
+        error: "several workers matched",
+      });
+    } finally {
+      store.close();
+    }
+    await withServer(fixture, async (client) => {
+      await expect(
+        client.retryCoAgentAttempt({
+          runId: fixture.runId,
+          nodeId: fixture.nodeId,
+          attemptId: fixture.attemptId,
+          workerProof: {
+            checkedScopes: ["children", "co-agents"],
+            candidates: [],
+            observedAt: new Date(Date.now() - 60_000).toISOString(),
+          },
+        }),
+      ).rejects.toThrow(/replayed or stale/);
+      expect(attemptDetail(fixture.databasePath, fixture.runId, fixture.attemptId)).toMatchObject({
+        launchStatus: "ambiguous",
+        error: "several workers matched",
+      });
+      expect(recoveryEvents(fixture.databasePath, fixture.runId)).toEqual([]);
     });
   });
 

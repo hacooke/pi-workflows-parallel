@@ -5,17 +5,21 @@ import {
   type CoAgentWorkerProof,
   type CoAgentWorkerProofCandidate,
 } from "../state/co-agent.js";
-import { coAgentInboxKeyOf, type CoAgentClient } from "../workflows/co-agent/client.js";
+import type { CoAgentClient } from "../workflows/co-agent/client.js";
 import { errorMessage } from "../workflows/errors.js";
 
 /** The transport calls the operator recovery path needs. */
 export type CoAgentRecoveryTransport = Pick<CoAgentClient, "getTerminal" | "listChildren" | "list">;
 
-/** One live terminal the operator proved belongs to the attempt. */
+/**
+ * One live terminal the operator proved belongs to the attempt. The inbox key is
+ * not part of the observation: the server derives it, or keeps the key the row
+ * already records for this backend id, so a renamed worker keeps the mailbox it
+ * actually drains.
+ */
 export type CoAgentAdoptObservation = {
   backendId: string;
   terminalName: string;
-  inboxKey: string;
   observedState: "live";
   observedAt: string;
 };
@@ -37,13 +41,64 @@ export type CoAgentAdoptIdentity = Pick<
 >;
 
 /**
+ * Every terminal either listing scope reports for this attempt, deduplicated by
+ * address and sorted, or a refusal naming the scope that did not answer. A
+ * spawn record is written after the terminal exists, so a partial answer is
+ * never evidence that no worker exists: only both scopes answering proves the
+ * set is complete.
+ */
+async function attemptCandidates(
+  transport: CoAgentRecoveryTransport,
+  row: CoAgentRecoveryRow,
+  purpose: "adopt" | "retry",
+): Promise<CoAgentWorkerProofCandidate[]> {
+  const children = await transport.listChildren(row.orchestratorKey);
+  const all = await transport.list({ scope: "co-agents" });
+  if (!children.ok || !all.ok) {
+    const scopes =
+      `children scope ${children.ok ? "answered" : `failed (${children.error})`}, ` +
+      `co-agent scope ${all.ok ? "answered" : `failed (${all.error})`}`;
+    throw new Error(
+      purpose === "retry"
+        ? `Co-agent recovery could not prove that no live worker exists for attempt ${row.attemptId}: ${scopes}. ` +
+            `Nothing was retried; an unreadable backend is never evidence that a worker is gone.`
+        : `Co-agent recovery could not prove that no second live worker exists for attempt ${row.attemptId}: ${scopes}. ` +
+            `Nothing was adopted; an unreadable backend is never evidence that a worker is absent.`,
+    );
+  }
+  const candidates = new Map<string, CoAgentWorkerProofCandidate>();
+  for (const terminal of [...children.value, ...all.value]) {
+    // A recorded backend id is matched by address as well as by name: a
+    // renamed terminal is still the same worker and must not hide from the
+    // check that decides whether a write is safe.
+    if (
+      terminal.address !== row.backendId &&
+      !coAgentTerminalMatchesAttempt(row, terminal.name ?? "")
+    ) {
+      continue;
+    }
+    candidates.set(terminal.address, {
+      backendId: terminal.address,
+      terminalName: terminal.name ?? null,
+      state: terminal.state,
+    });
+  }
+  return [...candidates.values()].sort((left, right) =>
+    left.backendId.localeCompare(right.backendId),
+  );
+}
+
+/**
  * Resolve one terminal and require a live worker that carries this attempt's
  * identity. A missing terminal, a refused backend, a non-live state, or a name
  * that belongs to another attempt refuses before the server is asked to write.
+ * Both listing scopes are then read, because adopting one worker while a second
+ * live terminal carries the same attempt hash would leave an unmanaged duplicate
+ * — the case runtime recovery refuses as ambiguous.
  */
 export async function observeAdoptableTerminal(
   transport: CoAgentRecoveryTransport,
-  row: CoAgentAdoptIdentity,
+  row: CoAgentRecoveryRow,
   backendId: string,
 ): Promise<CoAgentAdoptObservation> {
   const info = await transport.getTerminal(backendId);
@@ -67,10 +122,26 @@ export async function observeAdoptableTerminal(
         `Adopt requires a live worker; inspect the terminal and close the attempt row instead. Nothing was adopted.`,
     );
   }
+  const candidates = await attemptCandidates(transport, row, "adopt");
+  const duplicates = candidates.filter(
+    (candidate) => candidate.backendId !== backendId && candidate.state === "live",
+  );
+  if (duplicates.length > 0) {
+    const listed = duplicates
+      .map(
+        (candidate) => `${candidate.terminalName ?? candidate.backendId} (${candidate.backendId})`,
+      )
+      .join(", ");
+    throw new Error(
+      `Backend ${backendId} is terminal ${terminalName}, but ${duplicates.length} other live terminal(s) ` +
+        `also match attempt ${row.attemptId} (hash ${coAgentAttemptHash(row)}): ${listed}. Adopting one of several ` +
+        `live workers could leave an unmanaged duplicate, so nothing was adopted; close the extra terminals in the ` +
+        `backend and repeat the command.`,
+    );
+  }
   return {
     backendId,
     terminalName,
-    inboxKey: coAgentInboxKeyOf({ address: info.value.address, name: info.value.name }),
     observedState: "live",
     observedAt: new Date().toISOString(),
   };
@@ -84,38 +155,9 @@ export async function observeRetryProof(
   transport: CoAgentRecoveryTransport,
   row: CoAgentRecoveryRow,
 ): Promise<CoAgentWorkerProof> {
-  const children = await transport.listChildren(row.orchestratorKey);
-  const all = await transport.list({ scope: "co-agents" });
-  if (!children.ok || !all.ok) {
-    throw new Error(
-      `Co-agent recovery could not prove that no live worker exists for attempt ${row.attemptId}: ` +
-        `children scope ${children.ok ? "answered" : `failed (${children.error})`}, ` +
-        `co-agent scope ${all.ok ? "answered" : `failed (${all.error})`}. Nothing was retried; ` +
-        `an unreadable backend is never evidence that a worker is gone.`,
-    );
-  }
-  const candidates = new Map<string, CoAgentWorkerProofCandidate>();
-  for (const terminal of [...children.value, ...all.value]) {
-    // A recorded backend id is matched by address as well as by name: a
-    // renamed terminal is still the same worker and must not hide from the
-    // proof that decides whether a retry is safe.
-    if (
-      terminal.address !== row.backendId &&
-      !coAgentTerminalMatchesAttempt(row, terminal.name ?? "")
-    ) {
-      continue;
-    }
-    candidates.set(terminal.address, {
-      backendId: terminal.address,
-      terminalName: terminal.name ?? null,
-      state: terminal.state,
-    });
-  }
   return {
     checkedScopes: [...CO_AGENT_RECOVERY_SCOPES],
-    candidates: [...candidates.values()].sort((left, right) =>
-      left.backendId.localeCompare(right.backendId),
-    ),
+    candidates: await attemptCandidates(transport, row, "retry"),
     observedAt: new Date().toISOString(),
   };
 }

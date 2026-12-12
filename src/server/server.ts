@@ -69,8 +69,10 @@ import {
   coAgentAttemptSummary,
   coAgentPurgeUnblocked,
   coAgentRetryRefusal,
+  coAgentRunClaim,
   isCoAgentWorkerProof,
   type CoAgentAttemptRowInput,
+  type CoAgentRunClaim,
   type CoAgentWorkerProof,
 } from "../state/co-agent.js";
 import { StateDatabase, workflowStatePath } from "../state/database.js";
@@ -1123,11 +1125,15 @@ export class WorkflowServer {
    *
    * The server is still transport-free: the operator client probes the backend
    * and sends the observed identity, and this handler re-applies the durable
-   * safety rule before it writes. A claimed run, a name that does not carry the
-   * attempt's identity, a second worker on a bound attempt, an attempt with an
-   * accepted report, or a backend id already recorded by another attempt all
-   * refuse with the conflict named. Adopting never spawns, kills, or messages a
-   * worker; it only binds the row the next resume will read.
+   * safety rule before it writes. A live run claim, a name that does not carry
+   * the attempt's identity, a second worker on a bound attempt, an attempt with
+   * an accepted report, or a backend id already recorded by another attempt all
+   * refuse with the conflict named. The inbox key is not a client field: the
+   * store derives it from the observed terminal, or keeps the key the row
+   * already records for this backend id, so a renamed worker keeps the mailbox
+   * it drains and a caller cannot misroute the node's mail. Adopting never
+   * spawns, kills, or messages a worker; it only binds the row the next resume
+   * will read.
    */
   private async adoptCoAgentAttempt(request: ClientRequest): Promise<ClientResponse> {
     return await this.executeMaintenanceCommand(request, async () => {
@@ -1137,7 +1143,11 @@ export class WorkflowServer {
       const attemptId = requireString(payload.attemptId, "attemptId");
       const backendId = requireString(payload.backendId, "backendId");
       const terminalName = requireString(payload.terminalName, "terminalName");
-      const inboxKey = requireString(payload.inboxKey, "inboxKey");
+      if (payload.inboxKey !== undefined) {
+        throw new Error(
+          "coAgent.adopt does not accept an inbox key: the server keeps the key the row records for this backend id, or derives one from the observed terminal",
+        );
+      }
       const observedState = requireString(payload.observedState, "observedState");
       const observedAt = requireString(payload.observedAt, "observedAt");
       const state = this.runStore.readRunState(runId);
@@ -1154,7 +1164,7 @@ export class WorkflowServer {
         observedBackendId: backendId,
         observedTerminalName: terminalName,
         observedState,
-        claimedBy: this.coAgentClaimOwner(runId),
+        claim: this.coAgentRunClaim(runId),
         otherAttemptId: this.coAgentBackendOwner(backendId, attemptId),
       });
       if (refusal !== null) throw new Error(refusal);
@@ -1162,27 +1172,28 @@ export class WorkflowServer {
         attemptId,
         backendId,
         terminalName,
-        inboxKey,
         observedAt,
       });
+      const inboxKey = adopted.attempt.inboxKey;
+      if (inboxKey === undefined) {
+        throw new Error(
+          `Co-agent attempt ${attemptId} records no inbox key, so the adopted worker's mailbox cannot be named`,
+        );
+      }
       return toJsonValue({
         schema: CO_AGENT_ADOPT_RECEIPT_SCHEMA,
         runId,
         nodeId,
         attemptId,
-        launchStatus: adopted.launchStatus,
+        launchStatus: adopted.attempt.launchStatus,
         previousLaunchStatus: attempt.launchStatus,
-        alreadyAdopted:
-          attempt.launchStatus === adopted.launchStatus &&
-          attempt.backendId === adopted.backendId &&
-          attempt.terminalName === adopted.terminalName &&
-          attempt.inboxKey === adopted.inboxKey,
-        terminalName: adopted.terminalName,
-        backendId: adopted.backendId ?? backendId,
-        inboxKey: adopted.inboxKey ?? inboxKey,
+        alreadyAdopted: !adopted.wrote,
+        terminalName: adopted.attempt.terminalName,
+        backendId: adopted.attempt.backendId ?? backendId,
+        inboxKey,
         observedState: "live",
         observedAt,
-        orchestratorKey: adopted.orchestratorKey,
+        orchestratorKey: adopted.attempt.orchestratorKey,
         ...this.coAgentOpenFacts(runId, state.status),
       });
     });
@@ -1216,7 +1227,8 @@ export class WorkflowServer {
         attemptId,
         launchStatus: attempt.launchStatus,
         hasReport: attempt.report !== undefined,
-        claimedBy: this.coAgentClaimOwner(runId),
+        updatedAt: attempt.updatedAt,
+        claim: this.coAgentRunClaim(runId),
         proof: workerProof,
       });
       if (refusal !== null) throw new Error(refusal);
@@ -1229,7 +1241,10 @@ export class WorkflowServer {
         previousLaunchStatus: attempt.launchStatus,
         alreadySettled: attempt.launchStatus === "closed",
         reason:
-          attempt.launchStatus === "closed" ? null : this.coAgentRetryReason(payload, workerProof),
+          attempt.launchStatus === "closed"
+            ? null
+            : this.coAgentRetryReason(payload, workerProof, attempt.error),
+        previousError: attempt.error ?? null,
         terminalName: attempt.terminalName,
         backendId: attempt.backendId ?? null,
         orchestratorKey: attempt.orchestratorKey,
@@ -1304,16 +1319,17 @@ export class WorkflowServer {
     return attempt;
   }
 
-  /** Lease owner of the run, or `null` while no runner owns it. */
-  private coAgentClaimOwner(runId: string): string | null {
+  /** Lease claim of the run: its live owner, or `null` while it is unclaimed. */
+  private coAgentRunClaim(runId: string): CoAgentRunClaim | null {
     const row = this.state.connection
       .prepare(
-        `SELECT l.owner_id AS ownerId
+        `SELECT l.owner_id AS ownerId, l.expires_at AS expiresAt
          FROM leases l JOIN runs r ON r.resource_id = l.resource_id
          WHERE r.run_id = ?`,
       )
-      .get(runId) as { ownerId?: unknown } | undefined;
-    return typeof row?.ownerId === "string" && row.ownerId.length > 0 ? row.ownerId : null;
+      .get(runId);
+    if (typeof row !== "object" || row === null) return null;
+    return coAgentRunClaim(row as { ownerId?: unknown; expiresAt?: unknown });
   }
 
   /** Another attempt that already records this backend id, across runs. */
@@ -1327,10 +1343,16 @@ export class WorkflowServer {
   }
 
   /**
-   * Why the row was settled. The default names the transport evidence so the
-   * durable error keeps the proof even after the worker state changes.
+   * Why the row was settled. The default keeps the row's earlier error and names
+   * the transport evidence, exactly like an operator close, so the diagnostic
+   * that blocked the node survives the retry; an explicit reason replaces the
+   * row text while the event still records `previousError`.
    */
-  private coAgentRetryReason(payload: Record<string, unknown>, proof: CoAgentWorkerProof): string {
+  private coAgentRetryReason(
+    payload: Record<string, unknown>,
+    proof: CoAgentWorkerProof,
+    previousError: string | undefined,
+  ): string {
     if (payload.reason !== undefined) return requireString(payload.reason, "reason");
     const candidates =
       proof.candidates.length === 0
@@ -1341,7 +1363,10 @@ export class WorkflowServer {
                 `${candidate.terminalName ?? "unknown"} (${candidate.backendId}, ${candidate.state})`,
             )
             .join(", ");
-    return `retried by operator; no live worker proved (checked ${proof.checkedScopes.join("+")}; ${candidates})`;
+    const proofText = `no live worker proved (checked ${proof.checkedScopes.join("+")}; ${candidates})`;
+    return previousError === undefined
+      ? `retried by operator; ${proofText}`
+      : `retried by operator; earlier error: ${previousError}; ${proofText}`;
   }
 
   /**
