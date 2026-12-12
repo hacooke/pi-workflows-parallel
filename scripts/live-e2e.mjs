@@ -540,10 +540,15 @@ async function installCandidate(context) {
   );
   await runProcess(
     process.platform === "win32" ? "npm.cmd" : "npm",
-    ["install", "--omit=dev", "--no-audit", "--no-fund", archivePath],
+    ["install", "--legacy-peer-deps", "--omit=dev", "--no-audit", "--no-fund", archivePath],
     context.processOptions(context.consumer),
   );
-  const candidate = path.join(context.consumer, "node_modules", "@osolmaz", "pi-workflows");
+  const candidate = path.join(
+    context.consumer,
+    "node_modules",
+    "@hacooke",
+    "pi-workflows-parallel",
+  );
   await fs.access(path.join(candidate, "dist", "extension", "index.js"));
   await fs.access(path.join(candidate, "dist", "client", "index.js"));
 

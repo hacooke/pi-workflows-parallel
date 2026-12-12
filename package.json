@@ -1,6 +1,6 @@
 {
   "name": "@hacooke/pi-workflows-parallel",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Workflow and resource manager runtime with a live terminal viewer for the pi coding agent",
   "keywords": [
     "pi-package"

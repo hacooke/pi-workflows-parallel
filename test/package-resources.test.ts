@@ -105,6 +105,43 @@ describe("Pi package resources", () => {
     await expect(fs.stat(path.join(repoRoot, "plugins/herdr/viewer.mjs"))).resolves.toBeDefined();
   });
 
+  it("keeps every released version identifier in step", async () => {
+    const manifest = JSON.parse(await fs.readFile(packageJsonPath, "utf8")) as PackageManifest;
+    const version = manifest.version;
+    expect(version).toMatch(/^\d+\.\d+\.\d+$/u);
+
+    const lock = JSON.parse(
+      await fs.readFile(path.join(repoRoot, "package-lock.json"), "utf8"),
+    ) as {
+      version?: string;
+      packages?: Record<string, { version?: string }>;
+    };
+    expect(lock.version).toBe(version);
+    expect(lock.packages?.[""]?.version).toBe(version);
+
+    const cargoToml = await fs.readFile(path.join(repoRoot, "tui", "Cargo.toml"), "utf8");
+    expect(/^version = "(?<version>[^"]+)"$/mu.exec(cargoToml)?.groups?.version).toBe(version);
+
+    const cargoLock = await fs.readFile(path.join(repoRoot, "tui", "Cargo.lock"), "utf8");
+    const crateBlock =
+      /\[\[package\]\]\nname = "pi-workflows"\nversion = "(?<version>[^"]+)"/u.exec(cargoLock);
+    expect(crateBlock?.groups?.version).toBe(version);
+
+    const herdrManifest = await fs.readFile(path.join(repoRoot, "herdr-plugin.toml"), "utf8");
+    expect(/^version = "(?<version>[^"]+)"$/mu.exec(herdrManifest)?.groups?.version).toBe(version);
+
+    const development = await fs.readFile(path.join(repoRoot, "docs", "DEVELOPMENT.md"), "utf8");
+    for (const file of [
+      "package.json",
+      "package-lock.json",
+      "tui/Cargo.toml",
+      "tui/Cargo.lock",
+      "herdr-plugin.toml",
+    ]) {
+      expect(development).toContain(file);
+    }
+  });
+
   it("ships valid uniquely named skills", async () => {
     const files = await skillFiles();
     expect(files.map((file) => path.relative(skillsRoot, file))).toEqual([
