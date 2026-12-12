@@ -394,6 +394,72 @@ independent of `data` and of the schema.
 the viewer and diagnostics see the contract the run was created with and the
 definition digest still hashes stable JSON.
 
+### Node output envelope
+
+The accepted output of a co-agent node is the **result envelope**, not the
+report `data`:
+
+```typescript
+type CoAgentNodeResult = {
+  schema: "pi-workflows.co-agent-result.v1";
+  state: "completed" | "failed" | "cancelled" | "aborted";
+  message: string;
+  /** The accepted report `data`, present only when the report carried it. */
+  data?: unknown;
+  worker: { backendId: string; terminalName: string };
+};
+```
+
+`CoAgentNodeResult` is exported from the package entry point
+(`@hacooke/pi-workflows-parallel`) and from `src/workflows/types.ts`, next to
+`CO_AGENT_RESULT_SCHEMA`. There is no second output shape and no accessor that
+unwraps it for you: a downstream node reads `data` itself.
+
+A later node unwraps `.data`:
+
+```typescript
+import type { CoAgentNodeResult } from "@hacooke/pi-workflows-parallel";
+
+summary: compute({
+  run: ({ outputs }) => {
+    const report = (outputs.plan as CoAgentNodeResult).data as {
+      summary: string;
+      findings: string[];
+    };
+    return report.summary;
+  },
+});
+```
+
+Reading a report field off the envelope is the defect this section exists for;
+it type-checks loosely and yields `undefined` at run time:
+
+```typescript
+// Wrong: `summary` is inside `data`, never on the envelope. Logging `outputs`
+// shows the envelope itself, which is why the mistake survives a reading.
+summary: compute({
+  run: ({ outputs }) => (outputs.plan as { summary: string }).summary,
+}),
+
+// Wrong: this is the crash authors report next — a downstream prompt joins the
+// `undefined` field and the run fails inside the prompt, not at the read.
+notify: agent({
+  prompt: ({ outputs }) =>
+    (outputs.plan as { findings: { path: string }[] }).findings.map((f) => f.path).join("\n"),
+}),
+```
+
+The authoring lint reports this read as the warning
+`coAgentReportReadWithoutData`, naming the reading node, the callback field, the
+co-agent node, and the report field. It is a heuristic: it sees a literal
+`outputs.<node>.<field>` access in a `compute` `run`, an `agent` `prompt`, or a
+co-agent `prompt` source, and it cannot see a destructured, aliased, or computed
+access. A workflow that mounts another workflow has its node callbacks wrapped
+by composition, so `validate` reports this warning for a workflow without
+includes; linting the loaded definition, as the shipped test scaffold does,
+covers a mounted node too. A warning never fails `validate`, so treat it as a
+fault to fix before starting the run.
+
 ## Completion semantics
 
 The first accepted terminal report wins. `completed` is the only successful

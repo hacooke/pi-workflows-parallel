@@ -20,7 +20,7 @@
 import { statSync } from "node:fs";
 import path from "node:path";
 import { coAgent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
-import type { WorkflowNodeContext } from "@hacooke/pi-workflows-parallel";
+import type { CoAgentNodeResult, WorkflowNodeContext } from "@hacooke/pi-workflows-parallel";
 
 /** The run input. Every field that affects scope, authority, or routing belongs here. */
 export type TemplateInput = {
@@ -166,8 +166,16 @@ export default defineWorkflow({
     // The explicit terminal path: no outgoing edge, so the run ends here with
     // the accepted report as its output. When another workflow mounts this one,
     // declare `exits: { done: { from: "summary" } }` so the mount has a name.
+    //
+    // The co-agent output is the whole result envelope
+    // (`pi-workflows.co-agent-result.v1`), so the accepted report lives in
+    // `.data`. A later node that consumes it unwraps `.data` the same way;
+    // reading `outputs.work.summary` directly is `undefined` and is what the
+    // lint warning `coAgentReportReadWithoutData` reports.
     summary: compute({
-      run: ({ outputs }) => ({ report: outputs.work as TemplateReport }),
+      run: ({ outputs }) => ({
+        report: (outputs.work as CoAgentNodeResult).data as TemplateReport,
+      }),
     }),
   },
   edges: [{ from: "work", to: "summary" }],

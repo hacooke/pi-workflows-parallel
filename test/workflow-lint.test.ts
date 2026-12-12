@@ -266,6 +266,234 @@ export default defineWorkflow({
   },
 ];
 
+/**
+ * The one warning-only rule. It reads a reader node's callback source, so each
+ * case pins the read it sees and the read it deliberately ignores.
+ */
+describe("co-agent output envelope lint", () => {
+  const CO_AGENT_WORKER = `    plan: coAgent({
+      prompt: () => "Plan.",
+      projectCwd: process.cwd(),
+      reportSchema: {
+        type: "object",
+        properties: { summary: { type: "string" }, changedFiles: { type: "array", items: { type: "string" } } },
+        required: ["summary", "changedFiles"],
+      },
+      reportExample: { summary: "planned", changedFiles: [] },
+    }),`;
+
+  async function lintBody(project: { cwd: string }, body: string) {
+    const filePath = await writeWorkflow(project.cwd, "envelope.workflow.ts", body);
+    return {
+      filePath,
+      diagnostics: lintWorkflowDefinition(await loadWorkflowFile(filePath), filePath),
+    };
+  }
+
+  it("warns when a node reads a report field without .data", async () => {
+    const project = await workflowProject();
+    const { filePath, diagnostics } = await lintBody(
+      project,
+      `import { agent, coAgent, compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "envelope",
+  startAt: "plan",
+  nodes: {
+${CO_AGENT_WORKER}
+    use: compute({
+      run: ({ outputs }) => (outputs.plan as { summary: string }).summary,
+    }),
+    notify: agent({
+      prompt: (context) =>
+        \`Changed \${(context.outputs.plan as { changedFiles: string[] }).changedFiles.length} files.\`,
+    }),
+  },
+  edges: [
+    { from: "plan", to: "use" },
+    { from: "use", to: "notify" },
+  ],
+});
+`,
+    );
+    expect(diagnostics).toEqual([
+      expect.objectContaining({
+        severity: "warning",
+        code: "coAgentReportReadWithoutData",
+        nodeId: "use",
+        field: "run",
+        ref: filePath,
+        workflow: "envelope",
+        // The message names the report field and the correct read.
+        message: expect.stringMatching(/"summary".*\.data/s),
+      }),
+      // A `context.outputs` read is the same defect and is named the same way.
+      expect.objectContaining({
+        severity: "warning",
+        code: "coAgentReportReadWithoutData",
+        nodeId: "notify",
+        field: "prompt",
+        message: expect.stringMatching(/"changedFiles"/),
+      }),
+    ]);
+    // A warning never fails a validation result, and it reaches that surface.
+    const validated = await validateWorkflowRef(filePath, project);
+    expect(validated.ok).toBe(true);
+    expect(validated.diagnostics).toEqual(diagnostics);
+  });
+
+  it("reports nothing when the same read goes through .data", async () => {
+    const project = await workflowProject();
+    const { diagnostics } = await lintBody(
+      project,
+      `import { coAgent, compute, defineWorkflow } from ${INDEX};
+import type { CoAgentNodeResult } from ${INDEX};
+export default defineWorkflow({
+  name: "envelope-ok",
+  startAt: "plan",
+  nodes: {
+${CO_AGENT_WORKER}
+    use: compute({
+      run: ({ outputs }) =>
+        (outputs.plan as CoAgentNodeResult).data as { summary: string; changedFiles: string[] },
+    }),
+  },
+  edges: [{ from: "plan", to: "use" }],
+});
+`,
+    );
+    expect(diagnostics).toEqual([]);
+  });
+
+  it("reports nothing for an ordinary compute or agent output read", async () => {
+    const project = await workflowProject();
+    const { diagnostics } = await lintBody(
+      project,
+      `import { agent, compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "plain",
+  startAt: "seed",
+  nodes: {
+    seed: compute({ run: () => ({ summary: "seeded", files: [] }) }),
+    rewrite: agent({
+      prompt: ({ outputs }) => {
+        const seed = outputs.seed as { summary: string; files: string[] };
+        return \`Rewrite \${seed.summary} for \${seed.files.length} files.\`;
+      },
+    }),
+  },
+  edges: [{ from: "seed", to: "rewrite" }],
+});
+`,
+    );
+    expect(diagnostics).toEqual([]);
+  });
+
+  it("names the mounted node id for a read inside an included workflow", async () => {
+    const project = await workflowProject();
+    await writeWorkflow(
+      project.cwd,
+      "child.workflow.ts",
+      `import { coAgent, compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "child",
+  startAt: "plan",
+  nodes: {
+${CO_AGENT_WORKER}
+    use: compute({ run: ({ outputs }) => (outputs.plan as { summary: string }).summary }),
+  },
+  edges: [{ from: "plan", to: "use" }],
+  exits: { done: { from: "use" } },
+});
+`,
+    );
+    const parentPath = await writeWorkflow(
+      project.cwd,
+      "parent.workflow.ts",
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+import child from "./child.workflow.ts";
+export default defineWorkflow({
+  name: "parent",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }), finish: compute({ run: () => 2 }) },
+  includes: { kid: includeWorkflow(child) },
+  edges: [
+    { from: "seed", to: "kid" },
+    { from: "kid.done", to: "finish" },
+  ],
+});
+`,
+    );
+    // A scope reads its own local ids, so the mounted read reports the id the
+    // compiled graph uses.
+    expect(lintWorkflowDefinition(await loadWorkflowFile(parentPath), parentPath)).toEqual([
+      expect.objectContaining({
+        severity: "warning",
+        code: "coAgentReportReadWithoutData",
+        nodeId: "kid/use",
+        field: "run",
+      }),
+    ]);
+  });
+
+  it("reports a read under every mount of the same child workflow object", async () => {
+    const project = await workflowProject();
+    await writeWorkflow(
+      project.cwd,
+      "child.workflow.ts",
+      `import { coAgent, compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "child",
+  startAt: "plan",
+  nodes: {
+${CO_AGENT_WORKER}
+    use: compute({ run: ({ outputs }) => (outputs.plan as { summary: string }).summary }),
+  },
+  edges: [{ from: "plan", to: "use" }],
+  exits: { done: { from: "use" } },
+});
+`,
+    );
+    const parentPath = await writeWorkflow(
+      project.cwd,
+      "parent.workflow.ts",
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+import child from "./child.workflow.ts";
+const shared = child;
+export default defineWorkflow({
+  name: "parent",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }), first: compute({ run: () => 2 }), second: compute({ run: () => 3 }), finish: compute({ run: () => 4 }) },
+  includes: { a: includeWorkflow(shared), b: includeWorkflow(shared) },
+  edges: [
+    { from: "seed", to: "a" },
+    { from: "a.done", to: "first" },
+    { from: "first", to: "b" },
+    { from: "b.done", to: "second" },
+    { from: "second", to: "finish" },
+  ],
+});
+`,
+    );
+    // One definition object mounted twice must still report both mounts.
+    expect(
+      lintWorkflowDefinition(await loadWorkflowFile(parentPath), parentPath).map(
+        (diagnostic) => diagnostic.nodeId,
+      ),
+    ).toEqual(["a/use", "b/use"]);
+  });
+
+  it("keeps the shipped authoring template lint-clean", async () => {
+    const template = path.resolve(
+      import.meta.dirname,
+      "..",
+      "examples",
+      "workflows",
+      "authoring-template.workflow.ts",
+    );
+    expect(lintWorkflowDefinition(await loadWorkflowFile(template), template)).toEqual([]);
+  });
+});
+
 describe("authoring lint rules", () => {
   it.each(RULES)("$rule fails for exactly that rule and passes when fixed", async (fixture) => {
     const project = await workflowProject();
