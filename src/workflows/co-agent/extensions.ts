@@ -39,7 +39,6 @@ import {
 } from "../authoring-error.js";
 import { errorMessage } from "../errors.js";
 import { hasParentSegment } from "../path-rules.js";
-import type { CoAgentNodeDefinition } from "../types.js";
 
 /**
  * Environment variable carrying the extension allowlist applied to every
@@ -159,9 +158,12 @@ export function resolveCoAgentEnvironmentExtensions(
  *
  * `bridgePath` is the already-resolved absolute bridge path and always comes
  * first. `environment` is the already-resolved allowlist from
- * {@link resolveCoAgentEnvironmentExtensions}. Node entries are resolved against
- * `projectCwd` and checked here, so a bad node path fails before the worker
- * exists and the error names the node and the path.
+ * {@link resolveCoAgentEnvironmentExtensions}. `nodeExtensions` is the node's
+ * own `extensions` value after any resolver has been evaluated; its entries are
+ * resolved against `projectCwd` and checked here, so a bad node path fails
+ * before the worker exists and the error names the node and the path. A caller
+ * that evaluates a resolver is responsible for awaiting it first, because this
+ * function stays synchronous.
  *
  * Deduplication is by resolved absolute path, so two spellings of one extension
  * load once, at the earliest position: a node entry that repeats the bridge or a
@@ -170,7 +172,7 @@ export function resolveCoAgentEnvironmentExtensions(
 export function resolveCoAgentExtensions(input: {
   bridgePath: string;
   environment: readonly string[];
-  node: Pick<CoAgentNodeDefinition, "extensions">;
+  nodeExtensions: unknown;
   projectCwd: string;
   nodeId: string;
 }): string[] {
@@ -178,7 +180,7 @@ export function resolveCoAgentExtensions(input: {
   for (const entry of input.environment) {
     ordered.push(entry);
   }
-  ordered.push(...resolveNodeExtensions(input.node.extensions, input.projectCwd, input.nodeId));
+  ordered.push(...resolveNodeExtensions(input.nodeExtensions, input.projectCwd, input.nodeId));
   const seen = new Set<string>();
   const resolved: string[] = [];
   for (const entry of ordered) {

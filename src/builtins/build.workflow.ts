@@ -837,6 +837,21 @@ function reportEvidence(context: WorkflowNodeContext): BuildEvidence {
  */
 const workerModel = (context: WorkflowNodeContext): string | undefined => buildInput(context).model;
 
+/**
+ * The extensions every attempt of this run must load, in one place.
+ *
+ * The list supplements, and never replaces, what the co-agent runtime already
+ * gives every worker: the workflow bridge first, then the server environment
+ * allowlist `PI_WORKFLOWS_CO_AGENT_EXTENSIONS`, then these entries. An empty list
+ * means the worker loads the bridge and the environment allowlist only. The
+ * values are shape-checked at start by `parseBuildExtensions` and, for this
+ * run's resolver `projectCwd`, resolved and probed again before each launch
+ * intent, so a bad path spawns no worker and leaves no attempt row. This
+ * resolver is the only source of the run's extensions, so the four worker nodes
+ * and every report cannot drift apart.
+ */
+const workerExtensions = (context: WorkflowNodeContext): string[] => buildInput(context).extensions;
+
 function reportBase(context: WorkflowNodeContext): {
   schema: typeof BUILD_REPORT_SCHEMA;
   task: string;
@@ -846,6 +861,7 @@ function reportBase(context: WorkflowNodeContext): {
   authority: BuildAuthority;
   approvalMode: BuildInput["approvalMode"];
   workerModel: string | null;
+  workerExtensions: string[];
   rounds: BuildRounds;
 } {
   const input = buildInput(context);
@@ -858,6 +874,7 @@ function reportBase(context: WorkflowNodeContext): {
     authority: input.authority,
     approvalMode: input.approvalMode,
     workerModel: workerModel(context) ?? null,
+    workerExtensions: workerExtensions(context),
     rounds: roundCounts(context),
   };
 }
@@ -1297,6 +1314,7 @@ export const buildWorkflow = defineWorkflow({
       prompt: plannerPrompt,
       projectCwd: workerProjectCwd,
       model: workerModel,
+      extensions: workerExtensions,
       allowedTools: ["read", "grep", "find", "ls"],
       reportSchema: PLAN_SCHEMA,
       reportExample: {
@@ -1337,6 +1355,7 @@ export const buildWorkflow = defineWorkflow({
       prompt: implementerPrompt,
       projectCwd: workerProjectCwd,
       model: workerModel,
+      extensions: workerExtensions,
       allowedTools: ["read", "write", "edit", "bash", "grep", "find", "ls"],
       reportSchema: IMPLEMENTATION_SCHEMA,
       reportExample: {
@@ -1354,6 +1373,7 @@ export const buildWorkflow = defineWorkflow({
       prompt: testerPrompt,
       projectCwd: workerProjectCwd,
       model: workerModel,
+      extensions: workerExtensions,
       allowedTools: ["read", "bash", "grep", "find", "ls"],
       reportSchema: VERIFICATION_SCHEMA,
       reportExample: {
@@ -1372,6 +1392,7 @@ export const buildWorkflow = defineWorkflow({
       prompt: reviewerPrompt,
       projectCwd: workerProjectCwd,
       model: workerModel,
+      extensions: workerExtensions,
       allowedTools: ["read", "bash", "grep", "find", "ls"],
       reportSchema: REVIEW_SCHEMA,
       reportExample: {

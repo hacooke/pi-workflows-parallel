@@ -641,7 +641,9 @@ export const DEFAULT_CO_AGENT_ALLOWED_TOOLS = ["read", "write", "edit", "bash"] 
  *   Omission means no skill is passed.
  * - `extensions` adds worker extensions after the bridge and the environment
  *   allowlist. It is a list of filesystem paths, not package names, and it
- *   never re-enables the user's default extensions.
+ *   never re-enables the user's default extensions. A resolver is evaluated
+ *   once per attempt, so one run input can add the provider extension every
+ *   worker of that run needs.
  * - `validate` replaces the old `resultSchema` and mirrors `agent()` validation.
  * - `reportSchema`/`reportExample` are the serialisable report contract: the
  *   child `workflow_status` tool enforces the schema before it sends anything,
@@ -677,8 +679,13 @@ export type CoAgentNodeDefinition = WorkflowNodeCommon & {
    * naming a file or a directory; it must exist. `noDefaultExtensions: true`
    * stays in force, so the worker never inherits user default extensions. Use
    * this for a provider extension a worker model needs. See `docs/CO_AGENT.md`.
+   *
+   * A resolver is evaluated once per attempt with the normal node context, so a
+   * run input can add the extensions every worker of that run needs; its result
+   * is shape-checked, resolved, and probed before the launch intent, exactly as
+   * a static list is.
    */
-  extensions?: string[];
+  extensions?: string[] | ((context: WorkflowNodeContext) => MaybePromise<string[] | undefined>);
   /** Prompt function, evaluated once per attempt. */
   prompt: (context: WorkflowNodeContext) => MaybePromise<string>;
   /**
@@ -1016,9 +1023,16 @@ export type WorkflowNodeSnapshot = {
   skills?: string[];
   /**
    * Extra worker extension paths as authored. The bridge and the environment
-   * allowlist are computed at spawn time and are not part of this snapshot.
+   * allowlist are computed at spawn time and are not part of this snapshot. A
+   * resolver's value stays live-only, like `model`.
    */
   extensions?: string[];
+  /**
+   * True when `extensions` is a resolver. The snapshot then omits the value, so
+   * a durable record never stores an extension list that only a run input can
+   * choose.
+   */
+  extensionsDynamic?: boolean;
   /** Co-agent authored worker model; a resolver value stays live-only. */
   model?: string;
   /**

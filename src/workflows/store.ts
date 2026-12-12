@@ -6359,8 +6359,14 @@ function snapshotNode(
     }
     if (node.skills !== undefined) common.skills = [...node.skills];
     // Authored extension paths only: the bridge and the environment allowlist
-    // are spawn-time inputs and stay out of the durable snapshot.
-    if (node.extensions !== undefined) common.extensions = [...node.extensions];
+    // are spawn-time inputs and stay out of the durable snapshot. A resolver is
+    // recorded as the dynamic flag, like `modelDynamic`, so the same definition
+    // digests the same whatever a run input chooses.
+    if (typeof node.extensions === "function") {
+      common.extensionsDynamic = true;
+    } else if (node.extensions !== undefined) {
+      common.extensions = [...node.extensions];
+    }
     if (node.allowedTools !== undefined) common.allowedTools = [...node.allowedTools];
     if (typeof node.model === "string") {
       common.model = node.model;

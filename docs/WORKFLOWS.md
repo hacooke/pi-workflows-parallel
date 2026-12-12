@@ -782,7 +782,12 @@ are absolute or relative to the resolved `projectCwd`, must exist, and are
 loaded after the workflow bridge and the environment allowlist
 `PI_WORKFLOWS_CO_AGENT_EXTENSIONS`. A worker never inherits the user's default
 extensions; see
-[worker extensions](CO_AGENT.md#worker-extensions). `reportSchema` declares the completed report
+[worker extensions](CO_AGENT.md#worker-extensions). The list accepts a resolver
+with the node context shape of `prompt`, so one run input can add the extension
+every worker of that run needs; it runs in the same pre-launch step and its
+result goes through the same shape rule, resolution, and probe, and the
+definition snapshot records `extensionsDynamic: true` instead of a value only a
+run input can choose. `reportSchema` declares the completed report
 `data` shape once: the `workflow_status` tool rejects invalid data with the
 exact failing paths so the worker can retry, and the engine re-checks the same
 schema before `validate` runs. Every node must declare `reportSchema`, or opt
@@ -1185,6 +1190,21 @@ the exact identity whenever the user named one. An empty value, a value with
 whitespace, or anything that is not exactly one `provider/model` pair is
 rejected at start with a message naming the expected shape, because a near miss
 would silently become the fallback model again.
+`extensions` is optional and lists the Pi extension paths every worker of the
+run must load, in authored order. Each entry is a filesystem path, absolute or
+relative to `projectCwd`, never a package name: a provider extension a
+`model` needs, such as an `opencode-go` provider supplied by an extension file.
+The start parses it with the same shared rule a co-agent node uses, so an empty
+entry, a whitespace-only entry, a `..` segment, a duplicate, a non-string entry,
+or a non-array is rejected with that rule's own wording. Existence, file or
+directory with an entry point, and the resolved absolute path are checked again
+before each worker's launch intent, so a path the run authored but cannot use
+spawns no worker and leaves no attempt row. Omitted means no run-level
+extension. A worker loads three sources in this order: the workflow bridge,
+then the server environment allowlist `PI_WORKFLOWS_CO_AGENT_EXTENSIONS`, then
+this input. The input supplements those two and never replaces them, and a
+repeated path is loaded once. It reaches every worker through one resolver, so
+the four nodes cannot disagree about it.
 Unknown input fields are rejected.
 
 `approvalMode` is `"human"` (default) or `"none"`. `"human"` keeps both
@@ -1265,16 +1285,22 @@ The graph:
    a guessed path, and every attempt re-derives and re-validates the directory.
    Every worker model comes from one resolver over the run input as well, so all
    four nodes carry the run's `model` when it supplied one and none of them can
-   drift to a hardcoded identity.
+   drift to a hardcoded identity. The run's `extensions` reach all four workers
+   through the same kind of resolver, applied in the node's own pre-launch step
+   after the bridge and the environment allowlist.
 
 The accepted result uses `schema: "pi-workflows.build-report.v1"`,
 `status: "accepted"`, `approvalMode: "human"`, `accepted: true`, and
 `acceptedBy: "human"`, and carries the task, project directory, base branch,
-scope, authority, `workerModel`, validated plan, implementation, verification,
-review, both human decisions, the commit outcome, and per-step round counts.
+scope, authority, `workerModel`, `workerExtensions`, validated plan,
+implementation, verification, review, both human decisions, the commit outcome,
+and per-step round counts.
 `workerModel` is the model the run requested for its workers: the input value
 when it supplied one, and `null` when it did not, which means each worker
-resolved its own default. It is required in all four results so a reader can
+resolved its own default. `workerExtensions` is the run's own extension list in
+authored order, and `[]` means the run authored none, so every worker loaded the
+bridge and the server environment allowlist only. Both fields are required in
+all four results so a reader can
 always tell which model produced the evidence they are reading. The unaccepted
 result uses the same schema with `status: "unaccepted"`, `approvalMode: "none"`, a `note` that
 states the independent reviewing agent approved the change and no person accepted it,

@@ -13,6 +13,7 @@
 import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 import path from "node:path";
+import { coAgentExtensionShapeIssues } from "../workflows/co-agent/extensions.js";
 import { CO_AGENT_MODEL_SHAPE, coAgentModelViolation } from "../workflows/co-agent/model.js";
 import { hasParentSegment } from "../workflows/path-rules.js";
 
@@ -70,6 +71,26 @@ export function parseBuildWorkerModel(value: unknown, label = "build model"): st
 }
 
 /**
+ * The extension paths every worker of this run must load, in authored order.
+ *
+ * The rule is the engine's own `co-agent.extensions` shape rule, not a copy, so
+ * the value a build run accepts and the value a co-agent node accepts cannot
+ * disagree about an empty entry, a `..` segment, a duplicate, or a non-string.
+ * Existence, file-versus-directory, and the resolved absolute path are checked
+ * again by the node runtime before each worker's launch intent, so a path that
+ * disappears between start and launch still spawns nothing.
+ *
+ * Omitted means no workflow-specific extension: every worker loads the bridge
+ * and the server environment allowlist only.
+ */
+export function parseBuildExtensions(value: unknown): string[] {
+  if (value === undefined) return [];
+  const firstIssue = coAgentExtensionShapeIssues(value)[0];
+  if (firstIssue !== undefined) throw new Error(`build ${firstIssue}`);
+  return [...(value as string[])];
+}
+
+/**
  * The durable report spelling. `null` is meaningful: each worker resolved its
  * own default model, which is what a run that omits `model` still does.
  */
@@ -79,6 +100,25 @@ export function parseReportWorkerModel(value: unknown, label: string): string | 
     throw new Error(`${label} workerModel must be ${CO_AGENT_MODEL_SHAPE} or null`);
   }
   return parseBuildWorkerModel(value, `${label} workerModel`);
+}
+
+/**
+ * The durable extension spelling: the run's own list, and `[]` when it authored
+ * none. The shared extension rule decides what a usable entry is, so a report
+ * cannot record an entry the start would have rejected.
+ */
+export function parseReportWorkerExtensions(value: unknown, label: string): string[] {
+  if (value === undefined) {
+    throw new Error(`${label} workerExtensions must be an array of filesystem paths`);
+  }
+  const firstIssue = coAgentExtensionShapeIssues(value)[0];
+  if (firstIssue !== undefined) {
+    // The shared rule names its own field `extensions`; this durable field is
+    // `workerExtensions`, so one rename makes the message name what a reader of
+    // the report actually sees. The rule itself is unchanged.
+    throw new Error(`${label} ${firstIssue.replace(/^extensions/u, "workerExtensions")}`);
+  }
+  return [...(value as string[])];
 }
 
 /**
@@ -103,6 +143,11 @@ export type BuildInput = {
    * resolves its own default, which is the behaviour every earlier run had.
    */
   model?: string;
+  /**
+   * Extension paths every worker of this run must load. Empty means each worker
+   * loads the bridge and the server environment allowlist only.
+   */
+  extensions: string[];
 };
 
 export type BuildPlan = {
@@ -176,6 +221,13 @@ export type BuildRounds = {
  */
 export type BuildWorkerModel = string | null;
 
+/**
+ * The extensions a report is evidence from: the run's own `extensions` input in
+ * authored order. An empty array records that the run supplied none, so every
+ * worker loaded the bridge and the server environment allowlist only.
+ */
+export type BuildWorkerExtensions = string[];
+
 export type BuildAccepted = {
   schema: typeof BUILD_REPORT_SCHEMA;
   status: "accepted";
@@ -183,6 +235,7 @@ export type BuildAccepted = {
   accepted: true;
   acceptedBy: "human";
   workerModel: BuildWorkerModel;
+  workerExtensions: BuildWorkerExtensions;
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -258,6 +311,7 @@ export type BuildUnaccepted = {
    */
   note: string;
   workerModel: BuildWorkerModel;
+  workerExtensions: BuildWorkerExtensions;
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -277,6 +331,7 @@ export type BuildStopped = {
   approvalMode: BuildApprovalMode;
   reason: BuildStoppedReason;
   workerModel: BuildWorkerModel;
+  workerExtensions: BuildWorkerExtensions;
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -292,6 +347,7 @@ export type BuildBlocked = {
   approvalMode: BuildApprovalMode;
   reason: BuildBlockedReason;
   workerModel: BuildWorkerModel;
+  workerExtensions: BuildWorkerExtensions;
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -453,12 +509,16 @@ export function parseBuildInput(value: unknown): BuildInput {
       "maxRepairRounds",
       "nodeTimeoutMinutes",
       "model",
+      "extensions",
     ],
     "build input",
   );
   // Parsed before anything expensive so a near miss fails at start, not after a
   // worker has already spawned on the wrong model.
   const model = input.model === undefined ? undefined : parseBuildWorkerModel(input.model);
+  // Shape-checked here with the shared co-agent rule; the node runtime resolves
+  // and probes every path again before each worker's launch intent.
+  const extensions = parseBuildExtensions(input.extensions);
   const approvalMode = parseBuildApprovalMode(input.approvalMode);
   // Validate the field before it can be short-circuited by the mode, so a
   // malformed value is rejected instead of silently coerced to false.
@@ -505,6 +565,7 @@ export function parseBuildInput(value: unknown): BuildInput {
     maxRepairRounds,
     nodeTimeoutMinutes,
     ...(model === undefined ? {} : { model }),
+    extensions,
   };
 }
 
@@ -695,6 +756,7 @@ function parseReportBase(value: Record<string, unknown>): {
   authority: BuildAuthority;
   approvalMode: BuildApprovalMode;
   workerModel: BuildWorkerModel;
+  workerExtensions: BuildWorkerExtensions;
   rounds: BuildRounds;
 } {
   if (value.approvalMode === undefined) {
@@ -708,6 +770,7 @@ function parseReportBase(value: Record<string, unknown>): {
     authority: parseBuildAuthority(value.authority),
     approvalMode: parseBuildApprovalMode(value.approvalMode),
     workerModel: parseReportWorkerModel(value.workerModel, "build report"),
+    workerExtensions: parseReportWorkerExtensions(value.workerExtensions, "build report"),
     rounds: parseBuildRounds(value.rounds),
   };
 }
@@ -738,6 +801,7 @@ const UNFINISHED_REPORT_KEYS = [
   "scope",
   "authority",
   "workerModel",
+  "workerExtensions",
   "plan",
   "implementation",
   "verification",
@@ -756,6 +820,7 @@ export function parseBuildAccepted(value: unknown): BuildAccepted {
       "accepted",
       "acceptedBy",
       "workerModel",
+      "workerExtensions",
       "task",
       "projectCwd",
       "baseBranch",
@@ -823,6 +888,7 @@ export function parseBuildUnaccepted(value: unknown): BuildUnaccepted {
       "acceptedBy",
       "note",
       "workerModel",
+      "workerExtensions",
       "task",
       "projectCwd",
       "baseBranch",

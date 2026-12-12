@@ -439,9 +439,14 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId?: str
   if (skillIssues.length > 0) {
     failNode(nodeId, "skills", `node ${label} ${skillIssues[0]}`);
   }
-  const extensionIssues = coAgentExtensionShapeIssues(node.extensions);
-  if (extensionIssues.length > 0) {
-    failNode(nodeId, "extensions", `node ${label} ${extensionIssues[0]}`);
+  // A resolver is checked when it runs: only the runtime knows the run input and
+  // the earlier node outputs it reads. A static list gets the shape rule the
+  // runtime applies to a resolved one, before any path is probed.
+  if (typeof node.extensions !== "function") {
+    const extensionIssues = coAgentExtensionShapeIssues(node.extensions);
+    if (extensionIssues.length > 0) {
+      failNode(nodeId, "extensions", `node ${label} ${extensionIssues[0]}`);
+    }
   }
   if (typeof node.prompt !== "function") {
     failNode(nodeId, "prompt", `node ${label} requires a prompt function`);

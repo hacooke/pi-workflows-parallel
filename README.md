@@ -278,7 +278,11 @@ happens only when `authority.commit` is true and a person accepted the change;
 the unattended mode rejects commit authority. An optional `model` input
 (`"<provider>/<model-id>"`) pins all four workers to one exact identity; when it
 is omitted, each worker resolves its own default and the result records
-`workerModel: null`.
+`workerModel: null`. An optional `extensions` input lists Pi extension paths
+every worker must load, so a provider supplied by an extension is reachable from
+a build worker; the entries are added after the workflow bridge and the server
+environment allowlist and never replace them, and the result records them as
+`workerExtensions`, with `[]` when the run authored none.
 Separate concurrent builds need separate project directories. See
 [docs/WORKFLOWS.md](docs/WORKFLOWS.md#built-in-build) and the `build` skill.
 
