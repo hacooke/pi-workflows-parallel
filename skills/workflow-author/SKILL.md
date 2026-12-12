@@ -54,7 +54,8 @@ When this skill is loaded inside a workflow step, complete that step. Do not sta
 3. Add or remove nodes and edges until every node is reachable from `startAt` and at least one node has no outgoing edge. A workflow mounted by another workflow must also name its terminal nodes in `exits`.
 4. Validate. Fix every error; a warning does not block a start, but read it.
 5. Add a `skills` field only when the worker needs a skill that already exists. An entry is a filesystem path, never a skill name: a directory containing `SKILL.md`, or one Markdown skill file. The template ships no skill path on purpose, because a placeholder that exists nowhere would fail only once the worker launches. Remove the field again when the worker needs no skill.
-6. Start once, with the complete input.
+6. Add an `extensions` field only when the worker needs a Pi extension that already exists, most often a provider extension the node's `model` needs. An entry is a filesystem path, never a package name: an extension file or a directory containing one, absolute or relative to the resolved `projectCwd`. The worker never inherits the user's default extensions, so a provider that only an extension authenticates must be named here.
+7. Start once, with the complete input.
 
 ## Validate before start
 
@@ -64,11 +65,11 @@ Use the `workflow` tool with `action: "validate"`, or the same check from a term
 pi-workflows workflow validate ./my.workflow.ts --input-json @input.json
 ```
 
-Validation reports every structural authoring fault the shared graph collector yields, with a stable code, the offending node, and the offending field. `start` and `validate` run the same collector: `validate` reports every fault, and starting a run throws the first. A composition or definition fault stops the report there; otherwise the report also names every unusable static `projectCwd` and skill path, one diagnostic per node. A `projectCwd` resolver is checked before the worker starts, because only the run knows the directory. Warnings never fail the check. The test scaffold at [examples/workflows/authoring-template.test.ts](../../examples/workflows/authoring-template.test.ts) runs the same check through `validateWorkflowRef` and asserts the result is clean, which is the fastest check while editing.
+Validation reports every structural authoring fault the shared graph collector yields, with a stable code, the offending node, and the offending field. `start` and `validate` run the same collector: `validate` reports every fault, and starting a run throws the first. A composition or definition fault stops the report there; otherwise the report also names every unusable static `projectCwd`, skill path, and extension path, one diagnostic per node. A `projectCwd` resolver is checked before the worker starts, because only the run knows the directory. Warnings never fail the check. The test scaffold at [examples/workflows/authoring-template.test.ts](../../examples/workflows/authoring-template.test.ts) runs the same check through `validateWorkflowRef` and asserts the result is clean, which is the fastest check while editing.
 
 Codes you will meet most:
 
-- `invalidNodeField` on `reportSchema`, `reportExample`, `validate`, `skills`, `projectCwd`, or `allowedTools` — a co-agent report contract, node field, worker directory, or skill path is missing or malformed.
+- `invalidNodeField` on `reportSchema`, `reportExample`, `validate`, `skills`, `extensions`, `projectCwd`, or `allowedTools` — a co-agent report contract, node field, worker directory, skill path, or extension path is missing or malformed.
 - `duplicateNodeId` — an include mount name collides with a node id.
 - `unknownNodeReference`, `missingStartNode`, `multipleOutgoingEdges` — an edge or `startAt` names no node, or one node declares two outgoing edges.
 - `unreachableNode` — a node no path from `startAt` reaches; one diagnostic per node.
@@ -79,6 +80,7 @@ Codes you will meet most:
 
 - **Report contract.** `reportSchema` is a small JSON Schema subset (`type`, `properties`, `required`, `additionalProperties: false`, `enum`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `allOf`, `if`/`then`). `reportExample` is guidance shown to the worker and must itself satisfy the schema. `validate` runs on the accepted data and needs a typed schema; it is rejected on a message-only node. Read [docs/CO_AGENT.md](../../docs/CO_AGENT.md) for the full contract.
 - **Skill paths.** A skill entry is a filesystem path, never a skill name: a directory containing `SKILL.md`, or one Markdown skill file. A relative path resolves against the node's resolved `projectCwd`; no entry may contain a `..` segment, and the same skill may not be listed twice. A static `projectCwd` and its skill paths are checked by `validate` and before a start; a `projectCwd` resolver is checked before the worker starts, because only the run knows the directory.
+- **Extension paths.** An extension entry is a filesystem path, never a package name: a Pi extension file, or a directory containing one. A relative path resolves against the node's resolved `projectCwd`; no entry may contain a `..` segment, and the same extension may not be listed twice. The worker loads the bridge, then the environment allowlist `PI_WORKFLOWS_CO_AGENT_EXTENSIONS`, then these entries, deduplicated by resolved path. A worker never inherits the user's default extensions, so a provider that only an extension authenticates must be named here.
 - **Role.** `role` is an optional display label for progress and the viewer. It is not a capability, it is never inserted into the worker prompt, and omission falls back to the node id.
 - **Timeouts and bounds.** Set an explicit `timeoutMs` on model and shell work and `maxSteps` on the workflow. Never leave an unbounded loop.
 - **Purity.** Keep `compute` pure. Put external effects in agent, function-action, or shell-action nodes.

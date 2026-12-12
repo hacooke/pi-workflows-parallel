@@ -637,6 +637,7 @@ function wrapNode(
             : projectCwd,
         prompt: (context: WorkflowNodeContext) => node.prompt(project(context)),
         ...(node.skills === undefined ? {} : { skills: [...node.skills] }),
+        ...(node.extensions === undefined ? {} : { extensions: [...node.extensions] }),
         ...(node.model === undefined ? {} : { model: node.model }),
         ...(node.thinking === undefined ? {} : { thinking: node.thinking }),
         ...(node.validate !== undefined

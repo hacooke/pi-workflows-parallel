@@ -1,5 +1,6 @@
 import path from "node:path";
 import { authoringError, type WorkflowAuthoringProblem } from "./authoring-error.js";
+import { coAgentExtensionShapeIssues } from "./co-agent/extensions.js";
 import { coAgentReportContract, coAgentReportOptOutIssues } from "./co-agent/report-contract.js";
 import {
   coAgentReportDataIssues,
@@ -436,6 +437,10 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId?: str
   const skillIssues = coAgentSkillShapeIssues(node.skills);
   if (skillIssues.length > 0) {
     failNode(nodeId, "skills", `node ${label} ${skillIssues[0]}`);
+  }
+  const extensionIssues = coAgentExtensionShapeIssues(node.extensions);
+  if (extensionIssues.length > 0) {
+    failNode(nodeId, "extensions", `node ${label} ${extensionIssues[0]}`);
   }
   if (typeof node.prompt !== "function") {
     failNode(nodeId, "prompt", `node ${label} requires a prompt function`);

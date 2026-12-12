@@ -11,6 +11,7 @@ import type {
 import { beforeAll, describe, expect, it } from "vitest";
 import { canonicalJson } from "../src/state/json.js";
 import { type CoAgentClient } from "../src/workflows/co-agent/client.js";
+import { CO_AGENT_EXTENSIONS_ENV } from "../src/workflows/co-agent/extensions.js";
 import {
   coAgentOrchestratorKey,
   coAgentSpawnHash,
@@ -81,6 +82,13 @@ let projectDir: string;
 /** Absolute path of one skill directory created under the worker directory. */
 function skillPath(name: string): string {
   return path.join(projectDir, "skills", name);
+}
+
+/** Write one fake extension file and return its absolute path (HCO-156). */
+function extensionPath(file: string): string {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, "export default function fakeExtension() {}\n");
+  return file;
 }
 
 beforeAll(async () => {
@@ -675,6 +683,97 @@ describe("runCoAgentNode spawn", () => {
       skillPath("python-tests"),
       skillPath("coder"),
     ]);
+  });
+
+  it("gives the worker only the bridge by default, never the user's extensions", async () => {
+    const state = await scenario();
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    const spawn = state.calls.spawns[0];
+    // `noDefaultExtensions` stays true and the computed list is the bridge
+    // alone: a workflow extension added to the worker would duplicate tools and
+    // could re-register the workflow itself.
+    expect(spawn?.extensions).toEqual([workflowStatusBridgePath()]);
+    expect(spawn?.noDefaultExtensions).toBe(true);
+    // Nothing but the required child variables is forwarded into the process.
+    expect(Object.keys(spawn?.env ?? {}).sort()).toEqual(
+      [
+        CO_AGENT_REPORT_SCHEMA_ENV,
+        CO_AGENT_SESSION_DIR_ENV,
+        CO_AGENT_SESSION_SPOOL_ENV,
+        "PI_CO_AGENT_BACKEND",
+        "PI_CO_AGENT_STATE_DIR",
+      ].sort(),
+    );
+  });
+
+  it("loads environment defaults, then node extensions, after the bridge", async () => {
+    const defaultsDir = await makeTempDir("co-agent-extension-defaults");
+    const defaultExtension = extensionPath(path.join(defaultsDir, "provider.js"));
+    const nodeExtension = extensionPath(path.join(projectDir, "ext", "workflow.js"));
+    const state = await scenario({ node: { extensions: ["ext/workflow.js"] } });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state, {
+      extensionsEnv: { [CO_AGENT_EXTENSIONS_ENV]: JSON.stringify([defaultExtension]) },
+    });
+
+    expect(state.calls.spawns[0]?.extensions).toEqual([
+      workflowStatusBridgePath(),
+      defaultExtension,
+      nodeExtension,
+    ]);
+    // The provider extension is an ordinary spawn parameter: no pi-co-agent
+    // change is needed to reach the child's `--extension` flags.
+    expect(state.calls.spawns[0]?.noDefaultExtensions).toBe(true);
+  });
+
+  it("deduplicates a repeated bridge or default without reordering", async () => {
+    const defaultsDir = await makeTempDir("co-agent-extension-dedupe");
+    const defaultExtension = extensionPath(path.join(defaultsDir, "provider.js"));
+    const own = extensionPath(path.join(projectDir, "ext", "own.js"));
+    const state = await scenario({
+      node: { extensions: [workflowStatusBridgePath(), defaultExtension, "ext/own.js"] },
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state, {
+      extensionsEnv: { [CO_AGENT_EXTENSIONS_ENV]: JSON.stringify([defaultExtension]) },
+    });
+
+    expect(state.calls.spawns[0]?.extensions).toEqual([
+      workflowStatusBridgePath(),
+      defaultExtension,
+      own,
+    ]);
+  });
+
+  it("fails before the launch intent when an extension path is unusable", async () => {
+    const state = await scenario({ node: { extensions: ["ext/missing.js"] } });
+
+    const error = await rejection(run(state, { extensionsEnv: {} }));
+
+    expect(error.message).toMatch(/extension "ext\/missing\.js".* does not exist/);
+    // No launch row and no worker: the check runs before both. Only the run's
+    // own orchestrator inbox exists, which the runtime creates before recovery.
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.begin).toEqual([]);
+  });
+
+  it("fails before the launch intent when the environment allowlist is malformed", async () => {
+    const state = await scenario();
+
+    const error = await rejection(
+      run(state, { extensionsEnv: { [CO_AGENT_EXTENSIONS_ENV]: "[1]" } }),
+    );
+
+    expect(error.message).toContain(
+      `Co-agent node ${NODE_ID} cannot use ${CO_AGENT_EXTENSIONS_ENV}`,
+    );
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.begin).toEqual([]);
   });
 
   it("unions the comms tools onto an explicit allowlist without duplicating them", async () => {
