@@ -1,3 +1,4 @@
+import { assertStaticCoAgentSkills } from "./co-agent/skills.js";
 import { compileWorkflowDefinition, isCompiledWorkflow } from "./composition.js";
 import { assertValidWorkflowDefinitionShape } from "./schema.js";
 import type { WorkflowDefinition, WorkflowEdge, WorkflowNodeResult } from "./types.js";
@@ -9,6 +10,10 @@ import type { WorkflowDefinition, WorkflowEdge, WorkflowNodeResult } from "./typ
 export function validateWorkflowDefinition(workflow: WorkflowDefinition): void {
   const executable = isCompiledWorkflow(workflow) ? workflow : compileWorkflowDefinition(workflow);
   assertValidWorkflowDefinitionShape(executable, { compiled: true });
+  // Static skill paths are checked here, on the executable definition, so a
+  // missing or unusable skill fails start and validate before a run row exists.
+  // A dynamic projectCwd is checked by the runtime before its launch intent.
+  assertStaticCoAgentSkills(executable);
   if (!Object.hasOwn(executable.nodes, executable.startAt)) {
     throw new Error(`Workflow start node is missing: ${executable.startAt}`);
   }

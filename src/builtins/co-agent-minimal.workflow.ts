@@ -6,8 +6,11 @@
  *    explicit `projectCwd` the caller passes, with no skill;
  * 2. the worker completes the task in the prompt and sends a terminal report
  *    through the `workflow_status` tool;
- * 3. the finish node returns the accepted report state, message, and data.
+ * 3. the finish node returns the accepted report state and message.
  *
+ * The report is deliberately message-only (`reportData: "none"`): this example
+ * teaches the smallest contract, and a message-only node rejects report `data`
+ * instead of accepting an untyped payload.
  * The node keeps the worker when the attempt fails so the work can be
  * inspected, and removes it on success. A missing terminal report follows the
  * default reminder policy: the worker is nudged, then the node fails clearly.
@@ -112,7 +115,7 @@ function workerPrompt(context: WorkflowNodeContext): string {
     "Reporting contract:",
     '- Use the workflow_status tool while you work, with state "working", or "blocked" when you need a decision.',
     '- Finish with exactly one terminal report: state "completed" with a message that names what changed and which checks you ran, or state "failed" with the reason you could not complete the task.',
-    "- Put reusable structured output in the report data field when the task asks for it.",
+    "- This step is message-only: put the outcome in the message. The workflow_status tool rejects any data field.",
     "- The workflow completes only on that terminal report. A chat reply, an idle pause, or stopping without a report is not a result.",
     "- Do not call workflow_status again after a terminal report.",
   ].join("\n");
@@ -147,6 +150,9 @@ export const coAgentMinimalWorkflow = defineWorkflow({
     [WORK_NODE]: coAgent({
       role: "worker",
       prompt: workerPrompt,
+      // Explicit message-only report contract: there is no sensible typed shape
+      // for an arbitrary task, and an omitted schema is invalid.
+      reportData: "none",
       // Resolved per attempt: the caller can point the worker at a worktree
       // through the optional input, and omission keeps the run's project
       // directory. The runtime re-validates the value before it records the

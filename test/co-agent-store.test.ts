@@ -596,6 +596,7 @@ describe("co-agent attempt store", () => {
         role: "settler",
         prompt: () => "settle it",
         projectCwd: await makeTempDir("co-agent-store-project"),
+        reportData: "none",
         recovery: "idempotent",
       }),
       {
@@ -721,6 +722,7 @@ describe("co-agent attempt store", () => {
         role: "settler",
         prompt: () => "settle it",
         projectCwd: await makeTempDir("co-agent-store-launch"),
+        reportData: "none",
       }),
       {
         input: null,

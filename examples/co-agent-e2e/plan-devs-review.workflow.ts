@@ -16,6 +16,43 @@ const worker = scenarioWorker(runtime);
 
 const DEVELOPER_FILES = ["dev-1.txt", "dev-2.txt", "dev-3.txt"] as const;
 
+const PLAN_REPORT_SCHEMA = {
+  type: "object",
+  properties: {
+    planPath: { type: "string", minLength: 1 },
+    developers: {
+      type: "array",
+      items: { type: "string", minLength: 1 },
+      minItems: DEVELOPER_FILES.length,
+      maxItems: DEVELOPER_FILES.length,
+    },
+  },
+  required: ["planPath", "developers"],
+  additionalProperties: false,
+};
+
+const DEVELOPER_REPORT_SCHEMA = {
+  type: "object",
+  properties: { file: { type: "string", minLength: 1 } },
+  required: ["file"],
+  additionalProperties: false,
+};
+
+const REVIEW_REPORT_SCHEMA = {
+  type: "object",
+  properties: {
+    planPresent: { type: "boolean" },
+    files: {
+      type: "array",
+      items: { type: "string", minLength: 1 },
+      minItems: DEVELOPER_FILES.length,
+      maxItems: DEVELOPER_FILES.length,
+    },
+  },
+  required: ["planPresent", "files"],
+  additionalProperties: false,
+};
+
 function planValidator(data: unknown): { planPath: string; developers: string[] } {
   const record = reportDataObject(data, "the plan report") as {
     planPath?: unknown;
@@ -79,6 +116,7 @@ export default defineWorkflow({
           'state "completed", message "plan written", data {"planPath":"plan.md","developers":["dev-1","dev-2","dev-3"]} (a JSON object, not a string)',
         ].join("\n"),
       allowedTools: ["write"],
+      reportSchema: PLAN_REPORT_SCHEMA,
       validate: planValidator,
       workerRetention: "never",
       timeoutMs: runtime.timeoutMs,
@@ -88,6 +126,7 @@ export default defineWorkflow({
       role: "developer 1",
       prompt: () => developerPrompt("dev-1.txt", "dev-1"),
       allowedTools: ["read", "write"],
+      reportSchema: DEVELOPER_REPORT_SCHEMA,
       validate: (data) => reportDataObject(data, "the developer report"),
       workerRetention: "never",
       timeoutMs: runtime.timeoutMs,
@@ -97,6 +136,7 @@ export default defineWorkflow({
       role: "developer 2",
       prompt: () => developerPrompt("dev-2.txt", "dev-2"),
       allowedTools: ["read", "write"],
+      reportSchema: DEVELOPER_REPORT_SCHEMA,
       validate: (data) => reportDataObject(data, "the developer report"),
       workerRetention: "never",
       timeoutMs: runtime.timeoutMs,
@@ -106,6 +146,7 @@ export default defineWorkflow({
       role: "developer 3",
       prompt: () => developerPrompt("dev-3.txt", "dev-3"),
       allowedTools: ["read", "write"],
+      reportSchema: DEVELOPER_REPORT_SCHEMA,
       validate: (data) => reportDataObject(data, "the developer report"),
       workerRetention: "never",
       timeoutMs: runtime.timeoutMs,
@@ -123,6 +164,7 @@ export default defineWorkflow({
           'state "completed", message "review done", data {"planPresent":true,"files":["dev-1.txt","dev-2.txt","dev-3.txt"]} (a JSON object, not a string)',
         ].join("\n"),
       allowedTools: ["read"],
+      reportSchema: REVIEW_REPORT_SCHEMA,
       validate: reviewValidator,
       workerRetention: "never",
       timeoutMs: runtime.timeoutMs,

@@ -54,12 +54,21 @@ change.
 import { coAgent, compute, defineWorkflow } from "@hacooke/pi-workflows-parallel";
 
 const worker = coAgent({
+  // Optional display label. Omission falls back to the node id.
   role: "fixer",
   prompt: ({ input }) => `Fix this in the current project: ${(input as { task: string }).task}`,
   // Static path, or a resolver such as `({ input }) => (input as { dir: string }).dir`.
-  projectCwd: "/absolute/path/to/the/worktree",
-  skills: ["sanity-check"],
+  projectCwd: "/absolute/path/to/the-worktree",
+  // Skill paths only: absolute, or relative to the resolved projectCwd.
+  skills: ["/home/me/.agents/skills/reviewer", "skills/format"],
   allowedTools: ["read", "write", "edit", "bash"],
+  // Required: a typed report schema, or the explicit message-only opt-out below.
+  reportSchema: {
+    type: "object",
+    properties: { changed: { type: "array", items: { type: "string" } } },
+    required: ["changed"],
+    additionalProperties: false,
+  },
   validate: (data) => data,
   onMissingReport: "remind",
   maxReportReminders: 2,
@@ -71,25 +80,31 @@ const worker = coAgent({
 `coAgent()` validates the definition immediately, like `agent()` and
 `compute()`.
 
-| Field                | Required | Default                         | Meaning                                                                                                                                                                                                                                                   |
-| -------------------- | -------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `role`               | yes      | —                               | Non-empty human label used in the progress update and viewer. It is not inserted into the worker prompt.                                                                                                                                                  |
-| `prompt`             | yes      | —                               | Prompt function evaluated once per attempt, with the normal node context.                                                                                                                                                                                 |
-| `projectCwd`         | yes      | —                               | Absolute existing worker directory, or a resolver that returns one per attempt. `..` segments are rejected and the resolved value is re-checked. The node never creates a worktree. See [Dynamic worker directory](#dynamic-worker-directory-projectcwd). |
-| `skills`             | no       | none                            | Skill names passed to the worker. Empty or omitted means no skill. Names must be non-empty and unique.                                                                                                                                                    |
-| `allowedTools`       | no       | `read`, `write`, `edit`, `bash` | Exact worker tool allowlist. The runtime always adds `workflow_status`, `message_co_agent_parent`, and `drain_inbox`; listing or removing them is not possible.                                                                                           |
-| `model`              | no       | Pi default                      | Exact provider/model identity for the worker.                                                                                                                                                                                                             |
-| `thinking`           | no       | Pi default                      | One of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.                                                                                                                                                                                         |
-| `validate`           | no       | none                            | Validator for a `completed` report's `data`, before it becomes node output. Runs after `reportSchema`, only on data that already satisfies it. May be async and must return JSON when it returns a value.                                                 |
-| `reportSchema`       | no       | none                            | Serialisable JSON Schema subset for the report's `data`. Enforced by the child `workflow_status` tool and re-checked by the engine. See [Report data contract](#report-data-contract-reportschema).                                                       |
-| `reportExample`      | no       | none                            | One valid example of the report `data`, shown to the worker as guidance. Requires `reportSchema` and must satisfy it.                                                                                                                                     |
-| `timeoutMs`          | no       | engine default (15 minutes)     | Common node deadline enforced by the engine. `null` disables only this deadline. The runtime adds no second deadline.                                                                                                                                     |
-| `statusDetail`       | no       | none                            | Common short label shown while the node runs.                                                                                                                                                                                                             |
-| `onMissingReport`    | no       | `remind`                        | `remind` nudges a live idle worker; `fail` fails immediately when the worker stops without a terminal report.                                                                                                                                             |
-| `maxReportReminders` | no       | `2`                             | Bounded reminder count for `remind`. Integer `0`–`2`. `0` fails immediately with the missing-report error. Rejected when `onMissingReport` is `fail`.                                                                                                     |
-| `workerRetention`    | no       | `never`                         | `never`, `always`, `on-success`, or `on-failure`. Decides whether the worker is closed after the terminal outcome.                                                                                                                                        |
-| `recovery`           | no       | `manual`                        | `manual` stops when a recorded worker provably vanished. `idempotent` allows one clean relaunch under the same attempt when that attempt's own worker vanished.                                                                                           |
-| `backendOptions`     | no       | none                            | Plain-JSON, backend-specific spawn options. Keys must be non-empty; the object is cloned into a composed definition. The workflow never interprets these values.                                                                                          |
+| Field                | Required | Default                         | Meaning                                                                                                                                                                                                                                                                                        |
+| -------------------- | -------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `role`               | no       | node id, then `co-agent`        | Display label used in the progress update and viewer. It is not a capability, is never inserted into the worker prompt, and grants nothing. The viewer never renders an empty label.                                                                                                           |
+| `prompt`             | yes      | —                               | Prompt function evaluated once per attempt, with the normal node context. This is the behavioural authority; `role` and `skills` only label the worker and load files.                                                                                                                         |
+| `projectCwd`         | yes      | —                               | Absolute existing worker directory, or a resolver that returns one per attempt. `..` segments are rejected and the resolved value is re-checked. The node never creates a worktree. See [Dynamic worker directory](#dynamic-worker-directory-projectcwd).                                      |
+| `skills`             | no       | none                            | Skill **filesystem paths**, never names. Each entry is absolute or relative to the resolved `projectCwd`, must be unique and non-empty, and must be a directory containing `SKILL.md` or a Markdown skill file. Traversal and missing paths are rejected before launch. See [Skills](#skills). |
+| `allowedTools`       | no       | `read`, `write`, `edit`, `bash` | Exact worker tool allowlist. The runtime always adds `workflow_status`, `message_co_agent_parent`, and `drain_inbox`; listing or removing them is not possible.                                                                                                                                |
+| `model`              | no       | Pi default                      | Exact provider/model identity for the worker.                                                                                                                                                                                                                                                  |
+| `thinking`           | no       | Pi default                      | One of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.                                                                                                                                                                                                                              |
+| `validate`           | no       | none                            | Validator for a `completed` report's `data`, before it becomes node output. Runs after `reportSchema`, only on data that already satisfies it. May be async and must return JSON when it returns a value.                                                                                      |
+| `reportSchema`       | yes\*    | —                               | Serialisable JSON Schema subset for the report's `data`, or the explicit message-only opt-out `null`. Enforced by the child `workflow_status` tool and re-checked by the engine. See [Report data contract](#report-data-contract-reportschema).                                               |
+| `reportData`         | no       | —                               | Authoring spelling of the opt-out: `"none"` means the same contract as `reportSchema: null`. `coAgent()` normalises it, so the snapshot and runtime hold one durable value. Any other value is rejected.                                                                                       |
+| `reportExample`      | no       | none                            | One valid example of the report `data`, shown to the worker as guidance. Requires a non-null `reportSchema` and must satisfy it.                                                                                                                                                               |
+| `timeoutMs`          | no       | engine default (15 minutes)     | Common node deadline enforced by the engine. `null` disables only this deadline. The runtime adds no second deadline.                                                                                                                                                                          |
+| `statusDetail`       | no       | none                            | Common short label shown while the node runs.                                                                                                                                                                                                                                                  |
+| `onMissingReport`    | no       | `remind`                        | `remind` nudges a live idle worker; `fail` fails immediately when the worker stops without a terminal report.                                                                                                                                                                                  |
+| `maxReportReminders` | no       | `2`                             | Bounded reminder count for `remind`. Integer `0`–`2`. `0` fails immediately with the missing-report error. Rejected when `onMissingReport` is `fail`.                                                                                                                                          |
+| `workerRetention`    | no       | `never`                         | `never`, `always`, `on-success`, or `on-failure`. Decides whether the worker is closed after the terminal outcome.                                                                                                                                                                             |
+| `recovery`           | no       | `manual`                        | `manual` stops when a recorded worker provably vanished. `idempotent` allows one clean relaunch under the same attempt when that attempt's own worker vanished.                                                                                                                                |
+| `backendOptions`     | no       | none                            | Plain-JSON, backend-specific spawn options. Keys must be non-empty; the object is cloned into a composed definition. The workflow never interprets these values.                                                                                                                               |
+
+\* `reportSchema` is required unless the node opts out explicitly. An omitted
+`reportSchema` and omitted `reportData` fail definition validation; there is no
+silent untyped fallback. `reportSchema: null` and `reportData: "none"` are the
+two accepted spellings of the same message-only contract.
 
 The old fields `skillPath`, `resultSchema`, `paneRetention`, and
 `blockedRecovery` are rejected rather than ignored. Use `skills`, `validate`,
@@ -100,6 +115,40 @@ raw payload. A validator rejection fails the node: the report is not stored as
 accepted, the message is acknowledged so it cannot redeliver, and the failure
 names the validator error. A `failed` or `aborted` report is a failure
 regardless of `data`.
+
+## Skills
+
+`skills` is a list of filesystem paths, not skill names. Pi resolves each value
+as a path relative to the worker directory, so a bare name such as `reviewer`
+would silently load nothing. There is no name lookup against `~/.agents/skills`
+or `.agents/skills`.
+
+```typescript
+work: coAgent({
+  prompt: () => "Review the change",
+  projectCwd: "/absolute/path/to/the-worktree",
+  skills: [
+    "/home/me/.agents/skills/reviewer",
+    ".agents/skills/format",
+  ],
+  reportData: "none",
+}),
+```
+
+- An absolute entry is used as-is. A relative entry is resolved against the
+  resolved `projectCwd`.
+- An entry must be a non-empty path, and two entries may not resolve to the same
+  skill. A `..` segment is rejected, and a relative entry may not escape
+  `projectCwd`.
+- The target must be a directory containing `SKILL.md`, or a Markdown skill file
+  (the standalone Pi form). A missing path, a non-Markdown file, or a directory
+  without `SKILL.md` is an error, never a silently missing skill.
+- The error names the node, the authored entry, the resolved path, and the rule
+  it broke.
+- A static `projectCwd` is checked by workflow validate and start, before the run
+  row exists. A resolver is checked once per attempt, before the launch intent
+  is recorded, so a failure spawns no worker and leaves no `launching` row. The
+  spawn receives the resolved absolute paths.
 
 ## Dynamic worker directory (`projectCwd`)
 
@@ -114,6 +163,10 @@ work: coAgent({
   projectCwd: ({ input, outputs }) =>
     (outputs.plan as { worktree?: string } | undefined)?.worktree ??
     (input as { worktree: string }).worktree,
+  // Skills resolve against this attempt's directory, so a worktree can carry
+  // its own `.agents/skills` checkout.
+  skills: ["skills/reviewer"],
+  reportData: "none",
 }),
 ```
 
@@ -125,8 +178,8 @@ the parent scope.
 Resolution order and failure rules:
 
 - The resolver runs once per attempt, before the launch intent is recorded, in
-  the same pre-launch step as `prompt` and the node timeout. A throw, a
-  rejection, or an abort there fails the attempt without a `launching` row and
+  the same pre-launch step as `prompt`, `skills`, and the node timeout. A throw,
+  a rejection, or an abort there fails the attempt without a `launching` row and
   without a spawn, so no orphan worker can keep the run inbox busy.
 - The resolved value is re-validated wherever it came from: it must be a
   non-empty string, an absolute path, contain no `..` segment, exist, and be a
@@ -208,7 +261,7 @@ does not replace the workflow's missing-report policy described below.
 
 ## Report data contract (reportSchema)
 
-A node can declare the shape of its report `data` once, so the worker learns
+A typed node declares the shape of its report `data` once, so the worker learns
 about a wrong shape from the tool it just called instead of from a failed node:
 
 ```typescript
@@ -246,14 +299,17 @@ work: coAgent({
 
 Enforcement has three parts, and the prompt is not one of them:
 
-1. **The child tool.** The runner serialises the schema as canonical JSON into
-   the worker environment variable `PI_WORKFLOWS_CO_AGENT_REPORT_SCHEMA` (no temp
-   file). Before sending a **completed** report, the `workflow_status` bridge
-   validates `data` against it and returns a tool error that names **every**
-   failing path with the constraint it broke. Nothing invalid is sent, acked, or
-   committed, so the model can correct the value and call the tool again in the
-   same turn. Progress reports publish updates; their `data` is not the final
-   report and is not checked against this schema.
+1. **The child tool.** The runner serialises the contract into the worker
+   environment variable `PI_WORKFLOWS_CO_AGENT_REPORT_SCHEMA` (no temp file). A
+   typed contract is canonical schema JSON; a message-only node carries a
+   sentinel that rejects every `data` value; an absent value fails closed because
+   the node is invalid. Before sending a **completed** report, the
+   `workflow_status` bridge validates `data` against the typed schema and returns
+   a tool error that names **every** failing path with the constraint it broke.
+   Nothing invalid is sent, acked, or committed, so the model can correct the
+   value and call the tool again in the same turn. Progress reports publish
+   updates; their `data` is not the final report and is not checked against the
+   typed schema. A message-only node rejects `data` in every state.
 2. **The engine.** The same validator runs again on the raw payload before
    `validate` and before the terminal commit, and on the replay path of an accepted
    report. A bridge that is missing, bypassed, or older than the node contract
@@ -264,8 +320,23 @@ Enforcement has three parts, and the prompt is not one of them:
    prompt as guidance, so a correct first report is likely. Prompt text alone never
    accepts or rejects anything.
 
-Omission keeps the previous behaviour: with no `reportSchema`, `data` is only
-bounded (64 KiB plain JSON) and `validate` alone decides.
+Every co-agent node declares one report contract. There are three states:
+
+- **typed**: a non-null `reportSchema`. `data` is checked against it by the
+  child tool and again by the engine.
+- **message-only**: the explicit `reportSchema: null` opt-out, or the authoring
+  spelling `reportData: "none"`. Any `data` is rejected by the child tool with an
+  error naming the opt-out, and the engine rejects the same payload if the bridge
+  is bypassed. A message-only node cannot declare `validate` or `reportExample`.
+- **undeclared**: an omitted `reportSchema` and omitted `reportData` is a
+  definition error. There is no silent untyped fallback. `reportData` with any
+  value other than `"none"` is also an error.
+
+`coAgent()` normalises `reportData: "none"` to `reportSchema: null`, so the
+definition, composition, runtime, and snapshot hold one durable meaning. The
+snapshot records the opt-out as `"reportSchema": null`, which is why a node has
+no typed schema. The worker prompt says whether the report is typed or
+message-only, but prompt text is guidance; tool validation is enforcement.
 
 Supported subset, and nothing else:
 
@@ -547,8 +618,9 @@ Co-agent nodes use the `◉` glyph. The widget and viewer derive every worker
 fact from durable records, never from terminal text and never from a
 viewer-only copy:
 
-- the latest attempt row: role from the definition snapshot, terminal name,
-  launch status, accepted report, reminder count and time;
+- the latest attempt row: the display label from the definition snapshot
+  (`role`, then node id, then `co-agent`), terminal name, launch status,
+  accepted report, reminder count and time;
 - the latest `progress` update: `running`, `blocked`, or `waiting`;
 - the run result: whether the node settled while its attempt row stayed open on
   a recorded worker, which means the worker was retained.

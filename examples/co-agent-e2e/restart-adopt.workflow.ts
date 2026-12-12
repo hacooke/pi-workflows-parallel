@@ -32,6 +32,12 @@ export default defineWorkflow({
           "Do not read or edit any file.",
         ].join("\n"),
       allowedTools: ["read", "bash"],
+      reportSchema: {
+        type: "object",
+        properties: { adopted: { type: "boolean" } },
+        required: ["adopted"],
+        additionalProperties: false,
+      },
       validate: (data) => reportDataObject(data, "the restart report"),
       workerRetention: "never",
       timeoutMs: runtime.timeoutMs,

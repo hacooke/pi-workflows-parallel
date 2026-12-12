@@ -36,6 +36,12 @@ export default defineWorkflow({
           "After the report, stay idle. Do not start new work.",
         ].join("\n"),
       allowedTools: ["read"],
+      reportSchema: {
+        type: "object",
+        properties: { retained: { type: "boolean" } },
+        required: ["retained"],
+        additionalProperties: false,
+      },
       validate: (data) => reportDataObject(data, "the retention report"),
       workerRetention: "always",
       timeoutMs: runtime.timeoutMs,

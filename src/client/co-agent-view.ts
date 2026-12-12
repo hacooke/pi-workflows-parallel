@@ -15,7 +15,11 @@
  * Terminal text is never read, and no viewer-only copy of the state exists, so a
  * resumed run and the widget always agree with the durable rows.
  */
-import type { CoAgentAttemptLaunchStatus, CoAgentAttemptReportState } from "../state/co-agent.js";
+import {
+  coAgentDisplayLabel,
+  type CoAgentAttemptLaunchStatus,
+  type CoAgentAttemptReportState,
+} from "../state/co-agent.js";
 
 /** Durable launch status of one co-agent attempt, as stored on its row. */
 export type CoAgentLaunchStatus = CoAgentAttemptLaunchStatus;
@@ -85,7 +89,8 @@ export type CoAgentAttemptFacts = {
  * `pending`, not a guessed worker.
  */
 export type CoAgentNodeView = {
-  role: string | null;
+  /** Display label: authored role, then node id, then a neutral default. */
+  role: string;
   terminalName: string | null;
   workerState: CoAgentWorkerState;
   agentStatus: string | null;
@@ -102,6 +107,8 @@ export type CoAgentNodeView = {
 export type CoAgentNodeViewInput = {
   /** Authored role from the definition snapshot. */
   role?: string | undefined;
+  /** Node id, used as the display label when no role was authored. */
+  nodeId?: string | undefined;
   /** Latest attempt row for the node, closed ones included. */
   attempt?: CoAgentAttemptFacts | undefined;
   /** Latest progress update the attempt published. */
@@ -117,9 +124,9 @@ export type CoAgentNodeViewInput = {
  * otherwise the newest progress status wins over the launch status.
  */
 export function coAgentNodeView(input: CoAgentNodeViewInput): CoAgentNodeView {
-  const { role, attempt, progress, settled } = input;
+  const { role, nodeId, attempt, progress, settled } = input;
   return {
-    role: role ?? null,
+    role: coAgentDisplayLabel(role, nodeId),
     terminalName: attempt?.terminalName ?? null,
     workerState: workerStateOf(attempt, progress),
     agentStatus: progress?.agentStatus ?? null,

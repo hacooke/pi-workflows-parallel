@@ -1,5 +1,7 @@
 import path from "node:path";
+import { coAgentReportContract, coAgentReportOptOutIssues } from "./co-agent/report-contract.js";
 import { coAgentReportDataIssues, coAgentReportSchemaIssues } from "./co-agent/report-schema.js";
+import { coAgentSkillShapeIssues } from "./co-agent/skills.js";
 import { PI_THINKING_LEVELS } from "./types.js";
 import type {
   AgentNodeDefinition,
@@ -312,19 +314,12 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId = "co
       fail(`node ${nodeId} ${field} is not supported anymore; ${replacement}`);
     }
   }
-  if (typeof node.role !== "string" || node.role.trim().length === 0) {
-    fail(`node ${nodeId} requires a non-empty role string`);
+  if (node.role !== undefined && (typeof node.role !== "string" || node.role.trim().length === 0)) {
+    fail(`node ${nodeId} role must be a non-empty display label when provided`);
   }
-  if (node.skills !== undefined) {
-    if (
-      !Array.isArray(node.skills) ||
-      node.skills.some((skill) => typeof skill !== "string" || skill.trim().length === 0)
-    ) {
-      fail(`node ${nodeId} skills must be non-empty skill names`);
-    }
-    if (new Set(node.skills).size !== node.skills.length) {
-      fail(`node ${nodeId} skills must be unique`);
-    }
+  const skillIssues = coAgentSkillShapeIssues(node.skills);
+  if (skillIssues.length > 0) {
+    fail(`node ${nodeId} ${skillIssues[0]}`);
   }
   if (typeof node.prompt !== "function") {
     fail(`node ${nodeId} requires a prompt function`);
@@ -404,21 +399,36 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId = "co
  * schema it is shown with.
  */
 function assertCoAgentReportContract(node: CoAgentNodeDefinition, nodeId: string): void {
-  if (node.reportSchema === undefined) {
+  const optOutIssues = coAgentReportOptOutIssues(node);
+  if (optOutIssues.length > 0) {
+    fail(`node ${nodeId} ${optOutIssues[0]}`);
+  }
+  const contract = coAgentReportContract(node);
+  if (contract.mode === "undeclared") {
+    fail(
+      `node ${nodeId} requires reportSchema: declare a JSON Schema, or opt out explicitly with reportSchema: null (authoring spelling reportData: "none") for a message-only report`,
+    );
+  }
+  if (contract.mode === "message-only") {
     if (node.reportExample !== undefined) {
       fail(
-        `node ${nodeId} reportExample needs a reportSchema; an example without a schema is not a contract`,
+        `node ${nodeId} reportExample needs a non-null reportSchema; a message-only node accepts no data`,
+      );
+    }
+    if (node.validate !== undefined) {
+      fail(
+        `node ${nodeId} validate needs a non-null reportSchema; remove validate for a message-only node (reportSchema: null or reportData: "none"), or declare a reportSchema`,
       );
     }
     return;
   }
-  const schemaIssues = coAgentReportSchemaIssues(node.reportSchema);
+  const schemaIssues = coAgentReportSchemaIssues(contract.schema);
   if (schemaIssues.length > 0) {
     fail(`node ${nodeId} reportSchema ${schemaIssues.join("; ")}`);
   }
   if (node.reportExample === undefined) return;
   assertJsonClonable(node.reportExample, `node ${nodeId} reportExample`);
-  const exampleIssues = coAgentReportDataIssues(node.reportSchema, node.reportExample);
+  const exampleIssues = coAgentReportDataIssues(contract.schema, node.reportExample);
   if (exampleIssues.length > 0) {
     fail(`node ${nodeId} reportExample does not satisfy reportSchema: ${exampleIssues.join("; ")}`);
   }

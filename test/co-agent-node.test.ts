@@ -45,6 +45,7 @@ function childWithCoAgent() {
         model: "openai/gpt-5",
         thinking: "high",
         timeoutMs: 120_000,
+        reportSchema: { type: "object" },
         validate: (data) => data,
         onMissingReport: "remind",
         maxReportReminders: 2,
@@ -115,6 +116,7 @@ describe("co-agent node composition", () => {
       role: "reviewer",
       projectCwd: "/repo",
       skills: ["reviewer"],
+      reportSchema: { type: "object" },
       allowedTools: ["read", "bash"],
       model: "openai/gpt-5",
       thinking: "high",
@@ -146,6 +148,7 @@ describe("co-agent node composition", () => {
           role: "reviewer",
           prompt: () => "review",
           projectCwd: resolveProjectCwd,
+          reportData: "none",
         }),
       },
       edges: [],
@@ -155,6 +158,7 @@ describe("co-agent node composition", () => {
       nodeType: "co-agent",
       role: "reviewer",
       projectCwdDynamic: true,
+      reportSchema: null,
     });
     // Definition digests hash this snapshot, so it must stay plain JSON with no
     // path, no function, and a stable key order.
@@ -171,6 +175,7 @@ describe("co-agent node composition", () => {
           role: "reviewer",
           prompt: () => "Review",
           projectCwd: (context) => (context.input as { dir: string }).dir,
+          reportData: "none",
         }),
       },
       edges: [],
@@ -231,6 +236,7 @@ describe("co-agent node composition", () => {
           role: "reviewer",
           prompt: () => "review",
           projectCwd: "/repo",
+          reportData: "none",
           timeoutMs: () => 1_000,
           backendOptions: { worker: { bare: true } },
         }),
@@ -242,7 +248,29 @@ describe("co-agent node composition", () => {
       nodeType: "co-agent",
       role: "reviewer",
       projectCwd: "/repo",
+      reportSchema: null,
     });
+  });
+
+  it("omits an unauthored role and keeps every skill path separate", () => {
+    const workflow = defineWorkflow({
+      name: "co-agent-no-role",
+      startAt: "review",
+      nodes: {
+        review: coAgent({
+          prompt: () => "review",
+          projectCwd: "/repo",
+          skills: ["skills/a", "skills/b"],
+          reportData: "none",
+        }),
+      },
+      edges: [],
+    });
+    const snapshot = createDefinitionSnapshot(workflow);
+    const review = snapshot.nodes.review;
+    expect(review).not.toHaveProperty("role");
+    expect(review?.skills).toEqual(["skills/a", "skills/b"]);
+    expect(review?.reportSchema).toBeNull();
   });
 });
 
@@ -328,7 +356,12 @@ describe("co-agent node execution", () => {
         name: "co-agent-runtime",
         startAt: "review",
         nodes: {
-          review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: "/repo" }),
+          review: coAgent({
+            role: "reviewer",
+            prompt: () => "Review",
+            projectCwd: "/repo",
+            reportData: "none",
+          }),
         },
         edges: [],
       });
@@ -356,7 +389,12 @@ describe("co-agent node execution", () => {
         name: "co-agent-resume",
         startAt: "review",
         nodes: {
-          review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: "/repo" }),
+          review: coAgent({
+            role: "reviewer",
+            prompt: () => "Review",
+            projectCwd: "/repo",
+            reportData: "none",
+          }),
         },
         edges: [],
       });

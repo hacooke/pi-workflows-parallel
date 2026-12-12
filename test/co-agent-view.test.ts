@@ -241,3 +241,17 @@ describe("coAgentProgressFacts", () => {
     expect(coAgentProgressFacts(["working"])).toBeUndefined();
   });
 });
+
+describe("coAgentNodeView display label", () => {
+  it("falls back to the node id when role is absent", () => {
+    expect(coAgentNodeView({ nodeId: "review" }).role).toBe("review");
+  });
+
+  it("falls back to a neutral label when neither role nor node id is available", () => {
+    expect(coAgentNodeView({}).role).toBe("co-agent");
+  });
+
+  it("prefers an authored role over the node id", () => {
+    expect(coAgentNodeView({ role: "reviewer", nodeId: "review" }).role).toBe("reviewer");
+  });
+});

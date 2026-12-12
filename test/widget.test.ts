@@ -1003,7 +1003,12 @@ describe("co-agent widget rows", () => {
       name: "co-agent-widget",
       startAt: "review",
       nodes: {
-        review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: "/repo" }),
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "Review",
+          projectCwd: "/repo",
+          reportData: "none",
+        }),
         report: compute({ run: () => 1 }),
       },
       edges: [{ from: "review", to: "report" }],

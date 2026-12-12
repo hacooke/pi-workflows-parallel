@@ -2659,6 +2659,7 @@ describe("current session state", () => {
         role: "reviewer",
         prompt: () => "Review",
         projectCwd: projectPath,
+        reportData: "none",
       });
     // Node ids sort in the order the session window walks them: the running node
     // comes first so one page holds every row this test asserts on.

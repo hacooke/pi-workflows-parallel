@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import type { CoAgentHandle, InboxStore, TerminalInfo, WaitSnapshot } from "@hacooke/pi-co-agent";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
@@ -20,6 +22,8 @@ let projectDir: string;
 
 beforeAll(async () => {
   projectDir = await makeTempDir("co-agent-dispatch-project");
+  mkdirSync(path.join(projectDir, "skills", "reviewer"), { recursive: true });
+  writeFileSync(path.join(projectDir, "skills", "reviewer", "SKILL.md"), "# reviewer\n");
 });
 
 const RUN_ID = "run-co-agent-dispatch";
@@ -177,9 +181,10 @@ describe("WorkflowEngine co-agent dispatch", () => {
       nodes: {
         review: coAgent({
           role: "reviewer",
-          skills: ["reviewer"],
+          skills: ["skills/reviewer"],
           prompt: ({ input }) => `Review ${JSON.stringify(input)}`,
           projectCwd: projectDir,
+          reportData: "none",
         }),
       },
       edges: [],
@@ -249,7 +254,12 @@ describe("WorkflowEngine co-agent dispatch", () => {
       name: "co-agent-failure",
       startAt: "review",
       nodes: {
-        review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: projectDir }),
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "Review",
+          projectCwd: projectDir,
+          reportData: "none",
+        }),
       },
       edges: [],
     });
@@ -277,6 +287,9 @@ function oneNodeCoAgentWorkflow(
         role: "reviewer",
         prompt: () => "Review",
         projectCwd: projectDir,
+        ...(overrides.reportSchema === undefined && overrides.reportData === undefined
+          ? { reportData: "none" as const }
+          : {}),
         ...overrides,
       }),
     },
@@ -299,7 +312,12 @@ function cancelWorkflow(name: string, engine: WorkflowEngine) {
     name,
     startAt: "review",
     nodes: {
-      review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: projectDir }),
+      review: coAgent({
+        role: "reviewer",
+        prompt: () => "Review",
+        projectCwd: projectDir,
+        reportData: "none",
+      }),
     },
     edges: [],
   });
@@ -345,6 +363,7 @@ describe("WorkflowEngine co-agent cleanup", () => {
           role: "reviewer",
           prompt: () => "Review",
           projectCwd: projectDir,
+          reportData: "none",
           timeoutMs: 50,
         }),
       },
@@ -476,7 +495,9 @@ describe("WorkflowEngine co-agent cleanup", () => {
   it("replays a closed attempt's accepted report instead of spawning a duplicate", async () => {
     const harness = await scriptedClient({ onWait: async () => idle() });
     const store = new WorkflowRunStore(await makeStateDatabasePath("pi-workflows-co-agent-replay"));
-    const workflow = oneNodeCoAgentWorkflow("co-agent-replay");
+    const workflow = oneNodeCoAgentWorkflow("co-agent-replay", {
+      reportSchema: { type: "object" },
+    });
     const runId = `${RUN_ID}-replay`;
     const attemptId = "attempt-reported-before-crash";
     const now = new Date().toISOString();
@@ -614,6 +635,7 @@ describe("WorkflowEngine co-agent cleanup", () => {
           role: "reviewer",
           prompt: () => "Review",
           projectCwd: projectDir,
+          reportData: "none",
           workerRetention: "always",
         }),
       },

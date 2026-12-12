@@ -636,11 +636,15 @@ export const DEFAULT_CO_AGENT_ALLOWED_TOOLS = ["read", "write", "edit", "bash"] 
  * contract: scope, prompt, report validation, and terminal policy.
  *
  * Field notes:
- * - `skills` replaces the old `skillPath`; omission means no skill is passed.
+ * - `skills` replaces the old `skillPath`; every entry is a filesystem path
+ *   (absolute, or relative to the resolved `projectCwd`), never a skill name.
+ *   Omission means no skill is passed.
  * - `validate` replaces the old `resultSchema` and mirrors `agent()` validation.
  * - `reportSchema`/`reportExample` are the serialisable report contract: the
  *   child `workflow_status` tool enforces the schema before it sends anything,
- *   and the engine re-checks the same schema. See
+ *   and the engine re-checks the same schema. `reportSchema: null` (or the
+ *   authoring spelling `reportData: "none"`) is the explicit message-only
+ *   opt-out; omitting both is invalid. See
  *   `src/workflows/co-agent/report-schema.ts` for the supported subset.
  * - `onMissingReport`/`maxReportReminders` replace the old `blockedRecovery`.
  * - `workerRetention` replaces the old `paneRetention`.
@@ -650,9 +654,18 @@ export const DEFAULT_CO_AGENT_ALLOWED_TOOLS = ["read", "write", "edit", "bash"] 
  */
 export type CoAgentNodeDefinition = WorkflowNodeCommon & {
   nodeType: "co-agent";
-  /** Human label used in the prompt preamble and in the viewer. */
-  role: string;
-  /** Skills passed to the worker; empty or omitted means no skill. */
+  /**
+   * Optional display label for the progress update and viewer. It is not a
+   * capability and is never inserted into the worker prompt. Omission falls
+   * back to the node id, then to a neutral `co-agent` label.
+   */
+  role?: string;
+  /**
+   * Skill paths passed to the worker. A path is absolute or relative to the
+   * resolved `projectCwd`, and must be a directory containing `SKILL.md` or a
+   * Markdown skill file. No skill name lookup exists. Empty or omitted means
+   * no skill.
+   */
   skills?: string[];
   /** Prompt function, evaluated once per attempt. */
   prompt: (context: WorkflowNodeContext) => MaybePromise<string>;
@@ -675,10 +688,17 @@ export type CoAgentNodeDefinition = WorkflowNodeCommon & {
   /**
    * Serialisable JSON Schema subset for the report's `data`. Enforced in the
    * child `workflow_status` tool before the report is sent, and again by the
-   * engine before `validate` runs. Omission keeps the previous behaviour: any
-   * plain JSON `data` is accepted and only `validate` decides.
+   * engine before `validate` runs. A co-agent node must declare this field
+   * (typed) or `null` (message-only), or use `reportData: "none"`. Both opt-out
+   * spellings mean the same durable contract and reject every `data` value.
    */
-  reportSchema?: import("./co-agent/report-schema.js").CoAgentReportSchemaDocument;
+  reportSchema?: import("./co-agent/report-schema.js").CoAgentReportSchemaDocument | null;
+  /**
+   * Authoring spelling of the message-only opt-out. It is normalised to
+   * `reportSchema: null` by `coAgent()` and therefore has the same durable
+   * meaning. Any value other than `"none"` is rejected.
+   */
+  reportData?: "none";
   /**
    * Optional valid example of the report `data`, shown to the worker as
    * guidance. It must satisfy `reportSchema` and is never used as enforcement.
@@ -960,7 +980,7 @@ export type WorkflowNodeSnapshot = {
   summary?: string;
   expectedOutput?: AgentExpectedOutput;
   allowedTools?: string[];
-  /** Co-agent node role; the viewer labels a worker with it. */
+  /** Co-agent display label; omission falls back to the node id. */
   role?: string;
   /** Co-agent authored execution directory; spawn configuration stays live-only. */
   projectCwd?: string;
@@ -978,7 +998,7 @@ export type WorkflowNodeSnapshot = {
   onMissingReport?: CoAgentMissingReportPolicy;
   maxReportReminders?: number;
   /** Bounded report data contract, copied for viewer and diagnostics. */
-  reportSchema?: import("./co-agent/report-schema.js").CoAgentReportSchemaDocument;
+  reportSchema?: import("./co-agent/report-schema.js").CoAgentReportSchemaDocument | null;
   /** Valid example of the report data, copied for viewer and diagnostics. */
   reportExample?: import("../state/json.js").JsonValue;
   settingsRoute?: true;

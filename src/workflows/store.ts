@@ -26,6 +26,7 @@ import {
   type ViewerDeltaDraft,
 } from "../state/viewer.js";
 import { WorkflowMessageStore, workflowMessageIdFor } from "../state/workflow-messages.js";
+import { coAgentReportContract } from "./co-agent/report-contract.js";
 import { compileWorkflowDefinition, compositionMetadata } from "./composition.js";
 import { ClaimLostError } from "./errors.js";
 import { HumanDecisionStore } from "./human-decision.js";
@@ -5998,7 +5999,9 @@ function snapshotNode(
   }
   if (node.nodeType === "notify") common.summary = node.kind ?? "progress";
   if (node.nodeType === "co-agent") {
-    common.role = node.role;
+    // A role is optional display text: omit the key when it was not authored so
+    // old and new snapshots stay readable, and derive a label at render time.
+    if (node.role !== undefined) common.role = node.role;
     if (typeof node.projectCwd === "string") {
       common.projectCwd = node.projectCwd;
     } else {
@@ -6018,10 +6021,13 @@ function snapshotNode(
       common.maxReportReminders = node.maxReportReminders;
     }
     // The report contract is copied, never aliased: the snapshot is durable and
-    // the authored definition stays mutable. Both values were validated as
-    // plain JSON at definition time.
-    if (node.reportSchema !== undefined) {
-      common.reportSchema = structuredClone(node.reportSchema);
+    // the authored definition stays mutable. A message-only opt-out is recorded
+    // as `null` so the viewer and diagnostics can explain the absent schema.
+    const reportContract = coAgentReportContract(node);
+    if (reportContract.mode === "typed") {
+      common.reportSchema = structuredClone(reportContract.schema);
+    } else if (reportContract.mode === "message-only") {
+      common.reportSchema = null;
     }
     if (node.reportExample !== undefined) {
       common.reportExample = structuredClone(node.reportExample);

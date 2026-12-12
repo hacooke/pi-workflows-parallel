@@ -494,7 +494,9 @@ const EXTRA_LAUNCH_STATUSES: ReadonlySet<CoAgentNodeView["launchStatus"]> = new 
  */
 function coAgentSegments(coAgent: CoAgentNodeView): string[] {
   const segments: string[] = [];
-  if (coAgent.role !== null) segments.push(sanitizeText(coAgent.role));
+  // The projection always resolves a label (role, then node id, then a neutral
+  // default), so this segment is never blank.
+  segments.push(sanitizeText(coAgent.role));
   segments.push(coAgent.workerState);
   if (coAgent.agentStatus !== null) segments.push(`agent ${sanitizeText(coAgent.agentStatus)}`);
   if (coAgent.turn !== null) segments.push(`turn ${coAgent.turn}`);

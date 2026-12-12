@@ -35,6 +35,12 @@ export default defineWorkflow({
           "Do not read or edit any file.",
         ].join("\n"),
       allowedTools: ["read", "bash"],
+      reportSchema: {
+        type: "object",
+        properties: { woke: { type: "boolean" } },
+        required: ["woke"],
+        additionalProperties: false,
+      },
       workerRetention: "never",
       timeoutMs: runtime.timeoutRunMs,
       ...scenarioWorker(runtime),

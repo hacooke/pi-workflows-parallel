@@ -530,12 +530,21 @@ export default defineWorkflow({
   startAt: "work",
   nodes: {
     work: coAgent({
+      // Optional display label; omission falls back to the node id.
       role: "fixer",
       prompt: ({ input }) => `Fix the reported defect: ${(input as { task: string }).task}`,
       // A static path, or a resolver such as `({ outputs }) => outputs.worktree as string`.
       projectCwd: "/absolute/path/to/existing/worktree",
-      skills: ["sanity-check"],
+      // Skill paths, never names: absolute or relative to projectCwd.
+      skills: [".agents/skills/sanity-check"],
       allowedTools: ["read", "write", "edit", "bash"],
+      // Required: a typed schema, or the explicit message-only opt-out below.
+      reportSchema: {
+        type: "object",
+        properties: { changed: { type: "array", items: { type: "string" } } },
+        required: ["changed"],
+        additionalProperties: false,
+      },
       workerRetention: "on-failure",
     }),
     finish: compute({ run: ({ outputs }) => outputs.work }),
@@ -550,14 +559,22 @@ close before the run goes terminal, under `coAgentAbortCleanupGraceMs`
 rather than claiming a close that did not happen.
 
 The worker always receives `workflow_status`, `message_co_agent_parent`, and
-`drain_inbox` on top of `allowedTools`. `reportSchema` declares the completed
-report `data` shape once: the `workflow_status` tool rejects invalid data with
-the exact failing paths so the worker can retry, and the engine re-checks the
-same schema before `validate` runs. Progress payloads are not final results and
-are not checked against it. `validate` checks a `completed` report's `data`
-before it becomes node output. `onMissingReport` defaults to `remind`
-with at most two reminders; `fail` stops immediately. `workerRetention`
-defaults to `never`, and `recovery` defaults to `manual`.
+`drain_inbox` on top of `allowedTools`. `skills` entries are filesystem paths:
+absolute, or relative to the resolved `projectCwd`; each must name a directory
+containing `SKILL.md` or a Markdown skill file, and a bad path fails workflow
+validate/start (static `projectCwd`) or the pre-launch step (resolver) before
+any worker or launch row exists. `reportSchema` declares the completed report
+`data` shape once: the `workflow_status` tool rejects invalid data with the
+exact failing paths so the worker can retry, and the engine re-checks the same
+schema before `validate` runs. Every node must declare `reportSchema`, or opt
+out explicitly with `reportSchema: null` (authoring spelling
+`reportData: "none"`) for a message-only report that rejects `data`. Progress
+payloads are not final results and are not checked against a typed schema.
+`validate` checks a `completed` report's `data` before it becomes node output
+and requires a non-null schema. `onMissingReport` defaults to `remind` with at
+most two reminders; `fail` stops immediately. `workerRetention` defaults to
+`never`, and `recovery` defaults to `manual`. `role` is an optional display
+label only; omission falls back to the node id in progress and the viewer.
 
 `projectCwd` accepts a resolver with the node context shape of `prompt`, for a
 directory derived from the run input or an earlier node output such as a created
@@ -1058,8 +1075,10 @@ cron syntax, calendar scheduling, OS notifications, or a background service.
 
 The built-in `co-agent-minimal` workflow starts one worker on one task in the
 run's project directory, waits for a terminal report, and returns the reported
-state, message, and optional data. It passes no skill to the worker and uses the
-default worker tools plus the required comms tools. Start it with one `task`
+state and message. It is deliberately message-only (`reportData: "none"`), so
+report `data` is rejected instead of accepted as an untyped payload. It passes
+no skill to the worker and uses the default worker tools plus the required
+comms tools. Start it with one `task`
 input, and add the optional absolute existing `projectCwd` input to point the
 worker at another checkout such as a worktree.
 

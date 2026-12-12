@@ -34,6 +34,21 @@ export const CO_AGENT_ATTEMPT_REPORT_STATES = [
 
 export type CoAgentAttemptReportState = (typeof CO_AGENT_ATTEMPT_REPORT_STATES)[number];
 
+/** Neutral label used when a co-agent node has neither a role nor a node id. */
+export const CO_AGENT_DEFAULT_LABEL = "co-agent";
+
+/**
+ * Display label of one co-agent node: authored `role`, then node id, then the
+ * neutral default. A role is a label only, never a capability or a skill name,
+ * and this fallback keeps the viewer, the widget, and the progress projection
+ * from rendering an empty or `undefined` label.
+ */
+export function coAgentDisplayLabel(role: string | undefined, nodeId: string | undefined): string {
+  if (role !== undefined && role.trim().length > 0) return role;
+  if (nodeId !== undefined && nodeId.trim().length > 0) return nodeId;
+  return CO_AGENT_DEFAULT_LABEL;
+}
+
 /** True when `value` is a launch status the attempt table accepts. */
 export function isCoAgentAttemptLaunchStatus(value: unknown): value is CoAgentAttemptLaunchStatus {
   return (CO_AGENT_ATTEMPT_LAUNCH_STATUSES as readonly unknown[]).includes(value);

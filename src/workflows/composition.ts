@@ -501,7 +501,7 @@ function wrapNode(
       return {
         ...coAgentCommon,
         nodeType: "co-agent",
-        role: node.role,
+        ...(node.role === undefined ? {} : { role: node.role }),
         // A resolver is projected like `prompt`: it sees the included
         // workflow's own input, outputs, and settings, not the parent scope.
         projectCwd:
@@ -520,7 +520,10 @@ function wrapNode(
           : {}),
         ...(node.reportSchema === undefined
           ? {}
-          : { reportSchema: structuredClone(node.reportSchema) }),
+          : {
+              reportSchema: node.reportSchema === null ? null : structuredClone(node.reportSchema),
+            }),
+        ...(node.reportData === undefined ? {} : { reportData: node.reportData }),
         ...(node.reportExample === undefined
           ? {}
           : { reportExample: structuredClone(node.reportExample) }),

@@ -31,6 +31,7 @@ export default defineWorkflow({
           "Reply with exactly: DONE. Then stop.",
         ].join("\n"),
       allowedTools: ["read"],
+      reportData: "none",
       onMissingReport: "remind",
       maxReportReminders: 2,
       workerRetention: "never",

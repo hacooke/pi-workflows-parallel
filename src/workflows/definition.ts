@@ -244,6 +244,13 @@ export function coAgent(
     ...definition,
   };
   assertValidCoAgentNode(node);
+  // One durable contract: the authoring spelling `reportData: "none"` is
+  // normalised to `reportSchema: null`, so composition, the snapshot, and the
+  // runtime never have to re-interpret two spellings.
+  if (node.reportData !== undefined) {
+    delete node.reportData;
+    node.reportSchema = null;
+  }
   return node;
 }
 

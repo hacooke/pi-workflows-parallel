@@ -18,6 +18,21 @@ const runtime = scenarioRuntime();
 const worker = scenarioWorker(runtime);
 const DEVELOPERS = ["dev-1", "dev-2", "dev-3"];
 
+const DEVELOPER_CONTRACT_SCHEMA = {
+  type: "object",
+  properties: {
+    planPath: { type: "string", minLength: 1 },
+    developers: {
+      type: "array",
+      items: { type: "string", minLength: 1 },
+      minItems: DEVELOPERS.length,
+      maxItems: DEVELOPERS.length,
+    },
+  },
+  required: ["planPath", "developers"],
+  additionalProperties: false,
+};
+
 /** The report contract under test: a plan path and exactly three developers. */
 export function validateDeveloperContract(data: unknown): {
   planPath: string;
@@ -74,6 +89,7 @@ export default defineWorkflow({
       role: "contract worker",
       prompt: ({ input }) => contractPrompt((input as ContractInput | null)?.mode ?? "valid"),
       allowedTools: ["write"],
+      reportSchema: DEVELOPER_CONTRACT_SCHEMA,
       validate: validateDeveloperContract,
       workerRetention: "never",
       timeoutMs: runtime.timeoutMs,

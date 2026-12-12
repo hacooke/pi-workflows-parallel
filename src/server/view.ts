@@ -1038,6 +1038,7 @@ export class ServerViewStore {
           node.nodeType === "co-agent"
             ? coAgentNodeView({
                 ...(typeof node.role === "string" ? { role: boundSessionText(node.role) } : {}),
+                nodeId,
                 ...(coAgentFacts === undefined ? {} : { attempt: coAgentFacts.attempt }),
                 ...(coAgentFacts?.progress === undefined
                   ? {}

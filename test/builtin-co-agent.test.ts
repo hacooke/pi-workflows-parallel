@@ -113,7 +113,7 @@ describe("built-in co-agent-minimal", () => {
     expect(prompt).toContain('state "failed"');
     expect(prompt).toContain("The workflow completes only on that terminal report");
     expect(prompt).toContain("stopping without a report is not a result");
-    expect(prompt).toContain("report data field");
+    expect(prompt).toContain("message-only");
     expect(prompt.toLowerCase()).not.toContain("herdr");
     expect(prompt).not.toMatch(/\bhc\b/u);
   });

@@ -24,6 +24,16 @@ function tagOf(input: unknown): string {
   return typeof tag === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(tag) ? tag : "alpha";
 }
 
+const CONCURRENT_REPORT_SCHEMA = {
+  type: "object",
+  properties: {
+    tag: { type: "string", minLength: 1 },
+    file: { type: "string", minLength: 1 },
+  },
+  required: ["tag", "file"],
+  additionalProperties: false,
+};
+
 export default defineWorkflow({
   name: "co-agent-e2e-concurrent-runs",
   startAt: "work",
@@ -43,6 +53,7 @@ export default defineWorkflow({
         ].join("\n");
       },
       allowedTools: ["write"],
+      reportSchema: CONCURRENT_REPORT_SCHEMA,
       validate: (data) => {
         const record = reportDataObject(data, "the concurrent report") as {
           tag?: unknown;

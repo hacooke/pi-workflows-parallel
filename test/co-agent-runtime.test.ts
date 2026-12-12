@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type {
   CoAgentHandle,
@@ -16,7 +16,10 @@ import {
   coAgentSpawnHash,
   coAgentSpawnName,
 } from "../src/workflows/co-agent/naming.js";
-import { CO_AGENT_REPORT_SCHEMA_ENV } from "../src/workflows/co-agent/report-schema.js";
+import {
+  CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE,
+  CO_AGENT_REPORT_SCHEMA_ENV,
+} from "../src/workflows/co-agent/report-schema.js";
 import {
   CO_AGENT_DRAIN_SCHEMA,
   CO_AGENT_DRAIN_UPDATE_TYPE,
@@ -66,8 +69,17 @@ import { makeTempDir } from "./helpers.js";
 /** Real worker directory: a resolved path is re-validated for existence. */
 let projectDir: string;
 
+/** Absolute path of one skill directory created under the worker directory. */
+function skillPath(name: string): string {
+  return path.join(projectDir, "skills", name);
+}
+
 beforeAll(async () => {
   projectDir = await makeTempDir("co-agent-project");
+  for (const name of ["reviewer", "python-tests", "coder"]) {
+    mkdirSync(skillPath(name), { recursive: true });
+    writeFileSync(path.join(skillPath(name), "SKILL.md"), `# ${name}\n`);
+  }
 });
 
 const RUN_ID = "run-1";
@@ -90,13 +102,22 @@ function nodeContext(signal: AbortSignal): WorkflowNodeContext {
 }
 
 function makeNode(overrides: Partial<CoAgentNodeDefinition> = {}): CoAgentNodeDefinition {
+  // A contract override replaces the default message-only opt-out; declaring
+  // both a typed schema and the opt-out is invalid by design.
+  const contract =
+    overrides.reportSchema !== undefined || overrides.reportData !== undefined
+      ? {}
+      : overrides.validate !== undefined
+        ? { reportSchema: { type: "object" } }
+        : { reportData: "none" as const };
   return coAgent({
     role: "reviewer",
-    skills: ["reviewer"],
+    skills: ["skills/reviewer"],
     prompt: () => "Review the change",
     projectCwd: projectDir,
     model: "provider/model",
     thinking: "low",
+    ...contract,
     ...overrides,
   });
 }
@@ -525,10 +546,10 @@ describe("runCoAgentNode spawn", () => {
     expect(state.storeCalls.complete).toEqual([
       { attemptId: ATTEMPT_ID, backendId: "be-1", terminalName: CHILD_KEY, inboxKey: CHILD_KEY },
     ]);
-    expect(state.calls.spawns[0]).toEqual({
+    const spawn = state.calls.spawns[0];
+    expect(spawn).toMatchObject({
       name: SPAWN_NAME,
-      prompt: "Review the change",
-      skills: ["reviewer"],
+      skills: [skillPath("reviewer")],
       directory: projectDir,
       allowedTools: ["read", "write", "edit", "bash", ...CO_AGENT_COMMS_TOOLS],
       extensions: [workflowStatusBridgePath()],
@@ -536,11 +557,19 @@ describe("runCoAgentNode spawn", () => {
       reportToolNames: ["workflow_status"],
       parentKey: RUN_KEY,
       piBinary: "pi",
-      env: { PI_CO_AGENT_STATE_DIR: state.inbox.rootDir, PI_CO_AGENT_BACKEND: "herdr" },
+      env: {
+        PI_CO_AGENT_STATE_DIR: state.inbox.rootDir,
+        PI_CO_AGENT_BACKEND: "herdr",
+        [CO_AGENT_REPORT_SCHEMA_ENV]: CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE,
+      },
       model: "provider/model",
       thinking: "low",
       backendOptions: { space: "sp1" },
     });
+    expect(spawn?.prompt).toContain("Review the change");
+    expect(spawn?.prompt).toContain("message-only");
+    // `role` is a display label only: it never enters the worker prompt.
+    expect(spawn?.prompt).not.toContain("reviewer");
     expect(result).toEqual({
       schema: CO_AGENT_RESULT_SCHEMA,
       state: "completed",
@@ -560,6 +589,7 @@ describe("runCoAgentNode spawn", () => {
         role: "reviewer",
         prompt: () => "Review the change",
         projectCwd: projectDir,
+        reportData: "none",
       }),
     });
     await deliver(state.inbox, reportBody("completed", "done"));
@@ -570,12 +600,18 @@ describe("runCoAgentNode spawn", () => {
   });
 
   it("forwards every skill in declaration order", async () => {
-    const state = await scenario({ node: { skills: ["reviewer", "python-tests", "coder"] } });
+    const state = await scenario({
+      node: { skills: ["skills/reviewer", "skills/python-tests", "skills/coder"] },
+    });
     await deliver(state.inbox, reportBody("completed", "done"));
 
     await run(state);
 
-    expect(state.calls.spawns[0]?.skills).toEqual(["reviewer", "python-tests", "coder"]);
+    expect(state.calls.spawns[0]?.skills).toEqual([
+      skillPath("reviewer"),
+      skillPath("python-tests"),
+      skillPath("coder"),
+    ]);
   });
 
   it("unions the comms tools onto an explicit allowlist without duplicating them", async () => {
@@ -809,7 +845,10 @@ describe("runCoAgentNode projectCwd resolution", () => {
     const dir = await makeTempDir("co-agent-input-cwd");
     const state = await scenario({
       context: { input: { projectCwd: dir } },
-      node: { projectCwd: (context) => (context.input as { projectCwd: string }).projectCwd },
+      node: {
+        skills: [],
+        projectCwd: (context) => (context.input as { projectCwd: string }).projectCwd,
+      },
     });
     await deliver(state.inbox, reportBody("completed", "done"));
 
@@ -822,7 +861,10 @@ describe("runCoAgentNode projectCwd resolution", () => {
     const dir = await makeTempDir("co-agent-output-cwd");
     const state = await scenario({
       context: { outputs: { worktree: { path: dir } } },
-      node: { projectCwd: (context) => (context.outputs.worktree as { path: string }).path },
+      node: {
+        skills: [],
+        projectCwd: (context) => (context.outputs.worktree as { path: string }).path,
+      },
     });
     await deliver(state.inbox, reportBody("completed", "done"));
 
@@ -1054,15 +1096,31 @@ describe("runCoAgentNode report schema", () => {
     expect(result.data).toEqual({ summary: "what changed" });
   });
 
-  it("keeps the child env and prompt unchanged when the node declares no schema", async () => {
+  it("serialises the message-only sentinel and prompt when the node opts out", async () => {
+    const state = await scenario();
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    const result = await run(state);
+
+    const spawn = state.calls.spawns[0];
+    expect(spawn?.env?.[CO_AGENT_REPORT_SCHEMA_ENV]).toBe(CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE);
+    expect(spawn?.prompt).toContain("Review the change");
+    expect(spawn?.prompt).toContain("## Report contract");
+    expect(spawn?.prompt).toContain("message-only");
+    expect(result.state).toBe("completed");
+    expect(result.data).toBeUndefined();
+  });
+
+  it("rejects data on a message-only node even when the bridge is bypassed", async () => {
     const state = await scenario();
     await deliver(state.inbox, reportBody("completed", "done", { anything: true }));
 
-    await run(state);
+    const error = await rejection(run(state));
 
-    const spawn = state.calls.spawns[0];
-    expect(spawn?.env ?? {}).not.toHaveProperty(CO_AGENT_REPORT_SCHEMA_ENV);
-    expect(spawn?.prompt).toBe("Review the change");
+    expect(error.message).toMatch(/message-only report/);
+    expect(error.message).toMatch(/reportData: "none"/);
+    expect(state.storeCalls.reports).toEqual([]);
+    await expect(state.inbox.pendingCount(RUN_KEY)).resolves.toBe(0);
   });
 
   it("rejects data the bridge would have rejected, even when the bridge is bypassed", async () => {
@@ -1186,6 +1244,26 @@ describe("runCoAgentNode progress", () => {
       },
     });
     expect(state.updates.every((entry) => entry.idempotencyKey !== undefined)).toBe(true);
+  });
+
+  it("labels progress with the node id when no role was authored", async () => {
+    const state = await scenario({
+      node: coAgent({
+        prompt: () => "Review the change",
+        projectCwd: projectDir,
+        skills: ["skills/reviewer"],
+        reportData: "none",
+      }),
+      scripted: {
+        snapshots: [idleSnapshot()],
+        onWait: async (_count, inbox) => await deliver(inbox, reportBody("completed", "done")),
+      },
+    });
+    await deliver(state.inbox, reportBody("working", "reading files"), { type: "steer" });
+
+    await run(state);
+
+    expect(state.updates[0]?.update.data).toMatchObject({ label: "review" });
   });
 
   it("publishes nothing for stale plain-text chat", async () => {
@@ -1719,7 +1797,11 @@ describe("runCoAgentNode settled attempt rows", () => {
         },
       },
     );
-    const state = await scenario({ existing: closed, open: [] });
+    const state = await scenario({
+      node: { reportSchema: { type: "object" } },
+      existing: closed,
+      open: [],
+    });
 
     const result = await run(state);
 
@@ -1737,7 +1819,11 @@ describe("runCoAgentNode settled attempt rows", () => {
       { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
       { launchStatus: "closed", backendId: "be-0", inboxKey: CHILD_KEY },
     );
-    const state = await scenario({ existing: closed, open: [] });
+    const state = await scenario({
+      node: { reportSchema: { type: "object" } },
+      existing: closed,
+      open: [],
+    });
 
     const error = await rejection(run(state));
 
@@ -2121,6 +2207,7 @@ describe("runCoAgentNode adoption", () => {
 
   it("reuses an accepted report instead of spawning again", async () => {
     const state = await scenario({
+      node: { reportSchema: { type: "object" } },
       existing: attemptRecord(
         { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
         {

@@ -16,6 +16,7 @@ import {
   CO_AGENT_REPORT_SCHEMA_MAX_BYTES,
   coAgentReportDataError,
   coAgentReportDataIssues,
+  CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE,
   coAgentReportSchemaEnvValue,
   coAgentReportSchemaIssues,
   readCoAgentReportSchemaEnv,
@@ -50,10 +51,15 @@ const VALID_DATA = {
 };
 
 function node(overrides: Partial<Omit<CoAgentNodeDefinition, "nodeType">> = {}) {
+  const contract =
+    overrides.reportSchema !== undefined || overrides.reportData !== undefined
+      ? {}
+      : { reportData: "none" as const };
   return coAgent({
     role: "reviewer",
     prompt: () => "Review the change",
     projectCwd: "/repo",
+    ...contract,
     ...overrides,
   });
 }
@@ -144,7 +150,9 @@ describe("reportSchema definition validation", () => {
   });
 
   it("needs a reportSchema for an example", () => {
-    expect(() => node({ reportExample: VALID_DATA })).toThrow(/reportExample needs a reportSchema/);
+    expect(() => node({ reportExample: VALID_DATA })).toThrow(
+      /reportExample needs a non-null reportSchema/,
+    );
   });
 
   it("rejects an example that does not satisfy the schema", () => {
@@ -235,13 +243,19 @@ describe("reportSchema environment value", () => {
     expect(text).toBe(canonicalJson(REPORT_SCHEMA));
     const read = readCoAgentReportSchemaEnv(text);
     expect(read.ok).toBe(true);
-    if (read.ok) {
+    if (read.ok && read.mode === "typed") {
       expect(coAgentReportDataIssues(read.schema, VALID_DATA)).toEqual([]);
+    } else {
+      throw new Error(`expected a typed contract, got ${JSON.stringify(read)}`);
     }
   });
 
-  it("treats an absent variable as no schema", () => {
-    expect(readCoAgentReportSchemaEnv(undefined)).toEqual({ ok: true, schema: undefined });
+  it("distinguishes an undeclared contract from the message-only sentinel", () => {
+    expect(readCoAgentReportSchemaEnv(undefined)).toEqual({ ok: true, mode: "undeclared" });
+    expect(readCoAgentReportSchemaEnv(CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE)).toEqual({
+      ok: true,
+      mode: "message-only",
+    });
   });
 
   it("refuses a value it cannot check with", () => {
@@ -314,7 +328,7 @@ describe("reportSchema composition and snapshot", () => {
     expect(() => canonicalJson(snapshot)).not.toThrow();
   });
 
-  it("omits the contract from the snapshot when the node declares none", () => {
+  it("records the message-only opt-out as an explicit null contract", () => {
     const snapshot = createDefinitionSnapshot(
       defineWorkflow({
         name: "co-agent-report-none",
@@ -323,7 +337,7 @@ describe("reportSchema composition and snapshot", () => {
         edges: [],
       }),
     );
-    expect(snapshot.nodes.review).not.toHaveProperty("reportSchema");
+    expect(snapshot.nodes.review).toHaveProperty("reportSchema", null);
     expect(snapshot.nodes.review).not.toHaveProperty("reportExample");
   });
 });
@@ -440,5 +454,73 @@ describe("reportSchema edge coverage", () => {
     expect(coAgentReportDataIssues({ type: "number" }, null)).toEqual([
       "data: expected number, got null",
     ]);
+  });
+});
+
+describe("co-agent report contract opt-out", () => {
+  it("rejects an omitted report contract instead of silently accepting data", () => {
+    expect(() => coAgent({ prompt: () => "p", projectCwd: "/repo" })).toThrow(
+      /node co-agent requires reportSchema: declare a JSON Schema, or opt out explicitly with reportSchema: null \(authoring spelling reportData: "none"\)/,
+    );
+  });
+
+  it("accepts both opt-out spellings and normalises them to reportSchema: null", () => {
+    const bySchema = coAgent({ prompt: () => "p", projectCwd: "/repo", reportSchema: null });
+    const byData = coAgent({ prompt: () => "p", projectCwd: "/repo", reportData: "none" });
+    expect(bySchema.reportSchema).toBeNull();
+    expect(byData.reportSchema).toBeNull();
+    expect(byData).not.toHaveProperty("reportData");
+  });
+
+  it("rejects an unknown reportData value and a contradictory typed opt-out", () => {
+    expect(() =>
+      coAgent({
+        prompt: () => "p",
+        projectCwd: "/repo",
+        reportData: "message" as never,
+      }),
+    ).toThrow(/reportData must be "none" when provided/);
+    expect(() =>
+      coAgent({
+        prompt: () => "p",
+        projectCwd: "/repo",
+        reportData: "none",
+        reportSchema: { type: "object" },
+      }),
+    ).toThrow(/reportData "none" conflicts with a non-null reportSchema/);
+  });
+
+  it("rejects validate and reportExample on a message-only node with the replacement", () => {
+    expect(() =>
+      coAgent({
+        prompt: () => "p",
+        projectCwd: "/repo",
+        reportData: "none",
+        validate: (data) => data,
+      }),
+    ).toThrow(
+      /validate needs a non-null reportSchema; remove validate for a message-only node \(reportSchema: null or reportData: "none"\), or declare a reportSchema/,
+    );
+    expect(() =>
+      coAgent({
+        prompt: () => "p",
+        projectCwd: "/repo",
+        reportData: "none",
+        reportExample: VALID_DATA,
+      }),
+    ).toThrow(/reportExample needs a non-null reportSchema/);
+  });
+
+  it("keeps every built-in co-agent workflow valid", async () => {
+    const { coAgentMinimalWorkflow } = await import("../src/builtins/co-agent-minimal.workflow.js");
+    const { coAgentReviewedWorkflow } =
+      await import("../src/builtins/co-agent-reviewed.workflow.js");
+    const { validateWorkflowDefinition } = await import("../src/workflows/graph.js");
+    expect(() => validateWorkflowDefinition(coAgentMinimalWorkflow)).not.toThrow();
+    expect(() => validateWorkflowDefinition(coAgentReviewedWorkflow)).not.toThrow();
+    const minimal = coAgentMinimalWorkflow.nodes.work as CoAgentNodeDefinition;
+    const reviewed = coAgentReviewedWorkflow.nodes.work as CoAgentNodeDefinition;
+    expect(minimal.reportSchema).toBeNull();
+    expect(reviewed.reportSchema).toEqual(expect.objectContaining({ type: "object" }));
   });
 });

@@ -31,7 +31,10 @@ import coAgentWorkflowBridge, {
   WORKFLOW_STATUS_TOOL_NAME,
 } from "../src/extension/co-agent-bridge.js";
 import { canonicalJson } from "../src/state/json.js";
-import { CO_AGENT_REPORT_SCHEMA_ENV } from "../src/workflows/co-agent/report-schema.js";
+import {
+  CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE,
+  CO_AGENT_REPORT_SCHEMA_ENV,
+} from "../src/workflows/co-agent/report-schema.js";
 import {
   CO_AGENT_COMMS_TOOLS,
   CO_AGENT_REPORT_DATA_MAX_BYTES,
@@ -404,29 +407,37 @@ describe("workflow_status report validation", () => {
 
 describe("workflow_status delivery", () => {
   it("reports a terminal completion with data to an external parent", async () => {
-    const execute = bridgeTool();
-    const result = await execute("call-1", {
-      state: "completed",
-      message: "review finished",
-      data: { findings: [{ id: 1 }] },
-    });
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0]?.text).toBe(
-      `Reported "completed" to ${ORCHESTRATOR_KEY} (durably via the parent inbox).`,
-    );
-    const messages = await drainParent();
-    expect(messages).toHaveLength(1);
-    const message = messages[0];
-    expect(message?.type).toBe("report");
-    expect(message?.taskId).toBe(CHILD_KEY);
-    expect(message?.from).toBe(CHILD_ADDRESS);
-    expect(message?.fromKey).toBe(CHILD_KEY);
-    expect(JSON.parse(message?.body ?? "")).toEqual({
-      schema: CO_AGENT_REPORT_SCHEMA,
-      state: "completed",
-      message: "review finished",
-      data: { findings: [{ id: 1 }] },
-    });
+    const key = CO_AGENT_REPORT_SCHEMA_ENV;
+    const previous = process.env[key];
+    process.env[key] = canonicalJson({ type: "object" });
+    try {
+      const execute = bridgeTool();
+      const result = await execute("call-1", {
+        state: "completed",
+        message: "review finished",
+        data: { findings: [{ id: 1 }] },
+      });
+      expect(result.isError).toBeUndefined();
+      expect(result.content[0]?.text).toBe(
+        `Reported "completed" to ${ORCHESTRATOR_KEY} (durably via the parent inbox).`,
+      );
+      const messages = await drainParent();
+      expect(messages).toHaveLength(1);
+      const message = messages[0];
+      expect(message?.type).toBe("report");
+      expect(message?.taskId).toBe(CHILD_KEY);
+      expect(message?.from).toBe(CHILD_ADDRESS);
+      expect(message?.fromKey).toBe(CHILD_KEY);
+      expect(JSON.parse(message?.body ?? "")).toEqual({
+        schema: CO_AGENT_REPORT_SCHEMA,
+        state: "completed",
+        message: "review finished",
+        data: { findings: [{ id: 1 }] },
+      });
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
   });
 
   it("reports progress as a steer message without a message field", async () => {
@@ -628,7 +639,9 @@ describe("workflow_status report schema enforcement", () => {
     });
   });
 
-  it("keeps the pre-contract behaviour when no schema is serialised", async () => {
+  it("fails closed when no contract is serialised", async () => {
+    // An undeclared node is invalid at definition time. If a hand-built child
+    // still runs, the bridge must not accept data the runner would reject.
     await withSchema(undefined, async () => {
       const execute = bridgeTool();
       const result = await execute("call-schema-7", {
@@ -636,8 +649,39 @@ describe("workflow_status report schema enforcement", () => {
         message: "done",
         data: { anything: [1, 2, 3] },
       });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("declares no report contract");
+      expect(await drainParent()).toHaveLength(0);
+    });
+  });
+
+  it("accepts a message-only report without data", async () => {
+    await withSchema(CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE, async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-message-only-1", {
+        state: "completed",
+        message: "finished",
+      });
       expect(result.isError).toBeUndefined();
       expect(await drainParent()).toHaveLength(1);
+    });
+  });
+
+  it("rejects any data on a message-only node and names the opt-out", async () => {
+    await withSchema(CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE, async () => {
+      const execute = bridgeTool();
+      for (const state of ["working", "completed"]) {
+        const result = await execute(`call-message-only-${state}`, {
+          state,
+          ...(state === "completed" ? { message: "finished" } : {}),
+          data: { anything: true },
+        });
+        expect(result.isError).toBe(true);
+        expect(result.content[0]?.text).toContain("message-only report");
+        expect(result.content[0]?.text).toContain('reportData: "none"');
+      }
+      expect(await drainParent()).toHaveLength(0);
+      expect(fake.prompts).toHaveLength(0);
     });
   });
 });

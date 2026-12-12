@@ -30,8 +30,20 @@ import { canonicalJson, type JsonValue } from "../../state/json.js";
  * Environment variable that carries the node's serialised `reportSchema` into
  * the worker process. One bounded JSON value, no temp file and no second
  * channel: the child bridge reads it from its own environment.
+ *
+ * The value has three states: absent (no declaration, rejected at definition
+ * time and failed closed by the bridge), the message-only sentinel, or a typed
+ * JSON Schema document.
  */
 export const CO_AGENT_REPORT_SCHEMA_ENV = "PI_WORKFLOWS_CO_AGENT_REPORT_SCHEMA";
+
+/** Marker carried in {@link CO_AGENT_REPORT_SCHEMA_ENV} for a message-only node. */
+export const CO_AGENT_MESSAGE_ONLY_SCHEMA_MARKER = "message-only";
+
+/** Exact environment value that declares a message-only report contract. */
+export const CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE = JSON.stringify(
+  CO_AGENT_MESSAGE_ONLY_SCHEMA_MARKER,
+);
 
 /**
  * Maximum canonical-JSON size of a node `reportSchema`, and therefore the
@@ -138,23 +150,27 @@ export function coAgentReportSchemaEnvValue(schema: CoAgentReportSchemaDocument)
   return text;
 }
 
-/** Outcome of reading the child environment's serialised report schema. */
+/** Outcome of reading the child environment's serialised report contract. */
 export type CoAgentReportSchemaEnvResult =
-  | { ok: true; schema: CoAgentReportSchemaNode | undefined }
+  | { ok: true; mode: "typed"; schema: CoAgentReportSchemaNode }
+  | { ok: true; mode: "message-only" }
+  | { ok: true; mode: "undeclared" }
   | { ok: false; error: string };
 
 /**
- * Read the schema the runner serialised into the child environment.
+ * Read the report contract the runner serialised into the child environment.
  *
- * An absent variable means the node declared no `reportSchema`, and the bridge
- * keeps its pre-existing behaviour. A present but unusable value is an error
+ * Three states are kept distinct: an absent variable means the node declared no
+ * contract (invalid, and the bridge fails closed on any `data`), the sentinel
+ * means the node opted out explicitly and accepts a message only, and anything
+ * else must be a supported schema. A present but unusable value is an error
  * rather than a silent pass: the worker would otherwise believe its data was
  * checked when the runner will reject it later.
  */
 export function readCoAgentReportSchemaEnv(
   value: string | undefined,
 ): CoAgentReportSchemaEnvResult {
-  if (value === undefined) return { ok: true, schema: undefined };
+  if (value === undefined) return { ok: true, mode: "undeclared" };
   const bytes = Buffer.byteLength(value, "utf8");
   if (bytes > CO_AGENT_REPORT_SCHEMA_MAX_BYTES) {
     return {
@@ -171,6 +187,9 @@ export function readCoAgentReportSchemaEnv(
       error: `${CO_AGENT_REPORT_SCHEMA_ENV} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
+  if (parsed === CO_AGENT_MESSAGE_ONLY_SCHEMA_MARKER) {
+    return { ok: true, mode: "message-only" };
+  }
   const issues = coAgentReportSchemaIssues(parsed);
   if (issues.length > 0) {
     return {
@@ -178,7 +197,7 @@ export function readCoAgentReportSchemaEnv(
       error: `${CO_AGENT_REPORT_SCHEMA_ENV} is not a supported schema: ${issues.join("; ")}`,
     };
   }
-  return { ok: true, schema: parsed as CoAgentReportSchemaNode };
+  return { ok: true, mode: "typed", schema: parsed as CoAgentReportSchemaNode };
 }
 
 /**

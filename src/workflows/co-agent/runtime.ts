@@ -2,9 +2,14 @@ import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SpawnCoAgentParams } from "@hacooke/pi-co-agent";
+import { coAgentDisplayLabel } from "../../state/co-agent.js";
 import { canonicalJson, type JsonValue } from "../../state/json.js";
 import { CancelledError, errorMessage, isClaimLostError, TimeoutError } from "../errors.js";
-import { DEFAULT_CO_AGENT_REPORT_REMINDERS, MAX_CO_AGENT_REPORT_REMINDERS } from "../schema.js";
+import {
+  DEFAULT_CO_AGENT_REPORT_REMINDERS,
+  MAX_CO_AGENT_REPORT_REMINDERS,
+  assertValidCoAgentNode,
+} from "../schema.js";
 import type {
   CoAgentAttemptRecord,
   CoAgentBeginLaunchRequest,
@@ -43,11 +48,17 @@ import {
   type CoAgentRecoveryStore,
 } from "./recovery.js";
 import {
+  coAgentMessageOnlyDataError,
+  coAgentMissingReportSchemaDataError,
+  coAgentReportContract,
+} from "./report-contract.js";
+import {
   CO_AGENT_REPORT_SCHEMA_ENV,
+  CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE,
   coAgentReportDataIssues,
   coAgentReportSchemaEnvValue,
-  type CoAgentReportSchemaDocument,
 } from "./report-schema.js";
+import { resolveCoAgentSkills } from "./skills.js";
 
 /**
  * Co-agent node runtime: recovery, spawn, wait, report, reminder, cleanup.
@@ -205,6 +216,10 @@ export async function runCoAgentNode(
   publishUpdate: CoAgentPublishUpdate,
   options: CoAgentRuntimeOptions,
 ): Promise<CoAgentNodeResult> {
+  // The definition is the authority. Re-checking it here fails a hand-built
+  // node before the run inbox or any launch row exists, instead of degrading
+  // into a silent no-contract or name-lookup path.
+  assertValidCoAgentNode(node, nodeId);
   const client = options.client ?? defaultCoAgentClient();
   const store = options.store;
   const waitSliceMs = options.waitSliceMs ?? CO_AGENT_WAIT_SLICE_MS;
@@ -461,12 +476,15 @@ function describeResolvedValue(value: unknown): string {
 /** Record the launch intent, spawn one worker, and record its identity. */
 async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   const { node, context, client, store, runId, nodeId, attemptId, signal } = init;
-  const prompt = coAgentReportContractPrompt(await node.prompt(context), node);
-  // Both fallible authored inputs are resolved before the launch intent is
+  // Every fallible authored input is resolved before the launch intent is
   // recorded, so a throw or an abort here cannot leave an orphaned `launching`
   // row that blocks the node.
   const projectCwd = await resolveProjectCwd(node, context, nodeId);
+  // Skills are filesystem paths relative to the resolved worker directory. A
+  // missing or unusable path fails here, before any launch row or spawn.
+  const skills = resolveCoAgentSkills(node, projectCwd, nodeId);
   if (signal.aborted) throw abortError(signal);
+  const prompt = coAgentReportContractPrompt(await node.prompt(context), node, nodeId);
 
   const name = coAgentSpawnName({ runId, nodeId, attemptId });
   // Every fallible input is resolved before the launch intent is recorded, so a
@@ -494,6 +512,7 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
         orchestratorKey: init.orchestratorKey,
         prompt,
         projectCwd,
+        skills,
         bridgePath,
         stateRoot,
         backend,
@@ -591,15 +610,23 @@ export function coAgentReportReminderBudget(node: CoAgentNodeDefinition): number
  * Child environment entry that carries the report contract into the worker.
  *
  * One bounded JSON value in the spawn environment, not a temp file and not a
- * second channel: the bridge reads the schema from its own process. The value is
- * re-bounded here so a hand-built definition that skipped `coAgent()` validation
- * still cannot push an oversized contract into a process environment.
+ * second channel: the bridge reads the schema from its own process. A typed
+ * schema travels as canonical JSON, a message-only opt-out as the sentinel, and
+ * an undeclared node sends nothing so the bridge fails closed. The typed value
+ * is re-bounded here so a hand-built definition that skipped `coAgent()`
+ * validation still cannot push an oversized contract into a process environment.
  */
 export function coAgentReportSchemaEnv(node: CoAgentNodeDefinition): Record<string, string> {
-  if (node.reportSchema === undefined) return {};
-  return {
-    [CO_AGENT_REPORT_SCHEMA_ENV]: coAgentReportSchemaEnvValue(node.reportSchema),
-  };
+  const contract = coAgentReportContract(node);
+  if (contract.mode === "message-only") {
+    return { [CO_AGENT_REPORT_SCHEMA_ENV]: CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE };
+  }
+  if (contract.mode === "typed") {
+    return {
+      [CO_AGENT_REPORT_SCHEMA_ENV]: coAgentReportSchemaEnvValue(contract.schema),
+    };
+  }
+  return {};
 }
 
 /**
@@ -607,11 +634,31 @@ export function coAgentReportSchemaEnv(node: CoAgentNodeDefinition): Record<stri
  *
  * The prompt is guidance: it tells the model the exact shape and gives one valid
  * example, so a correct first attempt is likely. Enforcement is the
- * `workflow_status` tool, which rejects data that breaks the same schema.
+ * `workflow_status` tool, which rejects data that breaks the same schema. A
+ * message-only node says so explicitly, and an undeclared contract fails before
+ * launch instead of leaving the worker to guess.
  */
-export function coAgentReportContractPrompt(prompt: string, node: CoAgentNodeDefinition): string {
-  const schema: CoAgentReportSchemaDocument | undefined = node.reportSchema;
-  if (schema === undefined) return prompt;
+export function coAgentReportContractPrompt(
+  prompt: string,
+  node: CoAgentNodeDefinition,
+  nodeId = "co-agent",
+): string {
+  const contract = coAgentReportContract(node);
+  if (contract.mode === "undeclared") {
+    throw new Error(
+      `Co-agent node ${nodeId} requires reportSchema: declare a JSON Schema, or opt out explicitly with reportSchema: null (authoring spelling reportData: "none") for a message-only report`,
+    );
+  }
+  if (contract.mode === "message-only") {
+    return [
+      prompt,
+      "",
+      "## Report contract",
+      "",
+      'This step declares a message-only report (`reportSchema: null`, authoring spelling `reportData: "none"`). Send a terminal `workflow_status` report with a message only: any `data` field is rejected.',
+      "Finishing without a valid terminal report leaves the workflow waiting.",
+    ].join("\n");
+  }
   const example = node.reportExample;
   return [
     prompt,
@@ -621,7 +668,7 @@ export function coAgentReportContractPrompt(prompt: string, node: CoAgentNodeDef
     "The `data` field of your final `workflow_status` report must match this JSON Schema:",
     "",
     "```json",
-    coAgentReportSchemaEnvValue(schema),
+    coAgentReportSchemaEnvValue(contract.schema),
     "```",
     "",
     ...(example === undefined
@@ -632,23 +679,32 @@ export function coAgentReportContractPrompt(prompt: string, node: CoAgentNodeDef
 }
 
 /**
- * Engine-side check of report data against the node's report schema.
+ * Engine-side check of report data against the node's report contract.
  *
  * This is the defence in depth: it runs before `node.validate` and therefore
  * before the terminal commit, so a bridge that is bypassed, missing its
  * environment, or older than the node contract cannot commit data the node
- * declared invalid. Every failing path is named, exactly as the child tool does.
+ * declared invalid. A message-only node rejects any data, and an undeclared
+ * contract fails the node instead of accepting an untyped payload.
  */
-function assertReportSchemaData(
+function assertReportContractData(
   node: CoAgentNodeDefinition,
   data: unknown,
   nodeId: string,
   detail?: string,
 ): void {
-  if (node.reportSchema === undefined) return;
-  const issues = coAgentReportDataIssues(node.reportSchema, data);
-  if (issues.length === 0) return;
+  const contract = coAgentReportContract(node);
   const suffix = detail === undefined ? "" : ` ${detail}`;
+  if (contract.mode === "message-only") {
+    if (data === undefined) return;
+    throw new Error(`Co-agent node ${nodeId} ${coAgentMessageOnlyDataError()}${suffix}`);
+  }
+  if (contract.mode === "undeclared") {
+    if (data === undefined) return;
+    throw new Error(`Co-agent node ${nodeId} ${coAgentMissingReportSchemaDataError()}${suffix}`);
+  }
+  const issues = coAgentReportDataIssues(contract.schema, data);
+  if (issues.length === 0) return;
   throw new Error(
     `Co-agent node ${nodeId} report data does not match reportSchema${suffix}: ${issues.join("; ")}`,
   );
@@ -992,7 +1048,7 @@ function assertReplayReportData(
   nodeId: string,
 ): void {
   if (node.validate !== undefined) return;
-  assertReportSchemaData(node, accepted.record.data, nodeId, "(replayed accepted report)");
+  assertReportContractData(node, accepted.record.data, nodeId, "(replayed accepted report)");
 }
 
 /** Record and deliver one bounded missing-report reminder. */
@@ -1081,7 +1137,7 @@ async function validatedData(
   context: WorkflowNodeContext,
   nodeId: string,
 ): Promise<JsonValue | undefined> {
-  assertReportSchemaData(node, data, nodeId);
+  assertReportContractData(node, data, nodeId);
   if (node.validate === undefined) return data;
   const validated = await node.validate(data, context);
   if (validated === undefined) return undefined;
@@ -1106,9 +1162,10 @@ function progressUpdate(
     data: {
       schema: "pi-workflows.progress.v1",
       status: update.status,
-      // The update schema bounds progress.label at 200 chars; `role` is not
-      // length-bounded by the node contract, so the projection truncates.
-      label: node.role.slice(0, 200),
+      // The update schema bounds progress.label at 200 chars. An authored role
+      // is optional and not length-bounded, so the projection falls back to the
+      // node id and truncates.
+      label: coAgentDisplayLabel(node.role, nodeId).slice(0, 200),
       phase: update.report.state,
     },
   };
@@ -1121,6 +1178,8 @@ type SpawnParamsOptions = {
   prompt: string;
   /** Resolved and validated worker directory for this attempt. */
   projectCwd: string;
+  /** Resolved absolute skill paths, validated before the launch intent. */
+  skills: string[];
   bridgePath: string;
   /** Inbox state root the client's store actually uses. */
   stateRoot: string;
@@ -1142,6 +1201,7 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     orchestratorKey,
     prompt,
     projectCwd,
+    skills,
     bridgePath,
     stateRoot,
     backend,
@@ -1150,7 +1210,7 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
   return {
     name,
     prompt,
-    skills: node.skills ?? [],
+    skills,
     directory: projectCwd,
     allowedTools: coAgentAllowedTools(node),
     extensions: [bridgePath],

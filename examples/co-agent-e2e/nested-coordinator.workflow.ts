@@ -17,6 +17,16 @@ import { reportDataObject, scenarioRuntime, scenarioWorker } from "./config.js";
 const runtime = scenarioRuntime();
 const HELPER = new URL("./nested-coordinator-worker.mjs", import.meta.url).pathname;
 
+const COORDINATOR_REPORT_SCHEMA = {
+  type: "object",
+  properties: {
+    workers: { type: "array", items: { type: "string", minLength: 1 }, minItems: 2, maxItems: 2 },
+    files: { type: "array", items: { type: "string", minLength: 1 }, minItems: 2, maxItems: 2 },
+  },
+  required: ["workers", "files"],
+  additionalProperties: false,
+};
+
 function coordinatorPrompt(): string {
   const command = [
     `node ${JSON.stringify(HELPER)}`,
@@ -69,6 +79,7 @@ export default defineWorkflow({
       role: "nested coordinator",
       prompt: coordinatorPrompt,
       allowedTools: ["read", "bash"],
+      reportSchema: COORDINATOR_REPORT_SCHEMA,
       validate: nestedValidator,
       workerRetention: "never",
       timeoutMs: runtime.timeoutMs,

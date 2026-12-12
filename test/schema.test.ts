@@ -244,13 +244,28 @@ describe("node constructors", () => {
   });
 
   it("accepts a minimal co-agent node and every optional field", () => {
-    const base = { role: "reviewer", prompt: () => "review it", projectCwd: "/repo" };
+    const base = {
+      role: "reviewer",
+      prompt: () => "review it",
+      projectCwd: "/repo",
+      reportData: "none" as const,
+    };
     const minimal = coAgent(base);
     expect(minimal.nodeType).toBe("co-agent");
-    expect(minimal).toEqual({ nodeType: "co-agent", ...base });
+    // The authoring opt-out normalises to the one durable contract.
+    expect(minimal).toEqual({
+      nodeType: "co-agent",
+      role: "reviewer",
+      prompt: base.prompt,
+      projectCwd: "/repo",
+      reportSchema: null,
+    });
 
     const full = coAgent({
-      ...base,
+      role: "reviewer",
+      prompt: () => "review it",
+      projectCwd: "/repo",
+      reportSchema: { type: "object" },
       skills: ["reviewer", "python-review"],
       allowedTools: ["read", "bash"],
       model: "openai/gpt-5",
@@ -273,20 +288,37 @@ describe("node constructors", () => {
   it("validates every co-agent thinking level", () => {
     for (const thinking of PI_THINKING_LEVELS) {
       expect(
-        coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", thinking }).thinking,
+        coAgent({
+          role: "r",
+          prompt: () => "p",
+          projectCwd: "/repo",
+          reportData: "none",
+          thinking,
+        }).thinking,
       ).toBe(thinking);
     }
     expect(PI_THINKING_LEVELS).toEqual(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
     expect(() =>
-      coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", thinking: "fast" as never }),
+      coAgent({
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        reportData: "none",
+        thinking: "fast" as never,
+      }),
     ).toThrow(/thinking must be one of/);
   });
 
   it("validates every co-agent retention and recovery value", () => {
     for (const workerRetention of ["always", "never", "on-success", "on-failure"] as const) {
       expect(
-        coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", workerRetention })
-          .workerRetention,
+        coAgent({
+          role: "r",
+          prompt: () => "p",
+          projectCwd: "/repo",
+          reportData: "none",
+          workerRetention,
+        }).workerRetention,
       ).toBe(workerRetention);
     }
     expect(() =>
@@ -294,16 +326,29 @@ describe("node constructors", () => {
         role: "r",
         prompt: () => "p",
         projectCwd: "/repo",
+        reportData: "none",
         workerRetention: "on-any" as never,
       }),
     ).toThrow(/workerRetention must be one of/);
     for (const recovery of ["manual", "idempotent"] as const) {
       expect(
-        coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", recovery }).recovery,
+        coAgent({
+          role: "r",
+          prompt: () => "p",
+          projectCwd: "/repo",
+          reportData: "none",
+          recovery,
+        }).recovery,
       ).toBe(recovery);
     }
     expect(() =>
-      coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo", recovery: "auto" as never }),
+      coAgent({
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        reportData: "none",
+        recovery: "auto" as never,
+      }),
     ).toThrow(/recovery must be manual or idempotent/);
   });
 
@@ -314,11 +359,14 @@ describe("node constructors", () => {
         role: "r",
         prompt: () => "p",
         projectCwd: "/repo",
+        reportData: "none",
         ...overrides,
       } as never);
-    expect(() => node({ role: undefined })).toThrow(/requires a non-empty role/);
-    expect(() => node({ role: "  " })).toThrow(/requires a non-empty role/);
-    expect(() => node({ role: 5 })).toThrow(/requires a non-empty role/);
+    // Role is an optional display label, so omission is valid; a supplied role
+    // still has to be usable text.
+    expect(() => node({ role: undefined })).not.toThrow();
+    expect(() => node({ role: "  " })).toThrow(/role must be a non-empty display label/);
+    expect(() => node({ role: 5 })).toThrow(/role must be a non-empty display label/);
     expect(() => node({ prompt: "no" })).toThrow(/requires a prompt function/);
     expect(() => node({ projectCwd: undefined })).toThrow(/requires a non-empty projectCwd/);
     expect(() => node({ projectCwd: "" })).toThrow(/requires a non-empty projectCwd/);
@@ -340,13 +388,17 @@ describe("node constructors", () => {
         role: "r",
         prompt: () => "p",
         projectCwd: "/repo",
+        reportData: "none",
         skills,
       } as never);
-    expect(() => node("skill")).toThrow(/skills must be non-empty skill names/);
-    expect(() => node([""])).toThrow(/skills must be non-empty skill names/);
-    expect(() => node([5])).toThrow(/skills must be non-empty skill names/);
-    expect(() => node(["a", "a"])).toThrow(/skills must be unique/);
+    expect(() => node("skill")).toThrow(/skills must be an array of filesystem paths/);
+    expect(() => node([""])).toThrow(/skills\[0\] must be a non-empty filesystem path/);
+    expect(() => node([5])).toThrow(/skills\[0\] must be a non-empty filesystem path/);
+    expect(() => node(["a", "a"])).toThrow(/skills lists "a" more than once/);
+    expect(() => node(["../escape"])).toThrow(/must not contain a '\.\.' segment/);
     expect(() => node([])).not.toThrow();
+    // Shape validation accepts a path; existence is checked where the worker
+    // directory is known (workflow validate/start, or pre-launch).
     expect(() => node(["a", "b"])).not.toThrow();
   });
 
@@ -356,6 +408,7 @@ describe("node constructors", () => {
         role: "r",
         prompt: () => "p",
         projectCwd: "/repo",
+        reportData: "none",
         allowedTools: allowedTools as never,
       });
     expect(() => node(["read", "read"])).toThrow(/unique exact tool names/);
@@ -371,6 +424,9 @@ describe("node constructors", () => {
         role: "r",
         prompt: () => "p",
         projectCwd: "/repo",
+        ...(overrides.reportSchema === undefined && overrides.reportData === undefined
+          ? { reportData: "none" as const }
+          : {}),
         ...overrides,
       } as never);
     expect(() => node({ model: "" })).toThrow(/model must be a non-empty/);
@@ -381,7 +437,9 @@ describe("node constructors", () => {
     expect(node({ timeoutMs: () => 1500 }).timeoutMs).toBeTypeOf("function");
     expect(() => node({ timeoutMs: 0 })).toThrow(/timeoutMs must be null, a finite positive/);
     expect(() => node({ validate: "schema" })).toThrow(/validate must be a function/);
-    expect(node({ validate: () => 1 }).validate).toBeTypeOf("function");
+    expect(node({ reportSchema: { type: "object" }, validate: () => 1 }).validate).toBeTypeOf(
+      "function",
+    );
   });
 
   it("validates the co-agent missing-report policy", () => {
@@ -390,6 +448,7 @@ describe("node constructors", () => {
         role: "r",
         prompt: () => "p",
         projectCwd: "/repo",
+        reportData: "none",
         ...overrides,
       } as never);
     expect(node({ onMissingReport: "remind" }).onMissingReport).toBe("remind");
@@ -430,6 +489,7 @@ describe("node constructors", () => {
         role: "r",
         prompt: () => "p",
         projectCwd: "/repo",
+        reportData: "none",
         backendOptions: backendOptions as never,
       });
     expect(() => node(null)).toThrow(/backendOptions must be an object/);
@@ -449,6 +509,7 @@ describe("node constructors", () => {
         role: "r",
         prompt: () => "p",
         projectCwd: "/repo",
+        reportData: "none",
         backendOptions: backendOptions as never,
       });
     expect(() => node({ worker: () => undefined })).toThrow(
@@ -473,7 +534,12 @@ describe("node constructors", () => {
     ]);
     expect(DEFAULT_CO_AGENT_ALLOWED_TOOLS).toEqual(["read", "write", "edit", "bash"]);
     expect(
-      coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo" }).allowedTools,
+      coAgent({
+        role: "r",
+        prompt: () => "p",
+        projectCwd: "/repo",
+        reportData: "none",
+      }).allowedTools,
     ).toBeUndefined();
   });
 
@@ -484,6 +550,7 @@ describe("node constructors", () => {
         role: "r",
         prompt: () => "p",
         projectCwd: "/repo",
+        reportData: "none",
         ...overrides,
       } as never);
     expect(() => node({ skillPath: "skills/review" })).toThrow(
@@ -504,7 +571,12 @@ describe("node constructors", () => {
     expect(() =>
       define({
         nodes: {
-          work: coAgent({ role: "r", prompt: () => "p", projectCwd: "/repo" }),
+          work: coAgent({
+            role: "r",
+            prompt: () => "p",
+            projectCwd: "/repo",
+            reportData: "none",
+          }),
         },
         startAt: "work",
       }),

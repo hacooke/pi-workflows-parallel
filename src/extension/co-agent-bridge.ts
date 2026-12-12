@@ -24,6 +24,10 @@ import { getSelfSpawnRecordWithRetry, messageCoAgentParent } from "@hacooke/pi-c
 import { Type } from "typebox";
 import { canonicalJson } from "../state/json.js";
 import {
+  coAgentMessageOnlyDataError,
+  coAgentMissingReportSchemaDataError,
+} from "../workflows/co-agent/report-contract.js";
+import {
   CO_AGENT_REPORT_SCHEMA_ENV,
   coAgentReportDataError,
   coAgentReportDataIssues,
@@ -206,17 +210,16 @@ type ToolResult<T> = { ok: true; value: T } | { ok: false; error: string };
 /**
  * Enforce the node's serialisable report contract at the source.
  *
- * The runner serialises the node's `reportSchema` into this process environment
- * as one bounded JSON value. When it is absent the node declared no schema and
- * the bridge behaves exactly as it did before the contract existed. When it is
- * present, `data` must satisfy it before a completed report is sent: an invalid
- * report is returned as a tool error naming every failing path, so the model can
- * correct the value and call the tool again instead of learning about the
- * rejection only after the node failed.
+ * The runner serialises the node's report contract into this process environment
+ * as one bounded JSON value. A typed schema rejects data that breaks it before a
+ * completed report is sent. The message-only sentinel rejects any `data`, and an
+ * absent value fails closed: a node without a declaration is invalid, so the
+ * bridge must not accept data the runner would reject.
  *
- * The check covers the `completed` report's `data`, not progress payloads:
+ * The typed check covers the `completed` report's `data`, not progress payloads:
  * progress updates describe the work in flight, while the schema describes the
- * final structured result. The engine applies the same completed-only rule.
+ * final structured result. A message-only opt-out rejects `data` in every state,
+ * because the node accepts no structured payload at all.
  *
  * An environment value that cannot be read is an error, never a silent pass: the
  * worker would otherwise believe its data was checked when the runner is about
@@ -232,9 +235,13 @@ export function checkReportSchema(
   if (!read.ok) {
     return `workflow_status cannot check this step's report schema: ${read.error}. Nothing was reported; the node contract needs fixing.`;
   }
-  if (read.schema === undefined || report.data === undefined || report.state !== "completed") {
-    return undefined;
+  if (read.mode === "message-only") {
+    return report.data === undefined ? undefined : coAgentMessageOnlyDataError();
   }
+  if (read.mode === "undeclared") {
+    return report.data === undefined ? undefined : coAgentMissingReportSchemaDataError();
+  }
+  if (report.data === undefined || report.state !== "completed") return undefined;
   const issues = coAgentReportDataIssues(read.schema, report.data);
   if (issues.length === 0) return undefined;
   return coAgentReportDataError(issues);
