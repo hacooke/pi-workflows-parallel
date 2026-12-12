@@ -44,7 +44,7 @@ export {
   parseBuildReview,
   parseBuildRounds,
   parseBuildStopped,
-  parseBuildUnreviewed,
+  parseBuildUnaccepted,
   parseBuildVerification,
   parseChangedPath,
   type BuildAccepted,
@@ -68,7 +68,7 @@ export {
   type BuildRounds,
   type BuildStopped,
   type BuildStoppedReason,
-  type BuildUnreviewed,
+  type BuildUnaccepted,
   type BuildVerification,
 } from "./build-contract.js";
 export {

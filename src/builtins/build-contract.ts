@@ -5,7 +5,7 @@
  * tester, reviewer) in one existing project directory. `approvalMode: "human"`
  * (the default) keeps two verified-human gates and an optional scoped local
  * commit. `approvalMode: "none"` removes both human gates, never commits, and
- * completes with an explicitly unaccepted `unreviewed` candidate result. V1 is
+ * completes with an explicitly unaccepted candidate result. V1 is
  * deliberately local: it never pushes, opens a pull request, merges, releases,
  * or deploys, and it never creates, switches, or removes a worktree or branch.
  */
@@ -56,7 +56,7 @@ export const BUILD_NON_BLANK_TEXT_PATTERN = String.raw`\S`;
 
 /**
  * Who approves the result. `human` keeps both protected gates; `none` removes
- * them and finishes as an unaccepted `unreviewed` candidate.
+ * them and finishes as an unaccepted candidate.
  */
 export const BUILD_APPROVAL_MODES = ["human", "none"] as const;
 export type BuildApprovalMode = (typeof BUILD_APPROVAL_MODES)[number];
@@ -205,12 +205,18 @@ export type BuildEvidence = {
  * person accepted. `accepted: false` and `acceptedBy: null` are the point of
  * this status, so no consumer can read it as human-accepted work.
  */
-export type BuildUnreviewed = {
+export type BuildUnaccepted = {
   schema: typeof BUILD_REPORT_SCHEMA;
-  status: "unreviewed";
+  status: "unaccepted";
   approvalMode: "none";
   accepted: false;
   acceptedBy: null;
+  /**
+   * Durable prose that states the review basis. An independent reviewing agent
+   * approved this change; no person accepted it, and nothing may be committed
+   * or merged on that review alone.
+   */
+  note: string;
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -722,7 +728,7 @@ export function parseBuildAccepted(value: unknown): BuildAccepted {
   }
   const base = parseReportBase(report);
   if (base.approvalMode !== "human") {
-    throw new Error("build accepted result requires approvalMode human; use the unreviewed result");
+    throw new Error("build accepted result requires approvalMode human; use the unaccepted result");
   }
   if (report.accepted !== true) {
     throw new Error("build accepted result requires accepted true");
@@ -753,8 +759,8 @@ export function parseBuildAccepted(value: unknown): BuildAccepted {
  * The `approvalMode: "none"` terminal result. It carries the reviewing worker's
  * report as evidence and never claims that a person accepted anything.
  */
-export function parseBuildUnreviewed(value: unknown): BuildUnreviewed {
-  const report = record(value, "build unreviewed result");
+export function parseBuildUnaccepted(value: unknown): BuildUnaccepted {
+  const report = record(value, "build unaccepted result");
   exactKeys(
     report,
     [
@@ -763,6 +769,7 @@ export function parseBuildUnreviewed(value: unknown): BuildUnreviewed {
       "approvalMode",
       "accepted",
       "acceptedBy",
+      "note",
       "task",
       "projectCwd",
       "baseBranch",
@@ -775,39 +782,46 @@ export function parseBuildUnreviewed(value: unknown): BuildUnreviewed {
       "commit",
       "rounds",
     ],
-    "build unreviewed result",
+    "build unaccepted result",
   );
   if (report.schema !== BUILD_REPORT_SCHEMA) {
-    throw new Error(`build unreviewed result schema must be ${BUILD_REPORT_SCHEMA}`);
+    throw new Error(`build unaccepted result schema must be ${BUILD_REPORT_SCHEMA}`);
   }
-  if (report.status !== "unreviewed") {
-    throw new Error("build unreviewed result status must be unreviewed");
+  if (report.status !== "unaccepted") {
+    throw new Error("build unaccepted result status must be unaccepted");
+  }
+  const note = nonEmptyText(report.note, "build unaccepted result note");
+  if (!note.includes("independent")) {
+    throw new Error(
+      "build unaccepted result note must state that an independent reviewing agent approved the change and no person accepted it",
+    );
   }
   const base = parseReportBase(report);
   if (base.approvalMode !== "none") {
-    throw new Error("build unreviewed result requires approvalMode none");
+    throw new Error("build unaccepted result requires approvalMode none");
   }
   if (report.accepted !== false) {
-    throw new Error("build unreviewed result requires accepted false: no person accepted it");
+    throw new Error("build unaccepted result requires accepted false: no person accepted it");
   }
   if (report.acceptedBy !== null) {
-    throw new Error("build unreviewed result requires acceptedBy null: no person accepted it");
+    throw new Error("build unaccepted result requires acceptedBy null: no person accepted it");
   }
   const review = parseBuildReview(report.review);
   if (review.verdict !== "approve") {
-    throw new Error("build unreviewed result requires an approving review");
+    throw new Error("build unaccepted result requires an approving review");
   }
   const commit = parseBuildCommit(report.commit);
   if (commit.committed) {
-    throw new Error("build unreviewed result cannot claim a commit");
+    throw new Error("build unaccepted result cannot claim a commit");
   }
   return {
     schema: BUILD_REPORT_SCHEMA,
-    status: "unreviewed",
+    status: "unaccepted",
     ...base,
     approvalMode: "none",
     accepted: false,
     acceptedBy: null,
+    note,
     plan: parseBuildPlan(report.plan),
     implementation: parseBuildImplementation(report.implementation),
     verification: parseBuildVerification(report.verification),

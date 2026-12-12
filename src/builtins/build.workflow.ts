@@ -10,7 +10,7 @@
  *
  * `approvalMode: "human"` is the default and keeps both protected human gates.
  * `approvalMode: "none"` removes them: the independent agent review still runs,
- * but the run finishes through the `unreviewed` exit with `accepted: false`,
+ * but the run finishes through the `unaccepted` exit with `accepted: false`,
  * `acceptedBy: null`, and no commit. Removing a person from the loop does not
  * remove code review.
  *
@@ -60,7 +60,7 @@ import {
   parseBuildPlan,
   parseBuildReview,
   parseBuildStopped,
-  parseBuildUnreviewed,
+  parseBuildUnaccepted,
   parseBuildVerification,
   record,
   type BuildAccepted,
@@ -77,7 +77,7 @@ import {
   type BuildRounds,
   type BuildStopped,
   type BuildStoppedReason,
-  type BuildUnreviewed,
+  type BuildUnaccepted,
   type BuildVerification,
 } from "./build-contract.js";
 
@@ -775,11 +775,11 @@ function routeVerification(context: WorkflowNodeContext): {
 }
 
 function routeReview(context: WorkflowNodeContext): {
-  route: "human" | "unreviewed" | "repair" | "blocked";
+  route: "human" | "unaccepted" | "repair" | "blocked";
 } {
   const review = reviewOutput(context);
   if (review === undefined) throw new Error("build has no review output to route");
-  if (review.verdict === "approve") return { route: humanGates(context) ? "human" : "unreviewed" };
+  if (review.verdict === "approve") return { route: humanGates(context) ? "human" : "unaccepted" };
   const repairs = repairCounts(context);
   return repairs.reviewFailures + repairs.humanChangeRounds > repairs.limit
     ? { route: "blocked" }
@@ -935,7 +935,7 @@ function blockedReport(context: WorkflowNodeContext): BuildBlocked {
 function finish(context: WorkflowNodeContext): BuildAccepted {
   const input = buildInput(context);
   if (input.approvalMode !== "human") {
-    throw new Error("build accepted result requires approvalMode human; use the unreviewed result");
+    throw new Error("build accepted result requires approvalMode human; use the unaccepted result");
   }
   const plan = planOutput(context);
   const implementation = implementationOutput(context);
@@ -980,30 +980,31 @@ function finish(context: WorkflowNodeContext): BuildAccepted {
  * why nothing was committed. An approving agent review is evidence for a person
  * to read later, not acceptance.
  */
-function unreviewedReport(context: WorkflowNodeContext): BuildUnreviewed {
+function unacceptedReport(context: WorkflowNodeContext): BuildUnaccepted {
   const input = buildInput(context);
   if (input.approvalMode !== "none") {
-    throw new Error("build unreviewed result requires approvalMode none");
+    throw new Error("build unaccepted result requires approvalMode none");
   }
   const plan = planOutput(context);
   const implementation = implementationOutput(context);
   const verification = verificationOutput(context);
   const review = reviewOutput(context);
-  if (plan === undefined) throw new Error("build unreviewed result has no plan");
+  if (plan === undefined) throw new Error("build unaccepted result has no plan");
   if (implementation === undefined) {
-    throw new Error("build unreviewed result has no implementation");
+    throw new Error("build unaccepted result has no implementation");
   }
-  if (verification === undefined) throw new Error("build unreviewed result has no verification");
-  if (review === undefined) throw new Error("build unreviewed result has no review");
+  if (verification === undefined) throw new Error("build unaccepted result has no verification");
+  if (review === undefined) throw new Error("build unaccepted result has no review");
   if (review.verdict !== "approve") {
-    throw new Error("build unreviewed result requires an approving review");
+    throw new Error("build unaccepted result requires an approving review");
   }
   return {
-    status: "unreviewed",
+    status: "unaccepted",
     ...reportBase(context),
     approvalMode: "none",
     accepted: false,
     acceptedBy: null,
+    note: "An independent reviewing agent approved this change against the plan and the verification evidence. No person accepted it: it is unaccepted work, it was not committed, and nothing may be merged on this review alone.",
     plan,
     implementation,
     verification,
@@ -1129,7 +1130,7 @@ async function classifyReportedPaths(
 function assertCommitAuthorized(context: WorkflowActionContext): void {
   if (buildInput(context).approvalMode !== "human") {
     throw new Error(
-      "build commit action requires approvalMode human: approvalMode none never commits unreviewed work",
+      "build commit action requires approvalMode human: approvalMode none never commits unaccepted work",
     );
   }
   if (!buildInput(context).authority.commit) {
@@ -1276,7 +1277,7 @@ export const buildWorkflow = defineWorkflow({
     accepted: { from: "finish", validate: parseBuildAccepted },
     stopped: { from: "stopped", validate: parseBuildStopped },
     blocked: { from: "blocked", validate: parseBuildBlocked },
-    unreviewed: { from: "unreviewed", validate: parseBuildUnreviewed },
+    unaccepted: { from: "unaccepted", validate: parseBuildUnaccepted },
   },
   nodes: {
     [PLAN_NODE]: coAgent({
@@ -1396,7 +1397,7 @@ export const buildWorkflow = defineWorkflow({
     }),
     routeHumanRepair: compute({ run: routeHumanRepair }),
     finish: compute({ run: finish }),
-    unreviewed: compute({ run: unreviewedReport }),
+    unaccepted: compute({ run: unacceptedReport }),
     stopped: compute({ run: stoppedReport }),
     blocked: compute({ run: blockedReport }),
   },
@@ -1432,7 +1433,7 @@ export const buildWorkflow = defineWorkflow({
         on: "$.route",
         cases: {
           human: "humanReview",
-          unreviewed: "unreviewed",
+          unaccepted: "unaccepted",
           repair: IMPLEMENT_NODE,
           blocked: "blocked",
         },

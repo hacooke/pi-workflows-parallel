@@ -1090,7 +1090,7 @@ Autoimplement uses batches for pi-reviewer and pending CI watches. It keeps mode
 
 Autoimplement inspects every pull request before it waits for CI. It accepts only supported pending `gh pr checks --watch` or `gh run watch` descriptors and binds each one to the validated pull request as `gh pr checks <PR URL> --watch`. Repository and pull-request overrides are rejected. One watch lasts at most five minutes. A failed or timed-out watch affects only its pull request. When checks remain pending, the model runs more useful local tests before checking CI again. Autoimplement does not invent an ETA.
 
-The action abort signal stops active command process groups and prevents queued commands from starting. Accepted outputs use immutable events and content-addressed blobs. An interrupted unaccepted batch runs again because batch commands are read-only or isolated local checks. Progress updates contain metadata only and never control routing. Truncated reviewer or CI output cannot count as clean. See [Run independent commands in bounded batches](plans/2026-08-20-bounded-command-batches-plan.md) for the complete contract and implementation plan.
+The action abort signal stops active command process groups and prevents queued commands from starting. Accepted outputs use immutable events and content-addressed blobs. An interrupted batch runs again because batch commands are read-only or isolated local checks. Progress updates contain metadata only and never control routing. Truncated reviewer or CI output cannot count as clean. See [Run independent commands in bounded batches](plans/2026-08-20-bounded-command-batches-plan.md) for the complete contract and implementation plan.
 
 A branch blocker does not end Autoimplement by itself. The controller can repair, retry, redesign, move to another safe branch, or return blocked. A blocked decision requires current evidence and at least one checked alternative. The loop permits at most 40 accepted decisions and removes a route after three consecutive returns with the same stable facts. Changed evidence resets that route count. If the controller itself fails or times out three times without an accepted decision, Autoimplement returns a normal blocked result. These limits prevent blind retries while allowing real progress.
 
@@ -1136,7 +1136,7 @@ Unknown input fields are rejected.
 `approvalMode` is `"human"` (default) or `"none"`. `"human"` keeps both
 protected human gates: the plan gate (per `requirePlanApproval`) and the
 acceptance gate. `"none"` is an explicit opt-in for unattended work: it removes
-both human gates, never commits, and completes through the `unreviewed` exit
+both human gates, never commits, and completes through the `unaccepted` exit
 with `accepted: false` and `acceptedBy: null`. The independent agent review and
 the repair bounds are unchanged, so `"none"` skips human approval, not code
 review. Contradictions are rejected at start rather than silently overridden:
@@ -1194,7 +1194,7 @@ The graph:
    answering `changes` reaches a `review-blocked` report instead of the step
    budget. `stop` completes with a `review-stopped` report and no commit. After
    an approving review in `approvalMode: "none"`, the run goes straight to
-   `unreviewed` with no gate.
+   `unaccepted` with no gate.
 8. In `approvalMode: "human"`, `accept` routes to `commit` only when
    `authority.commit` is true, then `finish`. The commit action re-reads
    `authority.commit` and the recorded `accept` answer itself, refuses the
@@ -1214,8 +1214,9 @@ The accepted result uses `schema: "pi-workflows.build-report.v1"`,
 `status: "accepted"`, `approvalMode: "human"`, `accepted: true`, and
 `acceptedBy: "human"`, and carries the task, project directory, base branch,
 scope, authority, validated plan, implementation, verification, review, both
-human decisions, the commit outcome, and per-step round counts. The unreviewed
-result uses the same schema with `status: "unreviewed"`, `approvalMode: "none"`,
+human decisions, the commit outcome, and per-step round counts. The unaccepted
+result uses the same schema with `status: "unaccepted"`, `approvalMode: "none"`, a `note` that
+states the independent reviewing agent approved the change and no person accepted it,
 `accepted: false`, `acceptedBy: null`, the same reviewed evidence, a commit
 outcome with `committed: false` and its reason, and the round counts. It is a
 candidate for a person to inspect, never approved work; nothing may commit,
@@ -1235,7 +1236,7 @@ that exhausted the bound, the same evidence, and uncommitted working-tree work.
 implementation starts from an unapproved plan.
 
 The workflow declares exactly one exit per terminal node — `accepted`,
-`unreviewed`, `stopped`, and `blocked` — so it can be included as a sub-workflow.
+`unaccepted`, `stopped`, and `blocked` — so it can be included as a sub-workflow.
 
 One run owns one directory. A session can hold several `build` runs at once and
 its model turns interleave, but two runs that edit the same directory race on

@@ -14,12 +14,12 @@ import {
   parseBuildPlan,
   parseBuildReview,
   parseBuildStopped,
-  parseBuildUnreviewed,
+  parseBuildUnaccepted,
   parseBuildVerification,
   type BuildAccepted,
   type BuildBlocked,
   type BuildReview,
-  type BuildUnreviewed,
+  type BuildUnaccepted,
 } from "../src/builtins/build-contract.js";
 import buildWorkflow from "../src/builtins/build.workflow.js";
 import { builtinWorkflowCatalog } from "../src/builtins/catalog.js";
@@ -188,13 +188,14 @@ function blockedReport(overrides: Partial<BuildBlocked> = {}): BuildBlocked {
   };
 }
 
-function unreviewedReport(overrides: Partial<BuildUnreviewed> = {}): BuildUnreviewed {
+function unacceptedReport(overrides: Partial<BuildUnaccepted> = {}): BuildUnaccepted {
   return {
     schema: BUILD_REPORT_SCHEMA,
-    status: "unreviewed",
+    status: "unaccepted",
     approvalMode: "none",
     accepted: false,
     acceptedBy: null,
+    note: "An independent reviewing agent approved this change. No person accepted it.",
     task: "Reject the empty value",
     projectCwd: "/absolute/path/to/repository",
     baseBranch: "main",
@@ -235,7 +236,7 @@ describe("built-in build registration", () => {
       "accepted",
       "blocked",
       "stopped",
-      "unreviewed",
+      "unaccepted",
     ]);
   });
 
@@ -256,7 +257,7 @@ describe("built-in build registration", () => {
         { from: "change.accepted", to: "start" },
         { from: "change.stopped", to: "start" },
         { from: "change.blocked", to: "start" },
-        { from: "change.unreviewed", to: "start" },
+        { from: "change.unaccepted", to: "start" },
       ],
     });
     expect(() => compileWorkflowDefinition(host)).not.toThrow();
@@ -633,32 +634,38 @@ describe("build worker report contracts", () => {
     );
   });
 
-  it("validates an unreviewed result and never lets it claim acceptance", () => {
-    expect(parseBuildUnreviewed(unreviewedReport())).toEqual(unreviewedReport());
-    expect(() => parseBuildUnreviewed({ ...unreviewedReport(), status: "accepted" })).toThrow(
-      /status must be unreviewed/u,
+  it("validates an unaccepted result and never lets it claim acceptance", () => {
+    expect(parseBuildUnaccepted(unacceptedReport())).toEqual(unacceptedReport());
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), status: "accepted" })).toThrow(
+      /status must be unaccepted/u,
     );
-    expect(() => parseBuildUnreviewed({ ...unreviewedReport(), approvalMode: "human" })).toThrow(
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), approvalMode: "human" })).toThrow(
       /requires approvalMode none/u,
     );
-    expect(() => parseBuildUnreviewed({ ...unreviewedReport(), accepted: true })).toThrow(
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), accepted: true })).toThrow(
       /requires accepted false/u,
     );
-    expect(() => parseBuildUnreviewed({ ...unreviewedReport(), acceptedBy: "human" })).toThrow(
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), acceptedBy: "human" })).toThrow(
       /requires acceptedBy null/u,
     );
-    expect(() => parseBuildUnreviewed({ ...unreviewedReport(), review: changesReview })).toThrow(
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), review: changesReview })).toThrow(
       /requires an approving review/u,
     );
     expect(() =>
-      parseBuildUnreviewed({
-        ...unreviewedReport(),
+      parseBuildUnaccepted({
+        ...unacceptedReport(),
         commit: { committed: true, adopted: false, revision: "abc" },
       }),
     ).toThrow(/cannot claim a commit/u);
-    expect(() => parseBuildUnreviewed({ ...unreviewedReport(), extra: true })).toThrow(
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), extra: true })).toThrow(
       /does not accept extra/u,
     );
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), note: "" })).toThrow(
+      /note must be a non-empty string/u,
+    );
+    expect(() =>
+      parseBuildUnaccepted({ ...unacceptedReport(), note: "a person accepted this" }),
+    ).toThrow(/must state that an independent reviewing agent/u);
   });
 });
 
@@ -763,13 +770,13 @@ describe("build routing and worker prompts", () => {
     expect(routeNode("routeReview").run(approved)).toEqual({ route: "human" });
 
     // The independent agent review still runs in unattended mode; an approving
-    // review routes to the unreviewed exit, never to a human gate.
+    // review routes to the unaccepted exit, never to a human gate.
     const unattendedApproved = context({
       input: unattendedInputFields,
       outputs: { review: report(review) },
       state: { steps: reviewSteps(0, 1) } as WorkflowRunState,
     });
-    expect(routeNode("routeReview").run(unattendedApproved)).toEqual({ route: "unreviewed" });
+    expect(routeNode("routeReview").run(unattendedApproved)).toEqual({ route: "unaccepted" });
 
     // A change request still repairs in unattended mode: approvalMode removes
     // human gates, not code review.
@@ -1158,7 +1165,7 @@ describe("build routing and worker prompts", () => {
     expect(finished.decision).toEqual({ choice: "accept", provenance: "human" });
   });
 
-  it("keeps the accepted and unreviewed terminals exclusive", () => {
+  it("keeps the accepted and unaccepted terminals exclusive", () => {
     const outputs = {
       plan: report(plan),
       implement: report(implementation),
@@ -1170,30 +1177,30 @@ describe("build routing and worker prompts", () => {
       routeNode("finish").run(context({ input: unattendedInputFields, outputs })),
     ).toThrow(/requires approvalMode human/u);
 
-    const unreviewed = parseBuildUnreviewed(
-      routeNode("unreviewed").run(
+    const unaccepted = parseBuildUnaccepted(
+      routeNode("unaccepted").run(
         context({
           input: unattendedInputFields,
           outputs,
           state: { steps: [] } as unknown as WorkflowRunState,
         }),
-      ) as BuildUnreviewed,
+      ) as BuildUnaccepted,
     );
-    expect(unreviewed).toMatchObject({
-      status: "unreviewed",
+    expect(unaccepted).toMatchObject({
+      status: "unaccepted",
       approvalMode: "none",
       accepted: false,
       acceptedBy: null,
     });
-    expect(unreviewed.review).toEqual(review);
-    expect(unreviewed.rounds).toEqual({ plan: 0, implement: 0, verify: 0, review: 0 });
-    // ... and a human-mode run can never publish an unreviewed report.
-    expect(() => routeNode("unreviewed").run(context({ input, outputs }))).toThrow(
+    expect(unaccepted.review).toEqual(review);
+    expect(unaccepted.rounds).toEqual({ plan: 0, implement: 0, verify: 0, review: 0 });
+    // ... and a human-mode run can never publish an unaccepted report.
+    expect(() => routeNode("unaccepted").run(context({ input, outputs }))).toThrow(
       /requires approvalMode none/u,
     );
-    // The unreviewed terminal requires an approving review.
+    // The unaccepted terminal requires an approving review.
     expect(() =>
-      routeNode("unreviewed").run(
+      routeNode("unaccepted").run(
         context({
           input: unattendedInputFields,
           outputs: { ...outputs, review: report(changesReview) },
@@ -1599,8 +1606,8 @@ describe("build human gates with a scripted co-agent transport", () => {
 });
 
 describe("build unattended mode with a scripted co-agent transport", () => {
-  it("settles as an unaccepted unreviewed candidate without any human gate", async () => {
-    const workspace = await makeGitRepo("build-unreviewed");
+  it("settles as an unaccepted unaccepted candidate without any human gate", async () => {
+    const workspace = await makeGitRepo("build-unaccepted");
     mkdirSync(path.join(workspace, "src"), { recursive: true });
     const actions: ScenarioWorkerAction[] = [
       { report: { state: "completed", message: "planned", data: plan } },
@@ -1612,8 +1619,8 @@ describe("build unattended mode with a scripted co-agent transport", () => {
       { report: { state: "completed", message: "approved", data: review } },
     ];
     const harness = await createScenarioClient({ workspace, actions });
-    const store = new WorkflowRunStore(await makeStateDatabasePath("build-unreviewed"));
-    const runId = "build-unreviewed-run";
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-unaccepted"));
+    const runId = "build-unaccepted-run";
     try {
       const run = await engine(store, harness.client).run(
         buildWorkflow,
@@ -1638,14 +1645,14 @@ describe("build unattended mode with a scripted co-agent transport", () => {
         "routeVerification",
         "review",
         "routeReview",
-        "unreviewed",
+        "unaccepted",
       ]);
       expect(run.state.steps.some((item) => item.nodeType === "checkpoint")).toBe(false);
       expect(harness.calls.spawns).toHaveLength(4);
 
-      const output = parseBuildUnreviewed(run.state.finalOutput);
+      const output = parseBuildUnaccepted(run.state.finalOutput);
       expect(output).toMatchObject({
-        status: "unreviewed",
+        status: "unaccepted",
         approvalMode: "none",
         accepted: false,
         acceptedBy: null,
@@ -1670,7 +1677,7 @@ describe("build unattended mode with a scripted co-agent transport", () => {
   });
 
   it("still requires an approving agent review and repairs a change request", async () => {
-    const workspace = await makeGitRepo("build-unreviewed-repair");
+    const workspace = await makeGitRepo("build-unaccepted-repair");
     mkdirSync(path.join(workspace, "src"), { recursive: true });
     const repaired = {
       summary: "Repaired after the change request",
@@ -1693,8 +1700,8 @@ describe("build unattended mode with a scripted co-agent transport", () => {
       { report: { state: "completed", message: "approved", data: review } },
     ];
     const harness = await createScenarioClient({ workspace, actions });
-    const store = new WorkflowRunStore(await makeStateDatabasePath("build-unreviewed-repair"));
-    const runId = "build-unreviewed-repair-run";
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-unaccepted-repair"));
+    const runId = "build-unaccepted-repair-run";
     try {
       const run = await engine(store, harness.client).run(
         buildWorkflow,
@@ -1708,8 +1715,8 @@ describe("build unattended mode with a scripted co-agent transport", () => {
         { runId },
       );
       expect(run.state.status).toBe("completed");
-      const output = parseBuildUnreviewed(run.state.finalOutput);
-      expect(output.status).toBe("unreviewed");
+      const output = parseBuildUnaccepted(run.state.finalOutput);
+      expect(output.status).toBe("unaccepted");
       expect(output.rounds).toEqual({ plan: 1, implement: 2, verify: 2, review: 2 });
       // The result carries the repair report, not the first implementation.
       expect(output.implementation).toEqual(repaired);
@@ -1720,8 +1727,8 @@ describe("build unattended mode with a scripted co-agent transport", () => {
     }
   });
 
-  it("blocks instead of letting unreviewed work past a failing review", async () => {
-    const workspace = await makeGitRepo("build-unreviewed-blocked");
+  it("blocks instead of letting unaccepted work past a failing review", async () => {
+    const workspace = await makeGitRepo("build-unaccepted-blocked");
     mkdirSync(path.join(workspace, "src"), { recursive: true });
     const actions: ScenarioWorkerAction[] = [
       { report: { state: "completed", message: "planned", data: plan } },
@@ -1733,8 +1740,8 @@ describe("build unattended mode with a scripted co-agent transport", () => {
       { report: { state: "completed", message: "changes", data: changesReview } },
     ];
     const harness = await createScenarioClient({ workspace, actions });
-    const store = new WorkflowRunStore(await makeStateDatabasePath("build-unreviewed-blocked"));
-    const runId = "build-unreviewed-blocked-run";
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-unaccepted-blocked"));
+    const runId = "build-unaccepted-blocked-run";
     try {
       const run = await engine(store, harness.client).run(
         buildWorkflow,
@@ -2080,7 +2087,7 @@ describe("build skill", () => {
     const markdown = readFileSync(path.join(root, "skills", "build", "SKILL.md"), "utf8");
     expect(markdown).toContain('`approvalMode`: Optional `"human"` (default) or `"none"`');
     expect(markdown).toContain("skips human approval, not code review");
-    expect(markdown).toContain('`status: "unreviewed"`');
+    expect(markdown).toContain('`status: "unaccepted"`');
     expect(markdown).toContain("`accepted: false`");
     expect(markdown).toContain("`acceptedBy: null`");
     expect(markdown).toContain("rejects `commit: true`");
@@ -2091,11 +2098,11 @@ describe("build skill", () => {
   it("documents the same contract in the workflows reference", () => {
     const markdown = readFileSync(path.join(root, "docs", "WORKFLOWS.md"), "utf8");
     expect(markdown).toContain('`approvalMode` is `"human"` (default) or `"none"`');
-    expect(markdown).toContain('`status: "unreviewed"`');
+    expect(markdown).toContain('`status: "unaccepted"`');
     expect(markdown).toContain("`accepted: false`");
     expect(markdown).toContain("`acceptedBy: null`");
     expect(markdown).toContain("The workflow declares exactly one exit per terminal node");
-    expect(markdown).toContain("`accepted`,\n`unreviewed`, `stopped`, and `blocked`");
+    expect(markdown).toContain("`accepted`,\n`unaccepted`, `stopped`, and `blocked`");
     expect(markdown).toContain("skips human approval, not code\nreview");
   });
 

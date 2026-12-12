@@ -269,7 +269,7 @@ change. A planner, an implementer, an independent tester, and a reviewer run as
 separate co-agent workers in one existing project directory. By default the run
 pauses for a person to approve the plan and again to accept the reviewed change.
 An explicit `approvalMode: "none"` removes both human gates for unattended work;
-it finishes as an `unreviewed` candidate with `accepted: false` and
+it finishes as an `unaccepted` candidate with `accepted: false` and
 `acceptedBy: null`, so nothing can mistake it for human-accepted work. A failed
 verification or a change request repairs the same working tree within a bounded
 number of rounds. V1 is local-only: it never creates a worktree or branch, and it
