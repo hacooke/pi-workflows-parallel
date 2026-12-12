@@ -5999,7 +5999,14 @@ function snapshotNode(
   if (node.nodeType === "notify") common.summary = node.kind ?? "progress";
   if (node.nodeType === "co-agent") {
     common.role = node.role;
-    common.projectCwd = node.projectCwd;
+    if (typeof node.projectCwd === "string") {
+      common.projectCwd = node.projectCwd;
+    } else {
+      // A resolver value is only known per attempt, so the snapshot records the
+      // dynamic contract instead of guessing a path. That keeps snapshots and
+      // digests JSON-stable for workflows whose directory varies per run.
+      common.projectCwdDynamic = true;
+    }
     if (node.skills !== undefined) common.skills = [...node.skills];
     if (node.allowedTools !== undefined) common.allowedTools = [...node.allowedTools];
     if (node.model !== undefined) common.model = node.model;

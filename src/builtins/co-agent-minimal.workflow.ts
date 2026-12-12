@@ -2,7 +2,8 @@
  * Minimal co-agent workflow: one worker, one terminal report.
  *
  * This is the smallest complete use of the co-agent node contract:
- * 1. one worker starts in the run's project directory with no skill;
+ * 1. one worker starts in the run's project directory, or in the optional
+ *    explicit `projectCwd` the caller passes, with no skill;
  * 2. the worker completes the task in the prompt and sends a terminal report
  *    through the `workflow_status` tool;
  * 3. the finish node returns the accepted report state, message, and data.
@@ -17,12 +18,13 @@
  * usable until HCO-74 lands.
  */
 
+import { statSync } from "node:fs";
+import path from "node:path";
 import { coAgent, compute, defineWorkflow } from "../workflows/definition.js";
 import type { WorkflowNodeContext } from "../workflows/types.js";
 import {
   completedState,
   nonEmptyText,
-  parseCoAgentTaskInput,
   readCoAgentReport,
   record,
   type CoAgentTaskInput,
@@ -31,7 +33,14 @@ import {
 const WORK_NODE = "work";
 const FINISH_NODE = "finish";
 
-export type CoAgentMinimalInput = CoAgentTaskInput;
+/**
+ * Public input: one task, plus an optional worker directory.
+ *
+ * `projectCwd` is the only way to point the worker at another checkout, such
+ * as a worktree created for this task. Omission means the run's project
+ * directory, which is the process directory of the Pi that owns the run.
+ */
+export type CoAgentMinimalInput = CoAgentTaskInput & { projectCwd?: string };
 
 export type CoAgentMinimalResult = {
   state: "completed";
@@ -40,7 +49,43 @@ export type CoAgentMinimalResult = {
 };
 
 export function parseCoAgentMinimalInput(value: unknown): CoAgentMinimalInput {
-  return parseCoAgentTaskInput(value, "co-agent-minimal");
+  const input = record(value, "co-agent-minimal input");
+  const unknownKeys = Object.keys(input).filter((key) => key !== "task" && key !== "projectCwd");
+  if (unknownKeys.length > 0) {
+    throw new Error(
+      `co-agent-minimal input does not accept ${unknownKeys.join(", ")}; put all scope, authority, and constraints in task`,
+    );
+  }
+  const task = nonEmptyText(input.task, "co-agent-minimal task");
+  const projectCwd = parseProjectCwd(input.projectCwd);
+  return { task, ...(projectCwd === undefined ? {} : { projectCwd }) };
+}
+
+/** Optional absolute existing worker directory; every other field is rejected. */
+function parseProjectCwd(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const fail: (violation: string) => never = (violation) => {
+    throw new Error(`co-agent-minimal projectCwd ${describe(value)} ${violation}`);
+  };
+  if (typeof value !== "string" || value.trim().length === 0) fail("must be a non-empty string");
+  if (!path.isAbsolute(value)) fail("must be an absolute path");
+  if (value.split(path.sep).includes("..") || value.split("/").includes("..")) {
+    fail("must not contain a '..' segment");
+  }
+  const stats = statSync(value, { throwIfNoEntry: false });
+  if (stats === undefined) fail("does not exist");
+  if (!stats.isDirectory()) fail("is not a directory");
+  return value;
+}
+
+function describe(value: unknown): string {
+  return typeof value === "string" ? JSON.stringify(value) : String(value);
+}
+
+/** Worker directory for one attempt: the explicit input, else the run project directory. */
+function workerProjectCwd(context: WorkflowNodeContext): string {
+  const input = context.input as CoAgentMinimalInput;
+  return input.projectCwd ?? process.cwd();
 }
 
 /** Validates the accepted report that the finish node publishes. */
@@ -56,7 +101,8 @@ export function parseCoAgentMinimalResult(value: unknown): CoAgentMinimalResult 
 function workerPrompt(context: WorkflowNodeContext): string {
   const input = context.input as CoAgentMinimalInput;
   return [
-    "You are the worker for a pi-workflows co-agent node. You work alone in this project directory.",
+    "You are the worker for a pi-workflows co-agent node.",
+    `You work alone in this project directory: ${workerProjectCwd(context)}`,
     "",
     "Task:",
     input.task,
@@ -101,11 +147,11 @@ export const coAgentMinimalWorkflow = defineWorkflow({
     [WORK_NODE]: coAgent({
       role: "worker",
       prompt: workerPrompt,
-      // `projectCwd` is a static contract field, so this module captures the
-      // process cwd at import. The runtime spawns the supervised runner in the
-      // run's project directory; the skill therefore tells the model the worker
-      // runs in the workflow project path and must not name another directory.
-      projectCwd: process.cwd(),
+      // Resolved per attempt: the caller can point the worker at a worktree
+      // through the optional input, and omission keeps the run's project
+      // directory. The runtime re-validates the value before it records the
+      // launch intent, so a missing or non-directory path fails clearly.
+      projectCwd: workerProjectCwd,
       workerRetention: "on-failure",
     }),
     [FINISH_NODE]: compute({ run: finishNodeRun }),

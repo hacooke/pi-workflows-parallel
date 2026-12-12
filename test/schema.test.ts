@@ -329,6 +329,8 @@ describe("node constructors", () => {
       /projectCwd must not contain a '\.\.' segment/,
     );
     expect(() => node({ projectCwd: "/repo/nested" })).not.toThrow();
+    // A resolver is checked when it runs, so definition validation accepts it.
+    expect(() => node({ projectCwd: () => "/repo/nested" })).not.toThrow();
   });
 
   it("validates co-agent skills", () => {

@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { dirname, join, normalize } from "node:path";
+import { existsSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SpawnCoAgentParams } from "@hacooke/pi-co-agent";
 import { canonicalJson, type JsonValue } from "../../state/json.js";
@@ -412,10 +412,60 @@ type LaunchOptions = {
   relaunch: boolean;
 };
 
+/**
+ * Resolve the worker directory for this attempt.
+ *
+ * A `projectCwd` resolver sees the normal node context, like `prompt`, and runs
+ * once per attempt before the launch intent is recorded. Its value is not
+ * trusted: it is re-validated here, because definition-time validation only
+ * ever sees a static string and the directory must exist when the worker
+ * starts. Nothing is pinned durably, so a retry or a resumed attempt derives
+ * the directory again from live run state.
+ */
+async function resolveProjectCwd(
+  node: CoAgentNodeDefinition,
+  context: WorkflowNodeContext,
+  nodeId: string,
+): Promise<string> {
+  const authored = node.projectCwd;
+  const resolved = typeof authored === "function" ? await authored(context) : authored;
+  assertUsableProjectCwd(resolved, nodeId);
+  return resolved;
+}
+
+/**
+ * Reject a resolved worker directory, naming the node, the exact resolved
+ * value, and the one rule it broke.
+ */
+function assertUsableProjectCwd(value: unknown, nodeId: string): asserts value is string {
+  const fail: (violation: string) => never = (violation) => {
+    throw new Error(
+      `Co-agent node ${nodeId} projectCwd ${describeResolvedValue(value)} ${violation}`,
+    );
+  };
+  if (typeof value !== "string" || value.trim().length === 0) fail("must be a non-empty string");
+  if (!isAbsolute(value)) fail("must be an absolute path");
+  if (value.split(sep).includes("..") || value.split("/").includes("..")) {
+    fail("must not contain a '..' segment");
+  }
+  const stats = statSync(value, { throwIfNoEntry: false });
+  if (stats === undefined) fail("does not exist");
+  if (!stats.isDirectory()) fail("is not a directory");
+}
+
+/** Printable form of a resolved value, so a bad resolver names what it returned. */
+function describeResolvedValue(value: unknown): string {
+  return typeof value === "string" ? JSON.stringify(value) : String(value);
+}
+
 /** Record the launch intent, spawn one worker, and record its identity. */
 async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   const { node, context, client, store, runId, nodeId, attemptId, signal } = init;
   const prompt = coAgentReportContractPrompt(await node.prompt(context), node);
+  // Both fallible authored inputs are resolved before the launch intent is
+  // recorded, so a throw or an abort here cannot leave an orphaned `launching`
+  // row that blocks the node.
+  const projectCwd = await resolveProjectCwd(node, context, nodeId);
   if (signal.aborted) throw abortError(signal);
 
   const name = coAgentSpawnName({ runId, nodeId, attemptId });
@@ -443,6 +493,7 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
         name,
         orchestratorKey: init.orchestratorKey,
         prompt,
+        projectCwd,
         bridgePath,
         stateRoot,
         backend,
@@ -1068,6 +1119,8 @@ type SpawnParamsOptions = {
   name: string;
   orchestratorKey: string;
   prompt: string;
+  /** Resolved and validated worker directory for this attempt. */
+  projectCwd: string;
   bridgePath: string;
   /** Inbox state root the client's store actually uses. */
   stateRoot: string;
@@ -1083,12 +1136,22 @@ type SpawnParamsOptions = {
  * roots; the backend kind is the one the client actually selects.
  */
 function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
-  const { node, name, orchestratorKey, prompt, bridgePath, stateRoot, backend, piBinary } = init;
+  const {
+    node,
+    name,
+    orchestratorKey,
+    prompt,
+    projectCwd,
+    bridgePath,
+    stateRoot,
+    backend,
+    piBinary,
+  } = init;
   return {
     name,
     prompt,
     skills: node.skills ?? [],
-    directory: node.projectCwd,
+    directory: projectCwd,
     allowedTools: coAgentAllowedTools(node),
     extensions: [bridgePath],
     noDefaultExtensions: true,

@@ -595,7 +595,7 @@ describe("co-agent attempt store", () => {
       coAgent({
         role: "settler",
         prompt: () => "settle it",
-        projectCwd: "/repo",
+        projectCwd: await makeTempDir("co-agent-store-project"),
         recovery: "idempotent",
       }),
       {
@@ -717,7 +717,11 @@ describe("co-agent attempt store", () => {
     };
 
     const output = await runCoAgentNode(
-      coAgent({ role: "settler", prompt: () => "settle it", projectCwd: "/repo" }),
+      coAgent({
+        role: "settler",
+        prompt: () => "settle it",
+        projectCwd: await makeTempDir("co-agent-store-launch"),
+      }),
       {
         input: null,
         outputs: {},

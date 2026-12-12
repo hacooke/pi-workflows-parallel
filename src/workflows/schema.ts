@@ -329,14 +329,21 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId = "co
   if (typeof node.prompt !== "function") {
     fail(`node ${nodeId} requires a prompt function`);
   }
-  if (typeof node.projectCwd !== "string" || node.projectCwd.trim().length === 0) {
-    fail(`node ${nodeId} requires a non-empty projectCwd string`);
-  }
-  if (!path.isAbsolute(node.projectCwd)) {
-    fail(`node ${nodeId} projectCwd must be an absolute path`);
-  }
-  if (node.projectCwd.split(path.sep).includes("..") || node.projectCwd.split("/").includes("..")) {
-    fail(`node ${nodeId} projectCwd must not contain a '..' segment`);
+  // A resolver is checked when it runs: only the runtime knows the run input,
+  // the earlier node outputs, and whether the derived directory exists.
+  if (typeof node.projectCwd !== "function") {
+    if (typeof node.projectCwd !== "string" || node.projectCwd.trim().length === 0) {
+      fail(`node ${nodeId} requires a non-empty projectCwd string or resolver`);
+    }
+    if (!path.isAbsolute(node.projectCwd)) {
+      fail(`node ${nodeId} projectCwd must be an absolute path`);
+    }
+    if (
+      node.projectCwd.split(path.sep).includes("..") ||
+      node.projectCwd.split("/").includes("..")
+    ) {
+      fail(`node ${nodeId} projectCwd must not contain a '..' segment`);
+    }
   }
   assertAllowedTools(node.allowedTools, nodeId);
   if (

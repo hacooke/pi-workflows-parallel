@@ -1,5 +1,5 @@
 import type { CoAgentHandle, InboxStore, TerminalInfo, WaitSnapshot } from "@hacooke/pi-co-agent";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
 import { coAgentOrchestratorKey } from "../src/workflows/co-agent/naming.js";
 import { coAgent, defineWorkflow } from "../src/workflows/definition.js";
@@ -13,7 +13,14 @@ import {
   type WorkflowUpdateRecord,
 } from "../src/workflows/types.js";
 import { createTestInboxStore, resultErr, resultOk } from "./co-agent-helpers.js";
-import { makeStateDatabasePath, ScriptedExecutor } from "./helpers.js";
+import { makeStateDatabasePath, makeTempDir, ScriptedExecutor } from "./helpers.js";
+
+/** Real worker directory: a resolved path is re-validated for existence. */
+let projectDir: string;
+
+beforeAll(async () => {
+  projectDir = await makeTempDir("co-agent-dispatch-project");
+});
 
 const RUN_ID = "run-co-agent-dispatch";
 
@@ -172,7 +179,7 @@ describe("WorkflowEngine co-agent dispatch", () => {
           role: "reviewer",
           skills: ["reviewer"],
           prompt: ({ input }) => `Review ${JSON.stringify(input)}`,
-          projectCwd: "/repo",
+          projectCwd: projectDir,
         }),
       },
       edges: [],
@@ -242,7 +249,7 @@ describe("WorkflowEngine co-agent dispatch", () => {
       name: "co-agent-failure",
       startAt: "review",
       nodes: {
-        review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: "/repo" }),
+        review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: projectDir }),
       },
       edges: [],
     });
@@ -269,7 +276,7 @@ function oneNodeCoAgentWorkflow(
       review: coAgent({
         role: "reviewer",
         prompt: () => "Review",
-        projectCwd: "/repo",
+        projectCwd: projectDir,
         ...overrides,
       }),
     },
@@ -292,7 +299,7 @@ function cancelWorkflow(name: string, engine: WorkflowEngine) {
     name,
     startAt: "review",
     nodes: {
-      review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: "/repo" }),
+      review: coAgent({ role: "reviewer", prompt: () => "Review", projectCwd: projectDir }),
     },
     edges: [],
   });
@@ -337,7 +344,7 @@ describe("WorkflowEngine co-agent cleanup", () => {
         review: coAgent({
           role: "reviewer",
           prompt: () => "Review",
-          projectCwd: "/repo",
+          projectCwd: projectDir,
           timeoutMs: 50,
         }),
       },
@@ -606,7 +613,7 @@ describe("WorkflowEngine co-agent cleanup", () => {
         review: coAgent({
           role: "reviewer",
           prompt: () => "Review",
-          projectCwd: "/repo",
+          projectCwd: projectDir,
           workerRetention: "always",
         }),
       },

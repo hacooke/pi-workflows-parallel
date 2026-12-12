@@ -656,8 +656,14 @@ export type CoAgentNodeDefinition = WorkflowNodeCommon & {
   skills?: string[];
   /** Prompt function, evaluated once per attempt. */
   prompt: (context: WorkflowNodeContext) => MaybePromise<string>;
-  /** Existing worktree path; this node never creates a worktree. */
-  projectCwd: string;
+  /**
+   * Existing worker directory: a static path, or a resolver evaluated once per
+   * attempt with the normal node context so a run input or an earlier node can
+   * choose it. The resolver value is re-validated before any launch intent is
+   * recorded. The node never creates a worktree, and nothing pins the directory
+   * durably: each attempt derives it again.
+   */
+  projectCwd: string | ((context: WorkflowNodeContext) => MaybePromise<string>);
   /** Exact worker tool allowlist; defaults to `DEFAULT_CO_AGENT_ALLOWED_TOOLS`. */
   allowedTools?: string[];
   /** Exact provider/model identity for the worker. */
@@ -958,6 +964,12 @@ export type WorkflowNodeSnapshot = {
   role?: string;
   /** Co-agent authored execution directory; spawn configuration stays live-only. */
   projectCwd?: string;
+  /**
+   * True when `projectCwd` is a resolver. The snapshot then omits the path, so
+   * the durable record stays JSON-stable instead of guessing a value that is
+   * only known per attempt.
+   */
+  projectCwdDynamic?: boolean;
   skills?: string[];
   model?: string;
   thinking?: AgentThinkingLevel;

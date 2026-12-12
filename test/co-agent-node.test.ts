@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { stripAnsi } from "../src/render/ansi.js";
 import { renderGraphLines } from "../src/render/graph-render.js";
+import { canonicalJson } from "../src/state/json.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
 import { coAgent, compute, defineWorkflow, includeWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
@@ -12,6 +13,7 @@ import {
 import { executionTransition } from "../src/workflows/transitions.js";
 import type {
   CoAgentNodeDefinition,
+  WorkflowNodeContext,
   CoAgentNodeResult,
   CoAgentReport,
   WorkflowDefinitionSnapshot,
@@ -132,6 +134,92 @@ describe("co-agent node composition", () => {
     expect(() => compileWorkflowDefinition(parentOf(child))).toThrow(
       /Cannot compose co-agent backendOptions/,
     );
+  });
+
+  it("marks a dynamic projectCwd in the snapshot and omits the path", () => {
+    const resolveProjectCwd = () => "/repo";
+    const workflow = defineWorkflow({
+      name: "co-agent-dynamic-project",
+      startAt: "review",
+      nodes: {
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "review",
+          projectCwd: resolveProjectCwd,
+        }),
+      },
+      edges: [],
+    });
+    const snapshot = createDefinitionSnapshot(workflow);
+    expect(snapshot.nodes.review).toEqual({
+      nodeType: "co-agent",
+      role: "reviewer",
+      projectCwdDynamic: true,
+    });
+    // Definition digests hash this snapshot, so it must stay plain JSON with no
+    // path, no function, and a stable key order.
+    expect(canonicalJson(snapshot)).not.toContain('"projectCwd":');
+  });
+
+  it("projects a projectCwd resolver through the include scope", async () => {
+    const child = defineWorkflow({
+      name: "co-agent-dynamic-child",
+      startAt: "review",
+      exits: { done: { from: "review", validate: (value: unknown) => value } },
+      nodes: {
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "Review",
+          projectCwd: (context) => (context.input as { dir: string }).dir,
+        }),
+      },
+      edges: [],
+    });
+    const parent = defineWorkflow({
+      name: "co-agent-dynamic-parent",
+      startAt: "start",
+      nodes: { start: compute({ run: () => ({ dir: "/child/dir" }) }) },
+      includes: { child: includeWorkflow(child) },
+      edges: [{ from: "start", to: "child" }],
+    });
+    const compiled = compileWorkflowDefinition(parent);
+    const mounted = compiled.nodes["child/review"] as CoAgentNodeDefinition;
+    expect(typeof mounted.projectCwd).toBe("function");
+    const resolve = mounted.projectCwd as (
+      context: WorkflowNodeContext,
+    ) => string | Promise<string>;
+    const state = {
+      schema: RUN_STATE_SCHEMA,
+      traceSeq: 1,
+      runId: "run-dynamic-project",
+      workflowName: parent.name,
+      startedAt: "2026-12-07T00:00:00.000Z",
+      updatedAt: "2026-12-07T00:00:00.000Z",
+      status: "running",
+      input: {},
+      outputs: {},
+      results: {},
+      steps: [
+        {
+          attemptId: "attempt-entry",
+          nodeId: "child",
+          nodeType: "compute",
+          outcome: "ok",
+          startedAt: "2026-12-07T00:00:00.000Z",
+          finishedAt: "2026-12-07T00:00:00.000Z",
+          prompt: null,
+          output: { schema: "pi-workflows.include-entry.v1", input: { dir: "/mapped/dir" } },
+        },
+      ],
+    } as unknown as WorkflowRunState;
+    const context: WorkflowNodeContext = {
+      input: { dir: "/parent/dir" },
+      outputs: {},
+      results: {},
+      state,
+      signal: new AbortController().signal,
+    };
+    expect(await resolve(context)).toBe("/mapped/dir");
   });
 
   it("keeps spawn-only and resolver values out of the snapshot", () => {

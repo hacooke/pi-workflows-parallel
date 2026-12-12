@@ -532,6 +532,7 @@ export default defineWorkflow({
     work: coAgent({
       role: "fixer",
       prompt: ({ input }) => `Fix the reported defect: ${(input as { task: string }).task}`,
+      // A static path, or a resolver such as `({ outputs }) => outputs.worktree as string`.
       projectCwd: "/absolute/path/to/existing/worktree",
       skills: ["sanity-check"],
       allowedTools: ["read", "write", "edit", "bash"],
@@ -556,8 +557,18 @@ same schema before `validate` runs. Progress payloads are not final results and
 are not checked against it. `validate` checks a `completed` report's `data`
 before it becomes node output. `onMissingReport` defaults to `remind`
 with at most two reminders; `fail` stops immediately. `workerRetention`
-defaults to `never`, and `recovery` defaults to `manual`. The node never creates
-a worktree, and `projectCwd` must already exist.
+defaults to `never`, and `recovery` defaults to `manual`.
+
+`projectCwd` accepts a resolver with the node context shape of `prompt`, for a
+directory derived from the run input or an earlier node output such as a created
+worktree. The resolver runs once per attempt before the launch intent is
+recorded, so a throw or abort cannot leave an open attempt row, and its value is
+re-validated: non-empty, absolute, no `..` segment, existing, and a directory.
+The path is never pinned durably, so every attempt derives it again; a resolver
+does not appear in the definition snapshot, which records
+`projectCwdDynamic: true` instead. The node never creates a worktree, and the
+resolved directory must already exist. See
+[the co-agent reference](CO_AGENT.md#dynamic-worker-directory-projectcwd).
 
 A parked run resumes its interrupted co-agent node as a fresh attempt once that
 attempt's row was closed without a report, and adopts the worker or replays the
@@ -960,10 +971,11 @@ cron syntax, calendar scheduling, OS notifications, or a background service.
 ### Built-in co-agent examples
 
 The built-in `co-agent-minimal` workflow starts one worker on one task in the
-workflow's project directory, waits for a terminal report, and returns the
-reported state, message, and optional data. It passes no skill to the worker
-and uses the default worker tools plus the required comms tools. Start it with
-one `task` input.
+run's project directory, waits for a terminal report, and returns the reported
+state, message, and optional data. It passes no skill to the worker and uses the
+default worker tools plus the required comms tools. Start it with one `task`
+input, and add the optional absolute existing `projectCwd` input to point the
+worker at another checkout such as a worktree.
 
 The built-in `co-agent-reviewed` workflow is a reference example, not an
 operator workflow. It is non-discoverable, so `workflow list` and ordinary name

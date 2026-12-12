@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import path from "node:path";
 import type {
   CoAgentHandle,
   CoAgentResult,
@@ -6,7 +8,7 @@ import type {
   TerminalInfo,
   WaitSnapshot,
 } from "@hacooke/pi-co-agent";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { canonicalJson } from "../src/state/json.js";
 import { type CoAgentClient } from "../src/workflows/co-agent/client.js";
 import {
@@ -61,6 +63,13 @@ import {
 import { createTestInboxStore, resultErr, resultOk } from "./co-agent-helpers.js";
 import { makeTempDir } from "./helpers.js";
 
+/** Real worker directory: a resolved path is re-validated for existence. */
+let projectDir: string;
+
+beforeAll(async () => {
+  projectDir = await makeTempDir("co-agent-project");
+});
+
 const RUN_ID = "run-1";
 const NODE_ID = "review";
 const ATTEMPT_ID = "attempt-1";
@@ -85,7 +94,7 @@ function makeNode(overrides: Partial<CoAgentNodeDefinition> = {}): CoAgentNodeDe
     role: "reviewer",
     skills: ["reviewer"],
     prompt: () => "Review the change",
-    projectCwd: "/repo",
+    projectCwd: projectDir,
     model: "provider/model",
     thinking: "low",
     ...overrides,
@@ -418,6 +427,8 @@ type Scenario = {
   updates: Array<{ update: WorkflowUpdateInput; idempotencyKey?: string }>;
   controller: AbortController;
   node: CoAgentNodeDefinition;
+  /** Extra node-context fields this scenario's resolver reads. */
+  context: Partial<WorkflowNodeContext>;
 };
 
 async function scenario(
@@ -425,6 +436,7 @@ async function scenario(
     scripted?: ScriptedClientOptions;
     existing?: CoAgentAttemptRecord;
     node?: Partial<CoAgentNodeDefinition> | CoAgentNodeDefinition;
+    context?: Partial<WorkflowNodeContext>;
     completeError?: string;
     closeError?: string;
     adoptThrow?: Error;
@@ -449,6 +461,7 @@ async function scenario(
     storeCalls: fakeStore.calls,
     updates: [],
     controller: new AbortController(),
+    context: options.context ?? {},
     node:
       options.node !== undefined && isCoAgentNode(options.node)
         ? options.node
@@ -469,7 +482,7 @@ function run(
 ): Promise<CoAgentNodeResult> {
   return runCoAgentNode(
     state.node,
-    nodeContext(state.controller.signal),
+    { ...nodeContext(state.controller.signal), ...state.context },
     RUN_ID,
     NODE_ID,
     ATTEMPT_ID,
@@ -516,7 +529,7 @@ describe("runCoAgentNode spawn", () => {
       name: SPAWN_NAME,
       prompt: "Review the change",
       skills: ["reviewer"],
-      directory: "/repo",
+      directory: projectDir,
       allowedTools: ["read", "write", "edit", "bash", ...CO_AGENT_COMMS_TOOLS],
       extensions: [workflowStatusBridgePath()],
       noDefaultExtensions: true,
@@ -543,7 +556,11 @@ describe("runCoAgentNode spawn", () => {
   it("spawns with no skill when the node passes none", async () => {
     // Omitted skills: the node is built without the field at all.
     const state = await scenario({
-      node: coAgent({ role: "reviewer", prompt: () => "Review the change", projectCwd: "/repo" }),
+      node: coAgent({
+        role: "reviewer",
+        prompt: () => "Review the change",
+        projectCwd: projectDir,
+      }),
     });
     await deliver(state.inbox, reportBody("completed", "done"));
 
@@ -774,6 +791,134 @@ describe("runCoAgentNode spawn", () => {
       },
     ]);
     expect(state.storeCalls.complete).toEqual([]);
+  });
+});
+
+describe("runCoAgentNode projectCwd resolution", () => {
+  it("spawns in the static directory unchanged", async () => {
+    const state = await scenario();
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    expect(state.calls.spawns[0]?.directory).toBe(projectDir);
+    expect(state.storeCalls.begin).toHaveLength(1);
+  });
+
+  it("resolves the directory from the run input", async () => {
+    const dir = await makeTempDir("co-agent-input-cwd");
+    const state = await scenario({
+      context: { input: { projectCwd: dir } },
+      node: { projectCwd: (context) => (context.input as { projectCwd: string }).projectCwd },
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    expect(state.calls.spawns[0]?.directory).toBe(dir);
+  });
+
+  it("resolves the directory from an earlier node output", async () => {
+    const dir = await makeTempDir("co-agent-output-cwd");
+    const state = await scenario({
+      context: { outputs: { worktree: { path: dir } } },
+      node: { projectCwd: (context) => (context.outputs.worktree as { path: string }).path },
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    expect(state.calls.spawns[0]?.directory).toBe(dir);
+  });
+
+  it("gives the resolver the whole node context and evaluates it once per attempt", async () => {
+    const settings = { target: projectDir };
+    const seen: Partial<WorkflowNodeContext> = {};
+    let calls = 0;
+    const state = await scenario({
+      context: { settings },
+      node: {
+        projectCwd: (context) => {
+          calls += 1;
+          seen.input = context.input;
+          seen.outputs = context.outputs;
+          seen.results = context.results;
+          seen.state = context.state;
+          seen.settings = context.settings;
+          seen.signal = context.signal;
+          return (context.settings as { target: string }).target;
+        },
+      },
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    expect(calls).toBe(1);
+    expect(state.calls.spawns[0]?.directory).toBe(projectDir);
+    expect(seen.settings).toBe(settings);
+    expect(seen.signal).toBe(state.controller.signal);
+    expect(seen.state).toBeDefined();
+    expect(seen.outputs).toEqual({});
+    expect(seen.results).toEqual({});
+  });
+
+  it("rejects every unusable resolved directory before the launch intent", async () => {
+    const root = await makeTempDir("co-agent-invalid-cwd");
+    const file = path.join(root, "file.txt");
+    writeFileSync(file, "not a directory");
+    const cases: Array<[string, RegExp]> = [
+      ["", /projectCwd "" must be a non-empty string/u],
+      ["worktree", /projectCwd "worktree" must be an absolute path/u],
+      [`${root}/../elsewhere`, /must not contain a '\.\.' segment/u],
+      [path.join(root, "missing"), /projectCwd ".*missing" does not exist/u],
+      [file, /projectCwd ".*file\.txt" is not a directory/u],
+    ];
+
+    for (const [value, pattern] of cases) {
+      const state = await scenario({ node: { projectCwd: () => value } });
+      const error = await rejection(run(state));
+
+      // The error names the node and the field, and quotes the resolved value.
+      expect(error.message).toMatch(/^Co-agent node review projectCwd /u);
+      expect(error.message).toMatch(pattern);
+      // Nothing was recorded or spawned: no orphan `launching` row exists.
+      expect(state.storeCalls.begin).toEqual([]);
+      expect(state.storeCalls.complete).toEqual([]);
+      expect(state.storeCalls.closes).toEqual([]);
+      expect(state.calls.spawns).toEqual([]);
+    }
+  });
+
+  it("records no launch intent when the resolver throws", async () => {
+    const state = await scenario({
+      node: {
+        projectCwd: () => {
+          throw new Error("no worktree allocated yet");
+        },
+      },
+    });
+
+    await expect(run(state)).rejects.toThrow(/no worktree allocated yet/u);
+    expect(state.storeCalls.begin).toEqual([]);
+    expect(state.storeCalls.closes).toEqual([]);
+    expect(state.calls.spawns).toEqual([]);
+  });
+
+  it("records no launch intent when the attempt is aborted during resolution", async () => {
+    const state = await scenario({
+      node: {
+        projectCwd: () => {
+          state.controller.abort(new CancelledError());
+          return projectDir;
+        },
+      },
+    });
+
+    await expect(run(state)).rejects.toBeInstanceOf(CancelledError);
+    expect(state.storeCalls.begin).toEqual([]);
+    expect(state.storeCalls.closes).toEqual([]);
+    expect(state.calls.spawns).toEqual([]);
   });
 });
 

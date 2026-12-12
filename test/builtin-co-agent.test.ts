@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { builtinWorkflowCatalog } from "../src/builtins/catalog.js";
@@ -22,6 +22,7 @@ import {
   type WorkflowNodeResult,
   type WorkflowRunState,
 } from "../src/workflows/types.js";
+import { makeTempDir } from "./helpers.js";
 
 const root = path.resolve(import.meta.dirname, "..");
 
@@ -83,12 +84,29 @@ describe("built-in co-agent-minimal", () => {
     expect(work).not.toHaveProperty("blockedRecovery");
   });
 
+  it("resolves the worker directory from the start input and defaults to the run project", async () => {
+    const work = coAgentMinimalWorkflow.nodes.work as CoAgentNodeDefinition;
+    expect(typeof work.projectCwd).toBe("function");
+    const resolve = work.projectCwd as (context: WorkflowNodeContext) => string | Promise<string>;
+    const directory = await makeTempDir("co-agent-minimal-resolve");
+
+    expect(await resolve(context({ input: { task: "x", projectCwd: directory } }))).toBe(directory);
+    // Omission keeps the run's project directory, which is the owning Pi's cwd.
+    expect(await resolve(context({ input: { task: "x" } }))).toBe(process.cwd());
+  });
+
   it("prompts the worker to complete the task and send a terminal report", async () => {
     const work = coAgentMinimalWorkflow.nodes.work as CoAgentNodeDefinition;
+    const directory = await makeTempDir("co-agent-minimal-prompt");
     const prompt = await work.prompt(
-      context({ input: { task: "Fix the build in /absolute/path/to/repository." } }),
+      context({
+        input: { task: "Fix the build in /absolute/path/to/repository.", projectCwd: directory },
+      }),
     );
     expect(prompt).toContain("Fix the build in /absolute/path/to/repository.");
+    // The worker is told the exact directory it was pointed at, so it does not
+    // have to infer the worktree from the task text.
+    expect(prompt).toContain(directory);
     expect(prompt).toContain("workflow_status");
     expect(prompt).toContain('state "completed"');
     expect(prompt).toContain('state "failed"');
@@ -128,11 +146,35 @@ describe("built-in co-agent-minimal", () => {
     ).toThrow(/unexpected schema/u);
   });
 
-  it("validates its public input and exit output", () => {
+  it("validates its public input and exit output", async () => {
+    const directory = await makeTempDir("co-agent-minimal-input");
+    const file = path.join(directory, "file.txt");
+    writeFileSync(file, "not a directory");
+
     expect(parseCoAgentMinimalInput({ task: "  Ship it.  " })).toEqual({ task: "Ship it." });
+    expect(parseCoAgentMinimalInput({ task: "Ship it.", projectCwd: directory })).toEqual({
+      task: "Ship it.",
+      projectCwd: directory,
+    });
     expect(() => parseCoAgentMinimalInput({})).toThrow(/task must be a non-empty string/u);
-    expect(() => parseCoAgentMinimalInput({ task: "x", projectCwd: "/repo" })).toThrow(
-      /does not accept projectCwd/u,
+    expect(() => parseCoAgentMinimalInput({ task: "x", projectCwd: "" })).toThrow(
+      /projectCwd "" must be a non-empty string/u,
+    );
+    expect(() => parseCoAgentMinimalInput({ task: "x", projectCwd: "worktree" })).toThrow(
+      /projectCwd "worktree" must be an absolute path/u,
+    );
+    expect(() =>
+      parseCoAgentMinimalInput({ task: "x", projectCwd: `${directory}/../elsewhere` }),
+    ).toThrow(/must not contain a '\.\.' segment/u);
+    expect(() =>
+      parseCoAgentMinimalInput({ task: "x", projectCwd: path.join(directory, "missing") }),
+    ).toThrow(/does not exist/u);
+    expect(() => parseCoAgentMinimalInput({ task: "x", projectCwd: file })).toThrow(
+      /is not a directory/u,
+    );
+    // Any other field is still rejected, not ignored.
+    expect(() => parseCoAgentMinimalInput({ task: "x", skill: "/tmp/skill" })).toThrow(
+      /does not accept skill/u,
     );
     const validate = coAgentMinimalWorkflow.exits?.completed?.validate;
     if (validate === undefined) throw new Error("co-agent-minimal has no completed exit validator");
@@ -159,6 +201,7 @@ describe("built-in co-agent-minimal", () => {
 
     expect(examples.map((example) => example.workflow)).toEqual([
       "co-agent-minimal",
+      "co-agent-minimal",
       "builtin:co-agent-reviewed",
     ]);
     for (const example of examples) {
@@ -168,11 +211,21 @@ describe("built-in co-agent-minimal", () => {
       if (input === null || typeof input !== "object" || Array.isArray(input)) {
         throw new Error(`${String(example.workflow)} example input must be an object`);
       }
-      expect(Object.keys(input)).toEqual(["task"]);
+      const keys = Object.keys(input);
+      // `projectCwd` is the only optional field: every other field is rejected
+      // by the parser, so the examples must not teach one.
+      expect(keys.filter((key) => key !== "task" && key !== "projectCwd")).toEqual([]);
+      expect(keys).toContain("task");
       expect((input as Record<string, unknown>).task).toBeTypeOf("string");
+      const fields = input as Record<string, unknown>;
+      if (fields.projectCwd !== undefined) {
+        expect(fields.projectCwd).toBeTypeOf("string");
+        expect(path.isAbsolute(fields.projectCwd as string)).toBe(true);
+      }
     }
 
     expect(markdown).toContain("at most two bounded reminders");
+    expect(markdown).toContain("`projectCwd`");
     expect(markdown).toContain("configured co-agent backend");
     // The runtime gate closed with HCO-74; the operator close is documented instead.
     expect(markdown).toContain("pi-workflows co-agent close");

@@ -46,7 +46,7 @@ The Pi package includes the extension and seven optional skills:
 - `autodoc` records an existing plan in canonical documentation.
 - `autoimplement` implements an existing plan and verifies the result.
 - `sanity-check` reviews whether a contribution is necessary, and whether it is focused and well supported.
-- `co-agent-minimal` starts the built-in co-agent workflow: one worker on one bounded task. The worker runs in its own Pi process and project directory, and the workflow completes on its terminal report. Co-agent nodes require the `@hacooke/pi-co-agent` runtime; see the [co-agent reference](docs/CO_AGENT.md).
+- `co-agent-minimal` starts the built-in co-agent workflow: one worker on one bounded task. The worker runs in its own Pi process and project directory, or in an explicit existing directory passed as the optional `projectCwd` input, and the workflow completes on its terminal report. Co-agent nodes require the `@hacooke/pi-co-agent` runtime; see the [co-agent reference](docs/CO_AGENT.md).
 
 Pi discovers these skills when it loads the package. Use `pi config` to disable
 the extension, all bundled skills, or one skill independently. The equivalent
