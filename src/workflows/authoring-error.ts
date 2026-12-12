@@ -6,7 +6,7 @@
  *
  * The list is the single source: the type is derived from it, the guard accepts
  * exactly it, and diagnostics are reported in its order (load, compose, shape,
- * graph, input).
+ * graph, input, then the callback-read warnings).
  */
 
 import { errorMessage } from "./errors.js";
@@ -39,6 +39,12 @@ export const WORKFLOW_DIAGNOSTIC_CODES = [
   "invalidInput",
   /** Warning: an input was supplied but the workflow declares no parser for it. */
   "inputUnvalidated",
+  /**
+   * Warning: a node reads a report-only field straight off a co-agent node
+   * output instead of off its `.data`. Authoring heuristic over the reader
+   * callback source; it never fails a validation result.
+   */
+  "coAgentReportReadWithoutData",
 ] as const;
 
 export type WorkflowDiagnosticCode = (typeof WORKFLOW_DIAGNOSTIC_CODES)[number];

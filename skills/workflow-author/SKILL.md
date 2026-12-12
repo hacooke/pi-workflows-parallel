@@ -74,10 +74,27 @@ Codes you will meet most:
 - `unreachableNode` — a node no path from `startAt` reaches; one diagnostic per node.
 - `missingTerminalExit`, `invalidExit` — a mounted workflow has a terminal node without a named exit, or an exit names a non-terminal node.
 - `invalidInput` — your own input parser rejected the supplied input.
+- `coAgentReportReadWithoutData` — a warning: a node reads a report field such as `.summary` or `.findings` straight off a co-agent node output instead of off its `.data`. Fix it before starting the run.
 
 ## Node contract rules
 
 - **Report contract.** `reportSchema` is a small JSON Schema subset (`type`, `properties`, `required`, `additionalProperties: false`, `enum`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `allOf`, `if`/`then`). `reportExample` is guidance shown to the worker and must itself satisfy the schema. `validate` runs on the accepted data and needs a typed schema; it is rejected on a message-only node. Read [docs/CO_AGENT.md](../../docs/CO_AGENT.md) for the full contract.
+- **Report envelope.** A co-agent node's output is the whole result envelope `{ schema: "pi-workflows.co-agent-result.v1", state, message, data?, worker }`, not the report. `reportSchema` describes `data` only, so a later node unwraps `.data` with the type exported from the package entry point. Reading a report field off the envelope returns `undefined` and then fails inside a downstream prompt:
+
+  ```typescript
+  import type { CoAgentNodeResult } from "@hacooke/pi-workflows-parallel";
+
+  // Right: the report lives in `.data`.
+  use: compute({
+    run: ({ outputs }) => (outputs.plan as CoAgentNodeResult).data as { summary: string },
+  }),
+
+  // Wrong: `summary` is inside `.data`, so this is `undefined` at run time.
+  use: compute({ run: ({ outputs }) => (outputs.plan as { summary: string }).summary }),
+  ```
+
+  Lint reports this read as the warning `coAgentReportReadWithoutData`. Do not add a second output shape or an accessor to work around it.
+
 - **Skill paths.** A skill entry is a filesystem path, never a skill name: a directory containing `SKILL.md`, or one Markdown skill file. A relative path resolves against the node's resolved `projectCwd`; no entry may contain a `..` segment, and the same skill may not be listed twice. A static `projectCwd` and its skill paths are checked by `validate` and before a start; a `projectCwd` resolver is checked before the worker starts, because only the run knows the directory.
 - **Role.** `role` is an optional display label for progress and the viewer. It is not a capability, it is never inserted into the worker prompt, and omission falls back to the node id.
 - **Timeouts and bounds.** Set an explicit `timeoutMs` on model and shell work and `maxSteps` on the workflow. Never leave an unbounded loop.
@@ -91,7 +108,7 @@ Three rules need a declared contract that the definition does not carry, so lint
 - a node report that no downstream node or terminal summary consumes;
 - authority that contradicts itself.
 
-Check those by reading your own parser, edges, and prompt functions. See the authoring section of [docs/WORKFLOWS.md](../../docs/WORKFLOWS.md).
+Check those by reading your own parser, edges, and prompt functions. See the authoring section of [docs/WORKFLOWS.md](../../docs/WORKFLOWS.md). The one callback-source rule lint does run is the narrow `coAgentReportReadWithoutData` warning above, because that read is accepted by every other check and then fails at run time.
 
 ## Test the workflow
 

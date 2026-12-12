@@ -152,7 +152,24 @@ Lint is authoring-time only: it creates no run, row, attempt, worker, or model
 turn, and it changes no runtime behaviour. Lint errors fail a validation result;
 lint warnings never do.
 
-Three authoring defects are deliberately not linted, because the definition
+One warning rule reads a callback source, and only this one:
+`coAgentReportReadWithoutData`. A co-agent node's output is the whole result
+envelope (`pi-workflows.co-agent-result.v1`), with the accepted report inside
+`data`, so `outputs.plan.summary` is `undefined` and fails later inside a
+downstream prompt. Every other check accepts that read, so the rule scans a
+`compute` `run`, an `agent` `prompt`, and a co-agent `prompt` for a literal
+`outputs.<co-agent-node>.<field>` access of a report-only field (`summary`,
+`findings`, `changedFiles`, `verdict`, `steps`, `risks`, `tests`, `passed`,
+`failures`, `notes`, `files`) without `.data`, and the diagnostic states the
+heuristic. It cannot see a destructured, aliased, or computed access, and
+composition wraps a node callback once a workflow mounts another workflow, so
+`validate` reports this warning for a workflow without includes; lint the loaded
+definition, as the shipped test scaffold does, to cover a mounted node. The fix
+is `(outputs.plan as CoAgentNodeResult).data`; there is no second output shape
+and no unwrapping accessor. See
+[docs/CO_AGENT.md](CO_AGENT.md#node-output-envelope).
+
+Three authoring defects are still deliberately not linted, because the definition
 declares nothing to check them against. Each needs a new contract before a rule
 can be exact, and a rule guessed from callback bodies would be noise:
 
@@ -257,29 +274,30 @@ result and `--json` output are `pi-workflows.workflow-validation.v1`:
 
 Codes, in reporting order:
 
-| Code                              | Meaning                                                                              |
-| --------------------------------- | ------------------------------------------------------------------------------------ |
-| `workflowRefUnknown`              | The ref names no workflow; only this code makes the CLI exit `2`.                    |
-| `workflowLoadFailed`              | The module could not be imported, or a mounted source file is unreadable.            |
-| `workflowDefaultExportMissing`    | The module does not default-export `defineWorkflow(...)`.                            |
-| `workflowValidationFailed`        | A fault the validators do not classify; the message is reported unchanged.           |
-| `workflowIncludeUnresolvable`     | An include ref names no workflow or file.                                            |
-| `workflowIncludeCycle`            | Included sources form a cycle.                                                       |
-| `workflowIncludeContractMismatch` | An include contract disagrees on input, exits, or settings.                          |
-| `workflowWithoutExits`            | An included workflow declares no exits.                                              |
-| `invalidWorkflowDefinition`       | The definition shape is wrong: name, `startAt`, `source`, node ids, edges, or exits. |
-| `invalidNodeField`                | A node field has a value its type cannot accept.                                     |
-| `unknownNodeType`                 | A node declares a `nodeType` the engine does not run.                                |
-| `removedAuthoringField`           | A field the contract replaced; the message names its replacement.                    |
-| `duplicateNodeId`                 | An include mount name collides with a node id.                                       |
-| `missingStartNode`                | `startAt` names no node.                                                             |
-| `unknownNodeReference`            | An edge or exit names a node or include exit that does not exist.                    |
-| `multipleOutgoingEdges`           | One node declares more than one outgoing edge.                                       |
-| `unreachableNode`                 | A node that no path from `startAt` reaches; one diagnostic per node.                 |
-| `missingTerminalExit`             | An included workflow has terminal nodes without named exits.                         |
-| `invalidExit`                     | An exit names a non-terminal node, or one terminal node has two exits.               |
-| `invalidInput`                    | The workflow's own `input` parser rejected the supplied input.                       |
-| `inputUnvalidated`                | Warning: input was supplied but the workflow declares no `input` parser.             |
+| Code                              | Meaning                                                                                                                                   |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `workflowRefUnknown`              | The ref names no workflow; only this code makes the CLI exit `2`.                                                                         |
+| `workflowLoadFailed`              | The module could not be imported, or a mounted source file is unreadable.                                                                 |
+| `workflowDefaultExportMissing`    | The module does not default-export `defineWorkflow(...)`.                                                                                 |
+| `workflowValidationFailed`        | A fault the validators do not classify; the message is reported unchanged.                                                                |
+| `workflowIncludeUnresolvable`     | An include ref names no workflow or file.                                                                                                 |
+| `workflowIncludeCycle`            | Included sources form a cycle.                                                                                                            |
+| `workflowIncludeContractMismatch` | An include contract disagrees on input, exits, or settings.                                                                               |
+| `workflowWithoutExits`            | An included workflow declares no exits.                                                                                                   |
+| `invalidWorkflowDefinition`       | The definition shape is wrong: name, `startAt`, `source`, node ids, edges, or exits.                                                      |
+| `invalidNodeField`                | A node field has a value its type cannot accept.                                                                                          |
+| `unknownNodeType`                 | A node declares a `nodeType` the engine does not run.                                                                                     |
+| `removedAuthoringField`           | A field the contract replaced; the message names its replacement.                                                                         |
+| `duplicateNodeId`                 | An include mount name collides with a node id.                                                                                            |
+| `missingStartNode`                | `startAt` names no node.                                                                                                                  |
+| `unknownNodeReference`            | An edge or exit names a node or include exit that does not exist.                                                                         |
+| `multipleOutgoingEdges`           | One node declares more than one outgoing edge.                                                                                            |
+| `unreachableNode`                 | A node that no path from `startAt` reaches; one diagnostic per node.                                                                      |
+| `missingTerminalExit`             | An included workflow has terminal nodes without named exits.                                                                              |
+| `invalidExit`                     | An exit names a non-terminal node, or one terminal node has two exits.                                                                    |
+| `invalidInput`                    | The workflow's own `input` parser rejected the supplied input.                                                                            |
+| `inputUnvalidated`                | Warning: input was supplied but the workflow declares no `input` parser.                                                                  |
+| `coAgentReportReadWithoutData`    | Warning: a report field read straight off a co-agent node output without `.data`; an authoring heuristic over the reader callback source. |
 
 A fault inside an included file keeps that file's own code and field; it is
 `workflowIncludeUnresolvable` only when the include ref itself names no file or
