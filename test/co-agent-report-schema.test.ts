@@ -464,6 +464,21 @@ describe("co-agent report contract opt-out", () => {
     );
   });
 
+  it("reports a declared but non-object reportSchema as a type problem, not a missing one", () => {
+    // The author did declare a schema, so sending them to the opt-out would be
+    // the wrong correction. Only an omitted or null value is "undeclared".
+    for (const schema of ["object", 5, true, []]) {
+      let message = "";
+      try {
+        coAgent({ prompt: () => "p", projectCwd: "/repo", reportSchema: schema as never });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toMatch(/reportSchema must be a plain JSON Schema object/);
+      expect(message).not.toMatch(/requires reportSchema/u);
+    }
+  });
+
   it("accepts both opt-out spellings and normalises them to reportSchema: null", () => {
     const bySchema = coAgent({ prompt: () => "p", projectCwd: "/repo", reportSchema: null });
     const byData = coAgent({ prompt: () => "p", projectCwd: "/repo", reportData: "none" });

@@ -28,6 +28,7 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import coAgentWorkflowBridge, {
   buildCoAgentReport,
+  workflowStatusToolText,
   WORKFLOW_STATUS_TOOL_NAME,
 } from "../src/extension/co-agent-bridge.js";
 import { canonicalJson } from "../src/state/json.js";
@@ -133,6 +134,7 @@ let store: Awaited<ReturnType<typeof getInboxStore>>;
 /** Minimal registered tool spec, as the bridge hands it to Pi. */
 type ToolSpec = {
   name: string;
+  description: string;
   parameters: Record<string, unknown>;
   execute: ToolExecute;
 };
@@ -664,6 +666,53 @@ describe("workflow_status report schema enforcement", () => {
       });
       expect(result.isError).toBeUndefined();
       expect(await drainParent()).toHaveLength(1);
+    });
+  });
+
+  it("treats null data as data on a message-only node, not as absence", async () => {
+    await withSchema(CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE, async () => {
+      const execute = bridgeTool();
+      // Only an omitted `data` is absence; `null` is a value the node accepts
+      // no payload for, and the engine refuses the same payload on replay.
+      const result = await execute("call-message-only-null", {
+        state: "completed",
+        message: "finished",
+        data: null,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("message-only report");
+      expect(await drainParent()).toHaveLength(0);
+    });
+  });
+
+  it("advertises structured data only when the step declares a typed schema", async () => {
+    const typed = workflowStatusToolText({
+      [CO_AGENT_REPORT_SCHEMA_ENV]: canonicalJson(REPORT_SCHEMA),
+    });
+    expect(typed.description).toContain("pass structured results as `data`");
+    expect(typed.dataDescription).toContain("Structured result");
+
+    const messageOnly = workflowStatusToolText({
+      [CO_AGENT_REPORT_SCHEMA_ENV]: CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE,
+    });
+    // The tool must not advertise a field its own check rejects.
+    expect(messageOnly.description).not.toContain("pass structured results");
+    expect(messageOnly.description).toContain("message-only report");
+    expect(messageOnly.dataDescription).toContain("Not accepted");
+
+    const undeclared = workflowStatusToolText({});
+    expect(undeclared.description).not.toContain("pass structured results");
+    expect(undeclared.description).toContain("declares no report data contract");
+    expect(undeclared.dataDescription).toContain("Not accepted");
+  });
+
+  it("registers the description that matches this process's report contract", async () => {
+    await withSchema(CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE, async () => {
+      expect(bridgeSpec().description).toContain("message-only report");
+      expect(bridgeSpec().description).not.toContain("pass structured results");
+    });
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      expect(bridgeSpec().description).toContain("pass structured results as `data`");
     });
   });
 

@@ -612,7 +612,12 @@ function describeJson(value: unknown): string {
   }
 }
 
-function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+/**
+ * True when `value` is a plain JSON object: the only form a schema document may
+ * take. Arrays, class instances, and scalars are rejected here so every caller
+ * applies the same rule.
+ */
+export function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value) as object | null;
   return prototype === Object.prototype || prototype === null;

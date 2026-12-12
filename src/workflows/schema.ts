@@ -1,8 +1,13 @@
 import path from "node:path";
 import { authoringError, type WorkflowAuthoringProblem } from "./authoring-error.js";
 import { coAgentReportContract, coAgentReportOptOutIssues } from "./co-agent/report-contract.js";
-import { coAgentReportDataIssues, coAgentReportSchemaIssues } from "./co-agent/report-schema.js";
+import {
+  coAgentReportDataIssues,
+  coAgentReportSchemaIssues,
+  isPlainJsonObject,
+} from "./co-agent/report-schema.js";
 import { coAgentSkillShapeIssues } from "./co-agent/skills.js";
+import { hasParentSegment } from "./path-rules.js";
 import { PI_THINKING_LEVELS } from "./types.js";
 import type {
   AgentNodeDefinition,
@@ -437,10 +442,7 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId?: str
     if (!path.isAbsolute(node.projectCwd)) {
       failNode(nodeId, "projectCwd", `node ${label} projectCwd must be an absolute path`);
     }
-    if (
-      node.projectCwd.split(path.sep).includes("..") ||
-      node.projectCwd.split("/").includes("..")
-    ) {
+    if (hasParentSegment(node.projectCwd)) {
       failNode(nodeId, "projectCwd", `node ${label} projectCwd must not contain a '..' segment`);
     }
   }
@@ -530,6 +532,20 @@ function assertCoAgentReportContract(
   const optOutIssues = coAgentReportOptOutIssues(node);
   if (optOutIssues.length > 0) {
     failNode(nodeId, "reportSchema", `node ${label} ${optOutIssues[0]}`);
+  }
+  // A declared schema must be a schema document. A scalar is neither a typed
+  // contract nor an explicit opt-out, so it fails with the type problem: the
+  // author did declare one, and pointing them at the opt-out would be wrong.
+  if (
+    node.reportSchema !== undefined &&
+    node.reportSchema !== null &&
+    !isPlainJsonObject(node.reportSchema)
+  ) {
+    failNode(
+      nodeId,
+      "reportSchema",
+      `node ${label} reportSchema must be a plain JSON Schema object`,
+    );
   }
   const contract = coAgentReportContract(node);
   if (contract.mode === "undeclared") {

@@ -126,20 +126,56 @@ export function buildCoAgentReport(input: unknown): CoAgentReportValidation {
 }
 
 /**
+ * Model-facing text of the registered tool, derived from the step's report
+ * contract. A message-only or undeclared step rejects `data` in every state, so
+ * the tool must not advertise a structured result that it will refuse. The
+ * runner serialises that contract into this process environment before the
+ * worker starts, so one registration reads the one mode it runs under.
+ */
+export function workflowStatusToolText(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { description: string; dataDescription: string } {
+  const read = readCoAgentReportSchemaEnv(env[CO_AGENT_REPORT_SCHEMA_ENV]);
+  const lines = [
+    "Report this workflow step's state to the parent workflow runner.",
+    "Use it for progress (`working`, `blocked`, `paused`) and for the final outcome (`completed`, `failed`, `cancelled`, `aborted`).",
+  ];
+  if (read.ok && read.mode === "typed") {
+    lines.push(
+      "Terminal states need a non-empty message; pass structured results as `data`.",
+      "Invalid `data` is rejected before it is sent, with every failing path named so you can retry.",
+    );
+  } else if (read.ok && read.mode === "message-only") {
+    lines.push(
+      "Terminal states need a non-empty message. This step declares a message-only report, so any `data` field is rejected.",
+    );
+  } else {
+    lines.push(
+      "Terminal states need a non-empty message. This step declares no report data contract, so any `data` field is rejected.",
+    );
+  }
+  lines.push(
+    "The final report is the only completion signal: finishing your turn without a terminal report leaves the workflow waiting.",
+  );
+  return {
+    description: lines.join(" "),
+    dataDescription:
+      read.ok && read.mode === "typed"
+        ? `Structured result for the node validator (plain JSON, max ${CO_AGENT_REPORT_DATA_MAX_BYTES} bytes)`
+        : "Not accepted: this step declares no typed report data contract",
+  };
+}
+
+/**
  * Register the `workflow_status` tool. Pi calls a default-exported extension
  * function once per session.
  */
 export default function coAgentWorkflowBridge(pi: ExtensionAPI): void {
+  const text = workflowStatusToolText();
   pi.registerTool({
     name: WORKFLOW_STATUS_TOOL_NAME,
     label: "Workflow Status",
-    description: [
-      "Report this workflow step's state to the parent workflow runner.",
-      "Use it for progress (`working`, `blocked`, `paused`) and for the final outcome (`completed`, `failed`, `cancelled`, `aborted`).",
-      "Terminal states need a non-empty message; pass structured results as `data`.",
-      "When this step declares a report data contract, invalid `data` is rejected before it is sent, with every failing path named so you can retry.",
-      "The final report is the only completion signal: finishing your turn without a terminal report leaves the workflow waiting.",
-    ].join(" "),
+    description: text.description,
     parameters: Type.Object({
       // A plain string enum, not a union of literals: strict OpenAI-compatible
       // providers reject a property-level `anyOf` of `const` strings.
@@ -155,7 +191,7 @@ export default function coAgentWorkflowBridge(pi: ExtensionAPI): void {
       ),
       data: Type.Optional(
         Type.Unknown({
-          description: `Structured result for the node validator (plain JSON, max ${CO_AGENT_REPORT_DATA_MAX_BYTES} bytes)`,
+          description: text.dataDescription,
         }),
       ),
     }),

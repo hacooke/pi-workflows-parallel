@@ -273,6 +273,8 @@ type ClientCalls = {
   waits: Array<{ backendId: string; timeoutMs?: number }>;
   purged: string[];
   terminalLookups: string[];
+  /** Inboxes created before launch; a pre-launch failure must create none. */
+  ensures: string[];
 };
 
 type ScriptedClientOptions = {
@@ -332,6 +334,7 @@ async function createScriptedClient(options: ScriptedClientOptions = {}) {
     waits: [],
     purged: [],
     terminalLookups: [],
+    ensures: [],
   };
   const snapshots = [...(options.snapshots ?? [])];
   let waitCount = 0;
@@ -396,6 +399,7 @@ async function createScriptedClient(options: ScriptedClientOptions = {}) {
       return resultOk(undefined);
     },
     ensureInbox: async (key) => {
+      calls.ensures.push(key);
       await inbox.ensureInbox(key);
       return resultOk({ key });
     },
@@ -873,6 +877,25 @@ describe("runCoAgentNode projectCwd resolution", () => {
     expect(state.calls.spawns[0]?.directory).toBe(dir);
   });
 
+  it("resolves relative skills against a resolver directory that contains them", async () => {
+    const dir = await makeTempDir("co-agent-resolved-cwd-skills");
+    mkdirSync(path.join(dir, "skills", "reviewer"), { recursive: true });
+    writeFileSync(path.join(dir, "skills", "reviewer", "SKILL.md"), "# reviewer\n");
+    const state = await scenario({
+      node: { projectCwd: () => dir, skills: ["skills/reviewer"] },
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    const spawn = state.calls.spawns[0];
+    expect(spawn?.directory).toBe(dir);
+    // A resolver can name a directory this host has never seen at definition
+    // time. The relative entry is absolute before the spawn, so the worker never
+    // resolves it against its own directory.
+    expect(spawn?.skills).toEqual([path.join(dir, "skills", "reviewer")]);
+  });
+
   it("gives the resolver the whole node context and evaluates it once per attempt", async () => {
     const settings = { target: projectDir };
     const seen: Partial<WorkflowNodeContext> = {};
@@ -1211,6 +1234,49 @@ describe("runCoAgentNode report schema", () => {
     const result = await run(state);
     expect(result.state).toBe("completed");
     expect(result.data).toEqual({ summary: "ok" });
+  });
+
+  it("rejects a replayed accepted report that carries data for a message-only node", async () => {
+    // The stored row predates the contract: a message-only node accepts no
+    // structured payload, and the engine refuses it on replay too, not only on
+    // the live path where the bridge would have rejected it first.
+    const state = await scenario({
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        {
+          launchStatus: "closed",
+          backendId: "be-0",
+          inboxKey: CHILD_KEY,
+          report: {
+            attemptId: ATTEMPT_ID,
+            reportId: "report-1",
+            state: "completed",
+            message: "accepted before the contract existed",
+            data: { anything: true },
+            recordedAt: 1,
+          },
+        },
+      ),
+      open: [],
+    });
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(/replayed accepted report/);
+    expect(error.message).toMatch(/message-only report/);
+    expect(state.calls.spawns).toEqual([]);
+  });
+
+  it("treats null data as data on a message-only node, not as absence", async () => {
+    const state = await scenario();
+    // Only `undefined` is absence: `data: null` is a value the node accepts no
+    // payload for, and the bridge refuses the same payload.
+    await deliver(state.inbox, reportBody("completed", "done", null));
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(/message-only report/);
+    expect(state.storeCalls.reports).toEqual([]);
   });
 });
 
@@ -1572,6 +1638,21 @@ describe("co-agent runtime helpers", () => {
 });
 
 describe("runCoAgentNode launch hardening", () => {
+  it("fails a hand-built node without a report contract before the inbox and launch row", async () => {
+    const state = await scenario();
+    // A hand-built definition can skip `coAgent()`, so the runtime re-checks the
+    // contract itself: no inbox, no launch row, and no worker may exist first.
+    const undeclared = { ...state.node } as Partial<CoAgentNodeDefinition>;
+    delete undeclared.reportSchema;
+    state.node = undeclared as CoAgentNodeDefinition;
+
+    await expect(run(state)).rejects.toThrow(/requires reportSchema/);
+    expect(state.calls.ensures).toEqual([]);
+    expect(state.calls.spawns).toEqual([]);
+    expect(state.storeCalls.openLookups).toEqual([]);
+    expect(state.storeCalls.begin).toEqual([]);
+  });
+
   it("records no launch intent when child env preparation throws", async () => {
     const state = await scenario({ scripted: { stateRootThrow: "state root unavailable" } });
 

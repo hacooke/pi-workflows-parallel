@@ -1,10 +1,11 @@
 import { existsSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, normalize, sep } from "node:path";
+import { dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SpawnCoAgentParams } from "@hacooke/pi-co-agent";
 import { coAgentDisplayLabel } from "../../state/co-agent.js";
 import { canonicalJson, type JsonValue } from "../../state/json.js";
 import { CancelledError, errorMessage, isClaimLostError, TimeoutError } from "../errors.js";
+import { hasParentSegment } from "../path-rules.js";
 import {
   DEFAULT_CO_AGENT_REPORT_REMINDERS,
   MAX_CO_AGENT_REPORT_REMINDERS,
@@ -460,7 +461,7 @@ function assertUsableProjectCwd(value: unknown, nodeId: string): asserts value i
   };
   if (typeof value !== "string" || value.trim().length === 0) fail("must be a non-empty string");
   if (!isAbsolute(value)) fail("must be an absolute path");
-  if (value.split(sep).includes("..") || value.split("/").includes("..")) {
+  if (hasParentSegment(value)) {
     fail("must not contain a '..' segment");
   }
   const stats = statSync(value, { throwIfNoEntry: false });
@@ -1221,8 +1222,9 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     env: {
       PI_CO_AGENT_STATE_DIR: stateRoot,
       PI_CO_AGENT_BACKEND: backend,
-      // Absent when the node declares no report schema: a child then behaves
-      // exactly as it did before the contract existed.
+      // A message-only node sends the sentinel; an undeclared node sends
+      // nothing and the bridge fails closed, because definition validation
+      // rejects that node before any launch.
       ...coAgentReportSchemaEnv(node),
     },
     ...(node.model === undefined ? {} : { model: node.model }),

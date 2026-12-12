@@ -251,6 +251,44 @@ export default defineWorkflow({
     ]);
   });
 
+  it("names a static co-agent skill path as a node-scoped diagnostic", async () => {
+    const project = await workflowProject();
+    const filePath = await writeWorkflow(
+      project.cwd,
+      "skill-path.workflow.ts",
+      `import { coAgent, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "skill-path",
+  startAt: "review",
+  nodes: {
+    review: coAgent({
+      prompt: () => "Review.",
+      projectCwd: ${JSON.stringify(project.cwd)},
+      skills: ["skills/missing"],
+      reportData: "none",
+    }),
+  },
+  edges: [],
+});
+`,
+    );
+    const result = await validateWorkflowRef(filePath, project);
+    expect(result.ok).toBe(false);
+    // A static skill path is a filesystem check, but its failure is attributed
+    // like every other authoring fault: the mounted node and the `skills` field.
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "invalidNodeField",
+        nodeId: "review",
+        field: "skills",
+        workflow: "skill-path",
+        message: expect.stringMatching(
+          /^Co-agent node review skill "skills\/missing" resolved to .* does not exist$/u,
+        ),
+      }),
+    ]);
+  });
+
   it("reports every unreachable node as its own diagnostic", async () => {
     const project = await workflowProject();
     const filePath = await writeWorkflow(

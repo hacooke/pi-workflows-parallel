@@ -207,6 +207,13 @@ Node constructors validate eagerly, before the authored node id exists. A fault
 they raise therefore reports the field and names the node type in its message
 instead of carrying a `nodeId`. Every later check runs against the authored id.
 
+`invalidNodeField` also covers the one node field with a filesystem check at
+graph validation: a static co-agent `skills` path that is missing, unusable, or
+resolves to the same skill twice is reported on the mounted node id with
+`field: "skills"`. A node whose `projectCwd` is a resolver cannot be checked
+before the run exists, so the same failure arrives at pre-launch instead; either
+way the run records no launch row and spawns no worker.
+
 ## Node context
 
 Every node callback receives the same context object:

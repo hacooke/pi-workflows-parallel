@@ -1,6 +1,7 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { isWorkflowAuthoringError } from "../src/workflows/authoring-error.js";
 import { resolveCoAgentSkills } from "../src/workflows/co-agent/skills.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
 import { coAgent, compute, defineWorkflow, includeWorkflow } from "../src/workflows/definition.js";
@@ -104,6 +105,27 @@ describe("co-agent skill path contract", () => {
     }
   });
 
+  it("names the node, entry, and resolved path when the filesystem refuses the probe", async () => {
+    const project = await makeTempDir("skill-probe-project");
+    symlinkSync("loop-b", path.join(project, "loop-a"));
+    symlinkSync("loop-a", path.join(project, "loop-b"));
+    // `throwIfNoEntry: false` suppresses only a missing entry. ELOOP and
+    // ENAMETOOLONG still throw from statSync, and a raw fs error would name
+    // neither the node nor the authored entry.
+    const cases: Array<[string, string]> = [
+      ["loop-a", "ELOOP"],
+      [`${"a".repeat(300)}.md`, "ENAMETOOLONG"],
+    ];
+    for (const [entry, code] of cases) {
+      const resolved = path.join(project, entry);
+      expect(() => resolveCoAgentSkills(node(project, [entry]), project, "review")).toThrow(
+        new RegExp(
+          `^Co-agent node review skill ${escape(JSON.stringify(entry))} resolved to ${escape(JSON.stringify(resolved))} could not be inspected: ${code}$`,
+        ),
+      );
+    }
+  });
+
   it("rejects two spellings that resolve to the same skill", async () => {
     const project = await makeTempDir("skill-duplicate-project");
     const skill = path.join(project, "skills", "a");
@@ -166,6 +188,46 @@ describe("co-agent skill path validation before a run or launch", () => {
       expect(store.findCoAgentAttempt("run-skill-static", "review")).toBeUndefined();
     } finally {
       store.close();
+    }
+  });
+
+  it("reports a static path failure as a node-scoped authoring fault", async () => {
+    const project = await makeTempDir("skill-authoring-project");
+    writeSkill(path.join(project, "skills", "a"));
+    const workflow = defineWorkflow({
+      name: "skill-authoring",
+      startAt: "review",
+      nodes: { review: node(project, ["skills/missing"]) },
+      edges: [],
+    });
+    const duplicated = node(project, ["skills/a", path.join(project, "skills", "a")]);
+
+    for (const [broken, message] of [
+      [workflow, /skill "skills\/missing" resolved to .* does not exist$/],
+      [
+        defineWorkflow({
+          name: "skill-dup",
+          startAt: "review",
+          nodes: { review: duplicated },
+          edges: [],
+        }),
+        /skills resolve .* more than once$/,
+      ],
+    ] as const) {
+      let caught: unknown;
+      try {
+        validateWorkflowDefinition(broken);
+      } catch (error) {
+        caught = error;
+      }
+      if (!isWorkflowAuthoringError(caught)) {
+        throw new Error("expected a node-scoped authoring error");
+      }
+      // The runtime message is unchanged; the fault is now attributable.
+      expect(caught.message).toMatch(message);
+      expect(caught.code).toBe("invalidNodeField");
+      expect(caught.nodeId).toBe("review");
+      expect(caught.field).toBe("skills");
     }
   });
 

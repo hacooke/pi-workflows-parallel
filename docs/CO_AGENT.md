@@ -138,17 +138,20 @@ work: coAgent({
 - An absolute entry is used as-is. A relative entry is resolved against the
   resolved `projectCwd`.
 - An entry must be a non-empty path, and two entries may not resolve to the same
-  skill. A `..` segment is rejected, and a relative entry may not escape
-  `projectCwd`.
+  skill. A `..` segment is rejected outright, so a relative entry always stays
+  inside `projectCwd`: the lexical rule is the whole traversal rule, and no
+  second check re-derives it.
 - The target must be a directory containing `SKILL.md`, or a Markdown skill file
   (the standalone Pi form). A missing path, a non-Markdown file, or a directory
   without `SKILL.md` is an error, never a silently missing skill.
 - The error names the node, the authored entry, the resolved path, and the rule
-  it broke.
+  it broke, including the filesystem error code when the probe itself fails
+  (`EACCES`, `ELOOP`, and `ENAMETOOLONG` are reported, never as a raw fs error).
 - A static `projectCwd` is checked by workflow validate and start, before the run
-  row exists. A resolver is checked once per attempt, before the launch intent
-  is recorded, so a failure spawns no worker and leaves no `launching` row. The
-  spawn receives the resolved absolute paths.
+  row exists, and a failure is reported as a node-scoped `invalidNodeField`
+  diagnostic on `skills`. A resolver is checked once per attempt, before the
+  launch intent is recorded, so a failure spawns no worker and leaves no
+  `launching` row. The spawn receives the resolved absolute paths.
 
 ## Dynamic worker directory (`projectCwd`)
 
@@ -889,16 +892,32 @@ without a model or a terminal, and the live run proves the transport. Without
 
 ## Verification
 
-The test matrix covers spawn with and without skills, tool defaults and unions,
-every report state, validator rejection, first-report-wins, duplicate delivery,
-malformed reports, missing-report reminders and exhaustion, cancellation,
-timeout, retention policies, adoption of live and finished workers, ambiguity,
-manual and idempotent recovery, cross-attempt adoption, concurrent runs,
-runner-protocol store calls, the child bridge, the viewer projection, the
-terminal inbox cleanup, and the HCO-80 operator surface: list filters and
-fields, an operator close that unblocks the open-attempt query, a refused close
-for a running attempt and for a claimed run, idempotent close receipts, and the
-text and JSON output.
+The test matrix covers, by contract area:
+
+- **Skill paths**: shape rejection at definition time, absolute and
+  `projectCwd`-relative resolution, the standalone Markdown form, `..`
+  rejection, duplicate resolved paths, filesystem probe failures that keep the
+  node/entry/path/violation text, static validation at start and
+  `workflow validate` with a node-scoped `invalidNodeField` diagnostic,
+  pre-launch resolution for a resolver with no worker and no `launching` row,
+  a resolver directory that does contain its relative skill, and the composed
+  node projection.
+- **Report contract**: the three states (typed, message-only, undeclared) on
+  the child bridge, the engine, and the replay path; `undefined` versus `null`
+  `data`; the child environment sentinel and prompt; and the `workflow_status`
+  description, which advertises structured `data` only for a typed contract.
+- **Role fallback**: an authored `role`, then the node id, then the neutral
+  `co-agent` label, in the progress projection and the node view.
+- **Runtime**: spawn with and without skills, tool defaults and unions, every
+  report state, validator rejection, first-report-wins, duplicate delivery,
+  malformed reports, missing-report reminders and exhaustion, cancellation,
+  timeout, retention policies, adoption of live and finished workers,
+  ambiguity, manual and idempotent recovery, cross-attempt adoption, concurrent
+  runs, runner-protocol store calls, the child bridge, the viewer projection,
+  the terminal inbox cleanup, and the HCO-80 operator surface: list filters and
+  fields, an operator close that unblocks the open-attempt query, a refused
+  close for a running attempt and for a claimed run, idempotent close receipts,
+  and the text and JSON output.
 
 A real end-to-end run needs a configured `pi-co-agent` backend and an
 authenticated worker model. That live check is a manual validation step, not

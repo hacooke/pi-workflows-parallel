@@ -10,6 +10,7 @@
 
 import { statSync } from "node:fs";
 import path from "node:path";
+import { hasParentSegment } from "../workflows/path-rules.js";
 
 export const BUILD_REPORT_SCHEMA = "pi-workflows.build-report.v1";
 
@@ -200,7 +201,7 @@ export function parseChangedPath(value: unknown, label: string): string {
   if (path.isAbsolute(text) || /^[A-Za-z]:[\\/]/u.test(text)) {
     throw new Error(`${label} must be relative to the project directory, received ${text}`);
   }
-  if (text.split(/[\\/]/u).includes("..")) {
+  if (hasParentSegment(text)) {
     throw new Error(`${label} must not contain a '..' segment, received ${text}`);
   }
   return text;
@@ -210,7 +211,7 @@ export function parseChangedPath(value: unknown, label: string): string {
 export function parseBuildProjectCwd(value: unknown): string {
   const text = nonEmptyText(value, "build projectCwd");
   if (!path.isAbsolute(text)) throw new Error("build projectCwd must be an absolute path");
-  if (text.split(/[\\/]/u).includes("..")) {
+  if (hasParentSegment(text)) {
     throw new Error("build projectCwd must not contain a '..' segment");
   }
   const stats = statSync(text, { throwIfNoEntry: false });

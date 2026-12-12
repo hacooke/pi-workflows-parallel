@@ -12,8 +12,9 @@
  * - a Markdown skill file (the standalone form Pi also accepts).
  *
  * A relative entry is resolved against the node's resolved `projectCwd`; an
- * absolute entry is used as-is. Neither may contain a `..` segment, and a
- * relative entry may not escape the worker directory.
+ * absolute entry is used as-is. Neither may contain a `..` segment, so a
+ * relative entry always stays inside `projectCwd` after resolution: the lexical
+ * rule is the whole traversal rule, and no later check has to re-derive it.
  *
  * Definition-time validation can only check shape. The filesystem checks run
  * where the worker directory is known: `validateWorkflowDefinition` for a
@@ -21,8 +22,11 @@
  * decides what a usable skill path is, so those two checks agree.
  */
 
-import { statSync } from "node:fs";
+import { statSync, type Stats } from "node:fs";
 import path from "node:path";
+import { authoringError } from "../authoring-error.js";
+import { errorMessage } from "../errors.js";
+import { hasParentSegment } from "../path-rules.js";
 import type { CoAgentNodeDefinition, WorkflowDefinition } from "../types.js";
 
 /** The file that makes a directory a Pi skill. */
@@ -60,6 +64,10 @@ export function coAgentSkillShapeIssues(skills: unknown): string[] {
  * Resolve and validate every skill of one node against a known worker
  * directory. Returns absolute paths in authored order, so the spawn contract
  * never depends on the worker's own relative-path resolution.
+ *
+ * The thrown message is what a worker-facing failure shows, so it names the
+ * node, the authored entry, the resolved path, and the one rule it broke.
+ * Static callers wrap it into an {@link authoringError} with the node and field.
  */
 export function resolveCoAgentSkills(
   node: Pick<CoAgentNodeDefinition, "skills">,
@@ -94,52 +102,72 @@ export function resolveCoAgentSkills(
  * `projectCwd` is a resolver cannot be checked here: only the runtime knows the
  * directory, and it applies the same check before the launch intent is
  * recorded.
+ *
+ * The runtime message is kept exactly, and wrapped as an authoring fault so a
+ * `workflow validate` diagnostic carries the mounted node id and the `skills`
+ * field instead of only a message string.
  */
 export function assertStaticCoAgentSkills(workflow: WorkflowDefinition): void {
   for (const [nodeId, node] of Object.entries(workflow.nodes)) {
     if (node.nodeType !== "co-agent") continue;
     if (typeof node.projectCwd !== "string") continue;
-    resolveCoAgentSkills(node, node.projectCwd, nodeId);
+    try {
+      resolveCoAgentSkills(node, node.projectCwd, nodeId);
+    } catch (error) {
+      throw authoringError(errorMessage(error), {
+        code: "invalidNodeField",
+        nodeId,
+        field: "skills",
+      });
+    }
   }
 }
 
 function resolveSkillEntry(entry: string, projectCwd: string, nodeId: string): string {
-  const absolute = path.isAbsolute(entry);
-  const resolved = absolute ? path.normalize(entry) : path.resolve(projectCwd, entry);
-  const fail = (violation: string): never => failSkill(nodeId, entry, resolved, violation);
-
-  if (!absolute && escapesProject(resolved, projectCwd)) {
-    fail(`escapes the worker directory ${JSON.stringify(projectCwd)}`);
-  }
-
-  const stats = statSync(resolved, { throwIfNoEntry: false });
-  if (stats === undefined) return fail("does not exist");
+  const resolved = path.isAbsolute(entry) ? path.normalize(entry) : path.resolve(projectCwd, entry);
+  const stats = statSkillPath(nodeId, entry, resolved);
+  if (stats === undefined) return failSkill(nodeId, entry, resolved, "does not exist");
   if (stats.isDirectory()) {
     const skillFile = path.join(resolved, CO_AGENT_SKILL_FILE);
-    const inner = statSync(skillFile, { throwIfNoEntry: false });
+    const inner = statSkillPath(nodeId, entry, skillFile);
     if (inner === undefined || !inner.isFile()) {
-      fail(`is a directory without a ${CO_AGENT_SKILL_FILE} file`);
+      failSkill(nodeId, entry, resolved, `is a directory without a ${CO_AGENT_SKILL_FILE} file`);
     }
     return resolved;
   }
   if (!stats.isFile() || !resolved.endsWith(".md")) {
-    return fail(`must be a directory containing ${CO_AGENT_SKILL_FILE} or a Markdown skill file`);
+    return failSkill(
+      nodeId,
+      entry,
+      resolved,
+      `must be a directory containing ${CO_AGENT_SKILL_FILE} or a Markdown skill file`,
+    );
   }
   return resolved;
+}
+
+/**
+ * One filesystem probe, with every throw turned into the promised context. The
+ * existence check only suppresses `ENOENT`; `EACCES`, `ENOTDIR`, `ELOOP`, and
+ * `ENAMETOOLONG` still throw from `statSync`, and a raw fs error would name
+ * neither the node nor the authored entry.
+ */
+function statSkillPath(nodeId: string, entry: string, target: string): Stats | undefined {
+  try {
+    return statSync(target, { throwIfNoEntry: false });
+  } catch (error) {
+    return failSkill(nodeId, entry, target, `could not be inspected: ${describeFsError(error)}`);
+  }
+}
+
+/** Error code of an fs failure, or its message when it carries no code. */
+function describeFsError(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && code.length > 0 ? code : errorMessage(error);
 }
 
 function failSkill(nodeId: string, entry: string, resolved: string, violation: string): never {
   throw new Error(
     `Co-agent node ${nodeId} skill ${JSON.stringify(entry)} resolved to ${JSON.stringify(resolved)} ${violation}`,
   );
-}
-
-function hasParentSegment(entry: string): boolean {
-  return entry.split(path.sep).includes("..") || entry.split("/").includes("..");
-}
-
-/** True when `resolved` is outside `projectCwd` after normalisation. */
-function escapesProject(resolved: string, projectCwd: string): boolean {
-  const relative = path.relative(path.resolve(projectCwd), resolved);
-  return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
 }

@@ -24,6 +24,7 @@
 import { statSync } from "node:fs";
 import path from "node:path";
 import { coAgent, compute, defineWorkflow } from "../workflows/definition.js";
+import { hasParentSegment } from "../workflows/path-rules.js";
 import type { WorkflowNodeContext } from "../workflows/types.js";
 import {
   completedState,
@@ -72,7 +73,7 @@ function parseProjectCwd(value: unknown): string | undefined {
   };
   if (typeof value !== "string" || value.trim().length === 0) fail("must be a non-empty string");
   if (!path.isAbsolute(value)) fail("must be an absolute path");
-  if (value.split(path.sep).includes("..") || value.split("/").includes("..")) {
+  if (hasParentSegment(value)) {
     fail("must not contain a '..' segment");
   }
   const stats = statSync(value, { throwIfNoEntry: false });

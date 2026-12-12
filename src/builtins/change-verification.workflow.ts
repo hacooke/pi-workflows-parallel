@@ -15,6 +15,7 @@ import {
   type CommandBatchResult,
 } from "../workflows/command-batch.js";
 import { action, agent, compute, defineWorkflow, manualEffect } from "../workflows/definition.js";
+import { hasParentSegment } from "../workflows/path-rules.js";
 import type { WorkflowActionContext, WorkflowNodeContext } from "../workflows/types.js";
 import { IMPLEMENTATION_TIMEOUT_MS, VERIFICATION_PLANNING_TIMEOUT_MS } from "./agent-timeouts.js";
 import {
@@ -151,7 +152,7 @@ function parseMechanicalFix(value: unknown, repository: string, label: string): 
   const args = stringArray(record.args, `${label}.args`);
   validateDirectCommand(command, args, label);
   const files = stringArray(record.files, `${label}.files`).map((file) => {
-    if (path.isAbsolute(file) || file.split(path.sep).includes(".."))
+    if (path.isAbsolute(file) || hasParentSegment(file))
       throw new Error(`${label}.files must stay inside ${repository}`);
     return file;
   });
