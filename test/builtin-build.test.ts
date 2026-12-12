@@ -14,10 +14,12 @@ import {
   parseBuildPlan,
   parseBuildReview,
   parseBuildStopped,
+  parseBuildUnaccepted,
   parseBuildVerification,
   type BuildAccepted,
   type BuildBlocked,
   type BuildReview,
+  type BuildUnaccepted,
 } from "../src/builtins/build-contract.js";
 import buildWorkflow from "../src/builtins/build.workflow.js";
 import { builtinWorkflowCatalog } from "../src/builtins/catalog.js";
@@ -127,15 +129,25 @@ const buildInputFields = {
   baseBranch: "main",
   scope: "Only the parser and its test",
   authority: parseBuildAuthority(undefined),
+  approvalMode: "human" as const,
   requirePlanApproval: true,
   maxRepairRounds: 2,
   nodeTimeoutMinutes: 30,
+};
+
+const unattendedInputFields = {
+  ...buildInputFields,
+  approvalMode: "none" as const,
+  requirePlanApproval: false,
 };
 
 function acceptedReport(overrides: Partial<BuildAccepted> = {}): BuildAccepted {
   return {
     schema: BUILD_REPORT_SCHEMA,
     status: "accepted",
+    approvalMode: "human",
+    accepted: true,
+    acceptedBy: "human",
     task: "Reject the empty value",
     projectCwd: "/absolute/path/to/repository",
     baseBranch: "main",
@@ -156,6 +168,7 @@ function blockedReport(overrides: Partial<BuildBlocked> = {}): BuildBlocked {
   return {
     schema: BUILD_REPORT_SCHEMA,
     status: "blocked",
+    approvalMode: "human",
     reason: "verification-blocked",
     task: "Reject the empty value",
     projectCwd: "/absolute/path/to/repository",
@@ -171,6 +184,33 @@ function blockedReport(overrides: Partial<BuildBlocked> = {}): BuildBlocked {
     },
     blocker: "build repair limit is 2; 3 failed verification report(s) exhausted it.",
     rounds: { plan: 1, implement: 3, verify: 3, review: 0 },
+    ...overrides,
+  };
+}
+
+function unacceptedReport(overrides: Partial<BuildUnaccepted> = {}): BuildUnaccepted {
+  return {
+    schema: BUILD_REPORT_SCHEMA,
+    status: "unaccepted",
+    approvalMode: "none",
+    accepted: false,
+    acceptedBy: null,
+    note: "An independent reviewing agent approved this change. No person accepted it.",
+    task: "Reject the empty value",
+    projectCwd: "/absolute/path/to/repository",
+    baseBranch: "main",
+    scope: "Only the parser and its test",
+    authority: parseBuildAuthority(undefined),
+    plan,
+    implementation,
+    verification,
+    review,
+    commit: {
+      committed: false,
+      adopted: false,
+      reason: "approvalMode none never commits",
+    },
+    rounds: { plan: 1, implement: 1, verify: 1, review: 1 },
     ...overrides,
   };
 }
@@ -196,6 +236,7 @@ describe("built-in build registration", () => {
       "accepted",
       "blocked",
       "stopped",
+      "unaccepted",
     ]);
   });
 
@@ -216,6 +257,7 @@ describe("built-in build registration", () => {
         { from: "change.accepted", to: "start" },
         { from: "change.stopped", to: "start" },
         { from: "change.blocked", to: "start" },
+        { from: "change.unaccepted", to: "start" },
       ],
     });
     expect(() => compileWorkflowDefinition(host)).not.toThrow();
@@ -236,6 +278,10 @@ describe("built-in build registration", () => {
     }
     const implement = buildWorkflow.nodes.implement as CoAgentNodeDefinition;
     expect(implement.allowedTools).toEqual(["read", "write", "edit", "bash", "grep", "find", "ls"]);
+    // HCO-151 prototype defect 1: a write-capable planner can edit before the
+    // implementer runs. The planner must be search-only.
+    const planner = buildWorkflow.nodes.plan as CoAgentNodeDefinition;
+    expect(planner.allowedTools).toEqual(["read", "grep", "find", "ls"]);
     const verify = buildWorkflow.nodes.verify as CoAgentNodeDefinition;
     expect(verify.allowedTools).not.toContain("write");
     expect(verify.allowedTools).not.toContain("edit");
@@ -267,6 +313,7 @@ describe("build input", () => {
         release: false,
         deploy: false,
       },
+      approvalMode: "human",
       requirePlanApproval: true,
       maxRepairRounds: 2,
       nodeTimeoutMinutes: 30,
@@ -307,6 +354,49 @@ describe("build input", () => {
     expect(() => parseBuildInput({ ...base, requirePlanApproval: "yes" })).toThrow(
       /must be a boolean/u,
     );
+    expect(() => parseBuildInput({ ...base, approvalMode: "auto" })).toThrow(
+      /approvalMode must be one of human, none/u,
+    );
+    // A malformed field is rejected even when the mode would short-circuit it.
+    expect(() =>
+      parseBuildInput({ ...base, approvalMode: "none", requirePlanApproval: "yes" }),
+    ).toThrow(/must be a boolean/u);
+    expect(() =>
+      parseBuildInput({ ...base, approvalMode: "none", requirePlanApproval: 1 }),
+    ).toThrow(/must be a boolean/u);
+  });
+
+  it("keeps the human default and rejects contradictions in unattended mode", async () => {
+    const directory = await makeGitRepo("build-input-approval-mode");
+    const base = {
+      task: "Do the work",
+      projectCwd: directory,
+      baseBranch: "main",
+      scope: "One file",
+    };
+    // Human mode is the default; no approvalMode field is required.
+    expect(parseBuildInput(base)).toMatchObject({
+      approvalMode: "human",
+      requirePlanApproval: true,
+    });
+    // Unattended mode removes both human gates, so plan approval must be off.
+    expect(parseBuildInput({ ...base, approvalMode: "none" })).toMatchObject({
+      approvalMode: "none",
+      requirePlanApproval: false,
+    });
+    expect(
+      parseBuildInput({ ...base, approvalMode: "none", requirePlanApproval: false }),
+    ).toMatchObject({ approvalMode: "none", requirePlanApproval: false });
+    expect(() =>
+      parseBuildInput({ ...base, approvalMode: "none", requirePlanApproval: true }),
+    ).toThrow(/approvalMode none has no human plan gate.*approvalMode human/u);
+    // Unreviewed work is never committed.
+    expect(() =>
+      parseBuildInput({ ...base, approvalMode: "none", authority: { commit: true } }),
+    ).toThrow(/approvalMode none never commits.*approvalMode human/u);
+    expect(() =>
+      parseBuildInput({ ...base, approvalMode: "human", authority: { commit: true } }),
+    ).not.toThrow();
   });
 
   it("rejects a directory outside a git work tree and a base ref that does not resolve", async () => {
@@ -493,6 +583,16 @@ describe("build worker report contracts", () => {
     expect(() => parseBuildAccepted({ ...acceptedReport(), status: "stopped" })).toThrow(
       /status must be accepted/u,
     );
+    // An accepted result cannot claim the unattended mode or a non-human acceptor.
+    expect(() => parseBuildAccepted({ ...acceptedReport(), approvalMode: "none" })).toThrow(
+      /requires approvalMode human/u,
+    );
+    expect(() => parseBuildAccepted({ ...acceptedReport(), accepted: false })).toThrow(
+      /requires accepted true/u,
+    );
+    expect(() => parseBuildAccepted({ ...acceptedReport(), acceptedBy: null })).toThrow(
+      /requires acceptedBy human/u,
+    );
     expect(() =>
       parseBuildAccepted({
         ...acceptedReport(),
@@ -506,6 +606,7 @@ describe("build worker report contracts", () => {
     const stopped = {
       schema: BUILD_REPORT_SCHEMA,
       status: "stopped",
+      approvalMode: "human",
       reason: "plan-stopped",
       task: "Reject the empty value",
       projectCwd: "/absolute/path/to/repository",
@@ -532,6 +633,40 @@ describe("build worker report contracts", () => {
       /blocker must be a non-empty string/u,
     );
   });
+
+  it("validates an unaccepted result and never lets it claim acceptance", () => {
+    expect(parseBuildUnaccepted(unacceptedReport())).toEqual(unacceptedReport());
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), status: "accepted" })).toThrow(
+      /status must be unaccepted/u,
+    );
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), approvalMode: "human" })).toThrow(
+      /requires approvalMode none/u,
+    );
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), accepted: true })).toThrow(
+      /requires accepted false/u,
+    );
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), acceptedBy: "human" })).toThrow(
+      /requires acceptedBy null/u,
+    );
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), review: changesReview })).toThrow(
+      /requires an approving review/u,
+    );
+    expect(() =>
+      parseBuildUnaccepted({
+        ...unacceptedReport(),
+        commit: { committed: true, adopted: false, revision: "abc" },
+      }),
+    ).toThrow(/cannot claim a commit/u);
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), extra: true })).toThrow(
+      /does not accept extra/u,
+    );
+    expect(() => parseBuildUnaccepted({ ...unacceptedReport(), note: "" })).toThrow(
+      /note must be a non-empty string/u,
+    );
+    expect(() =>
+      parseBuildUnaccepted({ ...unacceptedReport(), note: "a person accepted this" }),
+    ).toThrow(/must state that an independent reviewing agent/u);
+  });
 });
 
 describe("build routing and worker prompts", () => {
@@ -555,10 +690,19 @@ describe("build routing and worker prompts", () => {
     ];
   }
 
-  it("routes the optional plan gate and the commit authority", () => {
+  it("routes the optional plan gate, the approval mode, and the commit authority", () => {
     expect(routeNode("routePlan").run(context({ input }))).toEqual({ route: "human" });
     expect(
       routeNode("routePlan").run(context({ input: { ...input, requirePlanApproval: false } })),
+    ).toEqual({ route: "implement" });
+    // Unattended mode never parks on the plan gate, even if a stale field says so.
+    expect(routeNode("routePlan").run(context({ input: unattendedInputFields }))).toEqual({
+      route: "implement",
+    });
+    expect(
+      routeNode("routePlan").run(
+        context({ input: { ...unattendedInputFields, requirePlanApproval: true } }),
+      ),
     ).toEqual({ route: "implement" });
     expect(routeNode("routeCommit").run(context({ input }))).toEqual({ route: "skip" });
     expect(
@@ -624,6 +768,24 @@ describe("build routing and worker prompts", () => {
       state: { steps: reviewSteps(0, 1) } as WorkflowRunState,
     });
     expect(routeNode("routeReview").run(approved)).toEqual({ route: "human" });
+
+    // The independent agent review still runs in unattended mode; an approving
+    // review routes to the unaccepted exit, never to a human gate.
+    const unattendedApproved = context({
+      input: unattendedInputFields,
+      outputs: { review: report(review) },
+      state: { steps: reviewSteps(0, 1) } as WorkflowRunState,
+    });
+    expect(routeNode("routeReview").run(unattendedApproved)).toEqual({ route: "unaccepted" });
+
+    // A change request still repairs in unattended mode: approvalMode removes
+    // human gates, not code review.
+    const unattendedChanges = context({
+      input: unattendedInputFields,
+      outputs: { review: report(changesReview) },
+      state: { steps: reviewSteps(1) } as WorkflowRunState,
+    });
+    expect(routeNode("routeReview").run(unattendedChanges)).toEqual({ route: "repair" });
 
     const changes = context({
       input,
@@ -818,6 +980,125 @@ describe("build routing and worker prompts", () => {
     expect(repair).toContain("full set of files");
   });
 
+  it("keeps the planner read-only and says so", async () => {
+    const planner = buildWorkflow.nodes.plan as CoAgentNodeDefinition;
+    expect(planner.allowedTools).toEqual(["read", "grep", "find", "ls"]);
+    for (const tool of ["write", "edit", "bash"]) {
+      expect(planner.allowedTools, tool).not.toContain(tool);
+    }
+    const prompt = await planner.prompt(context({ input }));
+    expect(prompt).toContain("Do not create, modify, delete, or move a file");
+  });
+
+  it("states that tester and reviewer bash is test-only and editing is forbidden", async () => {
+    const tester = buildWorkflow.nodes.verify as CoAgentNodeDefinition;
+    const reviewer = buildWorkflow.nodes.review as CoAgentNodeDefinition;
+    for (const node of [tester, reviewer]) {
+      // Running tests needs bash, so the allowlist cannot be read-only; the
+      // prompt must say that plainly instead of claiming a read-only worker.
+      expect(node.allowedTools).toContain("bash");
+      expect(node.allowedTools).not.toContain("write");
+      expect(node.allowedTools).not.toContain("edit");
+    }
+    const testerPrompt = await tester.prompt(
+      context({ input, outputs: { plan: report(plan), implement: report(implementation) } }),
+    );
+    expect(testerPrompt).toContain("bash only so you can run tests");
+    expect(testerPrompt).toContain("prompt-only enforcement");
+    expect(testerPrompt).toContain("Editing is forbidden in this step");
+    expect(testerPrompt).toContain("create, modify, delete, or move a file");
+
+    const reviewerPrompt = await reviewer.prompt(
+      context({
+        input,
+        outputs: {
+          plan: report(plan),
+          implement: report(implementation),
+          verify: report(verification),
+        },
+      }),
+    );
+    expect(reviewerPrompt).toContain("bash only so you can inspect the diff");
+    expect(reviewerPrompt).toContain("prompt-only enforcement");
+    expect(reviewerPrompt).toContain("Editing is forbidden in this step");
+    expect(reviewerPrompt).toContain(`git diff ${input.baseBranch}`);
+  });
+
+  it("never calls the planner's plan approved when no person approved it", async () => {
+    const implementer = buildWorkflow.nodes.implement as CoAgentNodeDefinition;
+    const approved = await implementer.prompt(
+      context({
+        input,
+        outputs: {
+          plan: report(plan),
+          approvePlan: { choice: "continue" },
+        },
+      }),
+    );
+    expect(approved).toContain("Approved plan:");
+
+    for (const modeInput of [unattendedInputFields, { ...input, requirePlanApproval: false }]) {
+      const prompt = await implementer.prompt(
+        context({ input: modeInput, outputs: { plan: report(plan) } }),
+      );
+      expect(prompt).not.toContain("Approved plan:");
+      expect(prompt).toContain("no person approved it");
+      expect(prompt).toContain(plan.summary);
+    }
+  });
+
+  it("gives the second round the repair report and the current evidence, not the envelope", async () => {
+    const repairImplementation = {
+      summary: "Second round fixed the failing case",
+      changedFiles: ["src/parser.ts"],
+      notes: ["reran the parser test"],
+    };
+    const failing = {
+      passed: false,
+      commands: [{ command: "npm test", exitCode: 1, summary: "one failing test" }],
+      notes: [],
+    };
+    const secondVerification = {
+      passed: true,
+      commands: [{ command: "npm test", exitCode: 0, summary: "parser tests passed" }],
+      notes: ["second round"],
+    };
+    const outputs = {
+      plan: report(plan),
+      implement: report(repairImplementation),
+      verify: report(failing),
+      review: report(changesReview),
+    };
+
+    // The implementer receives the latest failing verification and review.
+    const implementer = buildWorkflow.nodes.implement as CoAgentNodeDefinition;
+    const repairPrompt = await implementer.prompt(context({ input, outputs }));
+    expect(repairPrompt).toContain("one failing test");
+    expect(repairPrompt).toContain("The previous review requested changes");
+
+    // The tester and reviewer read the repair report, not the first round, and
+    // the reviewer reads the current verification.
+    const tester = buildWorkflow.nodes.verify as CoAgentNodeDefinition;
+    const testerPrompt = await tester.prompt(context({ input, outputs }));
+    expect(testerPrompt).toContain("Second round fixed the failing case");
+    expect(testerPrompt).not.toContain(implementation.summary);
+
+    const reviewer = buildWorkflow.nodes.review as CoAgentNodeDefinition;
+    const reviewerPrompt = await reviewer.prompt(
+      context({ input, outputs: { ...outputs, verify: report(secondVerification) } }),
+    );
+    expect(reviewerPrompt).toContain("Second round fixed the failing case");
+    expect(reviewerPrompt).toContain("second round");
+    expect(reviewerPrompt).not.toContain(implementation.summary);
+
+    // No prompt may publish a co-agent envelope instead of its report data.
+    for (const prompt of [repairPrompt, testerPrompt, reviewerPrompt]) {
+      expect(prompt).not.toContain('"worker"');
+      expect(prompt).not.toContain('"data"');
+      expect(prompt).not.toContain("pi-workflows.co-agent-result");
+    }
+  });
+
   it("shows the plan and the review evidence at the two human gates", async () => {
     const planRequest = buildWorkflow.nodes.approvePlan;
     expect(planRequest.nodeType).toBe("checkpoint");
@@ -882,6 +1163,51 @@ describe("build routing and worker prompts", () => {
       input: { instructions: "Add a rollback step." },
     });
     expect(finished.decision).toEqual({ choice: "accept", provenance: "human" });
+  });
+
+  it("keeps the accepted and unaccepted terminals exclusive", () => {
+    const outputs = {
+      plan: report(plan),
+      implement: report(implementation),
+      verify: report(verification),
+      review: report(review),
+    };
+    // An unattended run can never publish an accepted report.
+    expect(() =>
+      routeNode("finish").run(context({ input: unattendedInputFields, outputs })),
+    ).toThrow(/requires approvalMode human/u);
+
+    const unaccepted = parseBuildUnaccepted(
+      routeNode("unaccepted").run(
+        context({
+          input: unattendedInputFields,
+          outputs,
+          state: { steps: [] } as unknown as WorkflowRunState,
+        }),
+      ) as BuildUnaccepted,
+    );
+    expect(unaccepted).toMatchObject({
+      status: "unaccepted",
+      approvalMode: "none",
+      accepted: false,
+      acceptedBy: null,
+    });
+    expect(unaccepted.review).toEqual(review);
+    expect(unaccepted.rounds).toEqual({ plan: 0, implement: 0, verify: 0, review: 0 });
+    // ... and a human-mode run can never publish an unaccepted report.
+    expect(() => routeNode("unaccepted").run(context({ input, outputs }))).toThrow(
+      /requires approvalMode none/u,
+    );
+    // The unaccepted terminal requires an approving review.
+    expect(() =>
+      routeNode("unaccepted").run(
+        context({
+          input: unattendedInputFields,
+          outputs: { ...outputs, review: report(changesReview) },
+          state: { steps: [] } as unknown as WorkflowRunState,
+        }),
+      ),
+    ).toThrow(/requires an approving review/u);
   });
 });
 
@@ -1279,6 +1605,189 @@ describe("build human gates with a scripted co-agent transport", () => {
   });
 });
 
+describe("build unattended mode with a scripted co-agent transport", () => {
+  it("settles as an unaccepted unaccepted candidate without any human gate", async () => {
+    const workspace = await makeGitRepo("build-unaccepted");
+    mkdirSync(path.join(workspace, "src"), { recursive: true });
+    const actions: ScenarioWorkerAction[] = [
+      { report: { state: "completed", message: "planned", data: plan } },
+      {
+        files: { "src/parser.ts": "export const parse = () => null;\n" },
+        report: { state: "completed", message: "implemented", data: implementation },
+      },
+      { report: { state: "completed", message: "passed", data: verification } },
+      { report: { state: "completed", message: "approved", data: review } },
+    ];
+    const harness = await createScenarioClient({ workspace, actions });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-unaccepted"));
+    const runId = "build-unaccepted-run";
+    try {
+      const run = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only the parser",
+          approvalMode: "none",
+        },
+        { runId },
+      );
+      expect(run.state.status).toBe("completed");
+      expect(run.state.error).toBeUndefined();
+      // No plan gate, no acceptance gate, no commit.
+      expect(run.state.steps.map((item) => item.nodeId)).toEqual([
+        "plan",
+        "routePlan",
+        "baseline",
+        "implement",
+        "verify",
+        "routeVerification",
+        "review",
+        "routeReview",
+        "unaccepted",
+      ]);
+      expect(run.state.steps.some((item) => item.nodeType === "checkpoint")).toBe(false);
+      expect(harness.calls.spawns).toHaveLength(4);
+
+      const output = parseBuildUnaccepted(run.state.finalOutput);
+      expect(output).toMatchObject({
+        status: "unaccepted",
+        approvalMode: "none",
+        accepted: false,
+        acceptedBy: null,
+      });
+      // The approving agent review is evidence, not acceptance.
+      expect(output.review).toEqual(review);
+      expect(output.plan).toEqual(plan);
+      expect(output.implementation).toEqual(implementation);
+      expect(output.verification).toEqual(verification);
+      expect(output.commit).toMatchObject({ committed: false, adopted: false });
+      expect(output.commit.reason).toContain("approvalMode none never commits");
+      expect(output.rounds).toEqual({ plan: 1, implement: 1, verify: 1, review: 1 });
+      expect(git(workspace, ["log", "--oneline"])).not.toContain("Pi-Build-Run");
+      // The report contains reports, never co-agent envelopes.
+      const json = JSON.stringify(output);
+      expect(json).not.toContain('"worker"');
+      expect(json).not.toContain(CO_AGENT_RESULT_SCHEMA);
+      expect(json).not.toContain('"data"');
+    } finally {
+      store.close();
+    }
+  });
+
+  it("still requires an approving agent review and repairs a change request", async () => {
+    const workspace = await makeGitRepo("build-unaccepted-repair");
+    mkdirSync(path.join(workspace, "src"), { recursive: true });
+    const repaired = {
+      summary: "Repaired after the change request",
+      changedFiles: ["src/parser.ts"],
+      notes: [],
+    };
+    const actions: ScenarioWorkerAction[] = [
+      { report: { state: "completed", message: "planned", data: plan } },
+      {
+        files: { "src/parser.ts": "export const parse = () => null;\n" },
+        report: { state: "completed", message: "implemented", data: implementation },
+      },
+      { report: { state: "completed", message: "passed", data: verification } },
+      { report: { state: "completed", message: "changes", data: changesReview } },
+      {
+        files: { "src/parser.ts": "export const parse = () => undefined;\n" },
+        report: { state: "completed", message: "repaired", data: repaired },
+      },
+      { report: { state: "completed", message: "passed", data: verification } },
+      { report: { state: "completed", message: "approved", data: review } },
+    ];
+    const harness = await createScenarioClient({ workspace, actions });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-unaccepted-repair"));
+    const runId = "build-unaccepted-repair-run";
+    try {
+      const run = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only the parser",
+          approvalMode: "none",
+        },
+        { runId },
+      );
+      expect(run.state.status).toBe("completed");
+      const output = parseBuildUnaccepted(run.state.finalOutput);
+      expect(output.status).toBe("unaccepted");
+      expect(output.rounds).toEqual({ plan: 1, implement: 2, verify: 2, review: 2 });
+      // The result carries the repair report, not the first implementation.
+      expect(output.implementation).toEqual(repaired);
+      expect(output.review).toEqual(review);
+      expect(harness.calls.spawns).toHaveLength(7);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("blocks instead of letting unaccepted work past a failing review", async () => {
+    const workspace = await makeGitRepo("build-unaccepted-blocked");
+    mkdirSync(path.join(workspace, "src"), { recursive: true });
+    const actions: ScenarioWorkerAction[] = [
+      { report: { state: "completed", message: "planned", data: plan } },
+      {
+        files: { "src/parser.ts": "export const parse = () => null;\n" },
+        report: { state: "completed", message: "implemented", data: implementation },
+      },
+      { report: { state: "completed", message: "passed", data: verification } },
+      { report: { state: "completed", message: "changes", data: changesReview } },
+    ];
+    const harness = await createScenarioClient({ workspace, actions });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-unaccepted-blocked"));
+    const runId = "build-unaccepted-blocked-run";
+    try {
+      const run = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only the parser",
+          approvalMode: "none",
+          maxRepairRounds: 0,
+        },
+        { runId },
+      );
+      expect(run.state.status).toBe("completed");
+      const output = parseBuildBlocked(run.state.finalOutput);
+      expect(output).toMatchObject({
+        status: "blocked",
+        approvalMode: "none",
+        reason: "review-blocked",
+      });
+      expect(run.state.finalOutput).not.toHaveProperty("acceptedBy");
+      // No person accepted anything, so the durable prose must not say so.
+      expect(output.blocker).toContain("no person accepted them");
+      expect(output.blocker).not.toContain("Accepted work stayed");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("refuses a human gate when the mode declares none", async () => {
+    const planRequest = buildWorkflow.nodes.approvePlan.humanDecision?.request;
+    const reviewRequest = buildWorkflow.nodes.humanReview.humanDecision?.request;
+    const unattended = context({
+      input: unattendedInputFields,
+      outputs: {
+        plan: report(plan),
+        implement: report(implementation),
+        verify: report(verification),
+        review: report(review),
+      },
+    });
+    expect(() => planRequest?.(unattended)).toThrow(/approvalMode none/u);
+    expect(() => reviewRequest?.(unattended)).toThrow(/approvalMode none/u);
+  });
+});
+
 describe("build local commit", () => {
   function commitNode(): FunctionActionNodeDefinition {
     const node = buildWorkflow.nodes.commit as ActionNodeDefinition;
@@ -1435,6 +1944,22 @@ describe("build local commit", () => {
     await expect(
       node.run(await commitContext(repository, { decision: "changes" })),
     ).rejects.toThrow(/human accept decision/u);
+
+    // Recovery can re-enter the action, so it refuses the unattended mode even
+    // when an authority object says otherwise.
+    const unattended = await commitContext(repository);
+    const unattendedInput = unattended.input as Record<string, unknown>;
+    await expect(
+      node.run({
+        ...unattended,
+        input: {
+          ...unattendedInput,
+          approvalMode: "none",
+          authority: { ...(unattendedInput.authority as Record<string, boolean>), commit: true },
+        },
+      }),
+    ).rejects.toThrow(/approvalMode human: approvalMode none never commits/u);
+
     const head = git(repository, ["rev-parse", "HEAD"]);
     expect(head).toBe(git(repository, ["rev-parse", "HEAD"]));
   });
@@ -1552,6 +2077,33 @@ describe("build skill", () => {
       release: false,
       deploy: false,
     });
+    // The example must show the human default, and the input it produces must
+    // validate against the real parser.
+    expect(input.approvalMode).toBe("human");
+    expect(input.requirePlanApproval).toBe(true);
+  });
+
+  it("documents the unattended opt-in and its accepted-result warning", () => {
+    const markdown = readFileSync(path.join(root, "skills", "build", "SKILL.md"), "utf8");
+    expect(markdown).toContain('`approvalMode`: Optional `"human"` (default) or `"none"`');
+    expect(markdown).toContain("skips human approval, not code review");
+    expect(markdown).toContain('`status: "unaccepted"`');
+    expect(markdown).toContain("`accepted: false`");
+    expect(markdown).toContain("`acceptedBy: null`");
+    expect(markdown).toContain("rejects `commit: true`");
+    expect(markdown).toContain("requirePlanApproval` must be `false` or omitted");
+    expect(markdown).toContain("never approved work");
+  });
+
+  it("documents the same contract in the workflows reference", () => {
+    const markdown = readFileSync(path.join(root, "docs", "WORKFLOWS.md"), "utf8");
+    expect(markdown).toContain('`approvalMode` is `"human"` (default) or `"none"`');
+    expect(markdown).toContain('`status: "unaccepted"`');
+    expect(markdown).toContain("`accepted: false`");
+    expect(markdown).toContain("`acceptedBy: null`");
+    expect(markdown).toContain("The workflow declares exactly one exit per terminal node");
+    expect(markdown).toContain("`accepted`,\n`unaccepted`, `stopped`, and `blocked`");
+    expect(markdown).toContain("skips human approval, not code\nreview");
   });
 
   it("shows an executable answer for every choice that needs instructions", () => {

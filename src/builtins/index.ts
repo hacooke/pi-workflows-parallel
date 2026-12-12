@@ -20,6 +20,7 @@ export {
 export type { AutoimplementConcurrency } from "./autoimplement-command-batches.js";
 export { buildWorkflow, type BuildPlanChoice, type BuildReviewChoice } from "./build.workflow.js";
 export {
+  BUILD_APPROVAL_MODES,
   BUILD_AUTHORITY_FIELDS,
   BUILD_FINDING_SEVERITIES,
   BUILD_REPORT_SCHEMA,
@@ -30,6 +31,7 @@ export {
   MAX_NODE_TIMEOUT_MINUTES,
   firstLine,
   parseBuildAccepted,
+  parseBuildApprovalMode,
   parseBuildAuthority,
   parseBuildBlocked,
   parseBuildCommit,
@@ -42,9 +44,11 @@ export {
   parseBuildReview,
   parseBuildRounds,
   parseBuildStopped,
+  parseBuildUnaccepted,
   parseBuildVerification,
   parseChangedPath,
   type BuildAccepted,
+  type BuildApprovalMode,
   type BuildAuthority,
   type BuildAuthorityField,
   type BuildBlocked,
@@ -64,6 +68,7 @@ export {
   type BuildRounds,
   type BuildStopped,
   type BuildStoppedReason,
+  type BuildUnaccepted,
   type BuildVerification,
 } from "./build-contract.js";
 export {

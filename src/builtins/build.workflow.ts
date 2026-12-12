@@ -1,11 +1,18 @@
 /**
  * Built-in `build`: plan, implement, test, and review one scoped change with
- * isolated co-agent workers, then stop at a verified-human decision.
+ * isolated co-agent workers, then stop at a verified-human decision or finish
+ * as an unaccepted candidate.
  *
  * The graph is one ordinary workflow run. It uses no group, swarm, or fan-out:
  * every worker runs alone in the same existing project directory, one after
  * another. Several runs can build at the same time when each one is pointed at
  * a different directory, such as its own worktree.
+ *
+ * `approvalMode: "human"` is the default and keeps both protected human gates.
+ * `approvalMode: "none"` removes them: the independent agent review still runs,
+ * but the run finishes through the `unaccepted` exit with `accepted: false`,
+ * `acceptedBy: null`, and no commit. Removing a person from the loop does not
+ * remove code review.
  *
  * V1 is local. It never creates a branch or worktree, and it never pushes,
  * opens a pull request, merges, releases, or deploys. The only publication it
@@ -53,6 +60,7 @@ import {
   parseBuildPlan,
   parseBuildReview,
   parseBuildStopped,
+  parseBuildUnaccepted,
   parseBuildVerification,
   record,
   type BuildAccepted,
@@ -69,6 +77,7 @@ import {
   type BuildRounds,
   type BuildStopped,
   type BuildStoppedReason,
+  type BuildUnaccepted,
   type BuildVerification,
 } from "./build-contract.js";
 
@@ -497,7 +506,7 @@ function plannerPrompt(context: WorkflowNodeContext): string {
     "You are the planner for one scoped build.",
     ...workerRules(context),
     "",
-    "Read the repository before planning. Do not edit files.",
+    "Read the repository before planning. Do not create, modify, delete, or move a file. Your tools are read-only except for search, so they cannot edit; keep it that way and do not work around them.",
     "Produce a concrete plan that another worker can implement without guessing.",
     "",
     ...(previousPlan === undefined
@@ -522,6 +531,12 @@ function implementerPrompt(context: WorkflowNodeContext): string {
   const verification = verificationOutput(context);
   const review = reviewOutput(context);
   const instructions = responseInstructions(context, "humanReview");
+  // The plan is called approved only when a person actually approved it at the
+  // plan gate. An `approvalMode: "none"` run never has one.
+  const planLabel =
+    input.approvalMode === "none" || !input.requirePlanApproval
+      ? "The planner's plan (no person approved it; it is the planner worker's report):"
+      : "Approved plan:";
   return [
     "You are the implementer for one scoped build.",
     ...workerRules(context),
@@ -529,7 +544,7 @@ function implementerPrompt(context: WorkflowNodeContext): string {
     "Implement the plan in this directory. Edit only files the task needs, keep the change focused, and run the checks you can run while you work.",
     "Collect the full set of files this run changed, including files changed in an earlier round. Do not leave unreported edits behind.",
     "",
-    ...(plan === undefined ? [] : ["Approved plan:", JSON.stringify(plan), ""]),
+    ...(plan === undefined ? [] : [planLabel, JSON.stringify(plan), ""]),
     ...(verification === undefined || verification.passed
       ? []
       : [
@@ -558,7 +573,8 @@ function testerPrompt(context: WorkflowNodeContext): string {
     ...workerRules(context),
     "",
     "Verify the current working tree against the plan and the task. You may run repository checks, tests, and read-only git inspection.",
-    "Do not edit source files. Do not fix failures yourself. Do not install new dependencies, change git state, or run publication commands.",
+    "Your tools include bash only so you can run tests and inspect the tree; the allowlist cannot restrict bash to read-only commands, so this is prompt-only enforcement.",
+    "Editing is forbidden in this step: never use bash, or any other tool, to create, modify, delete, or move a file. Do not fix failures yourself. Do not install new dependencies, change git state, or run publication commands.",
     "Run the plan's tests that apply to this change, plus the repository's own relevant check command. Record the exact command and its exit code.",
     "",
     ...(plan === undefined ? [] : ["Plan under test:", JSON.stringify(plan), ""]),
@@ -581,6 +597,8 @@ function reviewerPrompt(context: WorkflowNodeContext): string {
     ...workerRules(context),
     "",
     `Review the working tree against ${input.baseBranch}, the plan, and the task. Use read-only git inspection, for example git diff ${input.baseBranch}.`,
+    "Your tools include bash only so you can inspect the diff and run checks; the allowlist cannot restrict bash to read-only commands, so this is prompt-only enforcement.",
+    "Editing is forbidden in this step: never use bash, or any other tool, to create, modify, delete, or move a file.",
     "Check correctness, scope, tests, and risks. Report concrete findings with a repository-relative path.",
     "Use severity error for a defect that must block acceptance, warning for a real concern that does not block, and info for context.",
     "Approve only when there is no error finding and the change is ready for a person to accept.",
@@ -719,8 +737,31 @@ function reviewPresentation(context: WorkflowNodeContext): DecisionPresentation 
   };
 }
 
+/**
+ * Approval-mode helpers. One predicate per human gate, so the graph and the
+ * prompts cannot disagree about whether a person is in the loop.
+ */
+function humanGates(context: WorkflowNodeContext): boolean {
+  return buildInput(context).approvalMode === "human";
+}
+
+/**
+ * A protected gate in `approvalMode: "none"` would be a contradiction, so a
+ * recovered or reused graph fails loudly instead of parking a personless run.
+ */
+function assertHumanGate(context: WorkflowNodeContext, gate: "plan" | "review"): void {
+  if (!humanGates(context)) {
+    throw new Error(
+      `build ${gate} gate requires approvalMode human; approvalMode none declares no human gates`,
+    );
+  }
+}
+
 function routePlan(context: WorkflowNodeContext): { route: "human" | "implement" } {
-  return { route: buildInput(context).requirePlanApproval ? "human" : "implement" };
+  const input = buildInput(context);
+  return {
+    route: input.approvalMode === "human" && input.requirePlanApproval ? "human" : "implement",
+  };
 }
 
 function routeVerification(context: WorkflowNodeContext): {
@@ -734,11 +775,11 @@ function routeVerification(context: WorkflowNodeContext): {
 }
 
 function routeReview(context: WorkflowNodeContext): {
-  route: "human" | "repair" | "blocked";
+  route: "human" | "unaccepted" | "repair" | "blocked";
 } {
   const review = reviewOutput(context);
   if (review === undefined) throw new Error("build has no review output to route");
-  if (review.verdict === "approve") return { route: "human" };
+  if (review.verdict === "approve") return { route: humanGates(context) ? "human" : "unaccepted" };
   const repairs = repairCounts(context);
   return repairs.reviewFailures + repairs.humanChangeRounds > repairs.limit
     ? { route: "blocked" }
@@ -793,6 +834,7 @@ function reportBase(context: WorkflowNodeContext): {
   baseBranch: string;
   scope: string;
   authority: BuildAuthority;
+  approvalMode: BuildInput["approvalMode"];
   rounds: BuildRounds;
 } {
   const input = buildInput(context);
@@ -803,6 +845,7 @@ function reportBase(context: WorkflowNodeContext): {
     baseBranch: input.baseBranch,
     scope: input.scope,
     authority: input.authority,
+    approvalMode: input.approvalMode,
     rounds: roundCounts(context),
   };
 }
@@ -878,7 +921,9 @@ function blockedReport(context: WorkflowNodeContext): BuildBlocked {
       `build repair limit is ${repairs.limit}; ${counts} exhausted it.`,
       reason === "plan-blocked"
         ? "No implementation started from an unapproved plan, so nothing was committed."
-        : "Accepted work stayed in the working tree and was not committed.",
+        : humanGates(context)
+          ? "Accepted work stayed in the working tree and was not committed."
+          : "The reviewed changes stayed in the working tree and were not committed; no person accepted them.",
       ...(detail.length === 0
         ? ["The report that exhausted the bound named no specific failure."]
         : detail),
@@ -889,6 +934,9 @@ function blockedReport(context: WorkflowNodeContext): BuildBlocked {
 
 function finish(context: WorkflowNodeContext): BuildAccepted {
   const input = buildInput(context);
+  if (input.approvalMode !== "human") {
+    throw new Error("build accepted result requires approvalMode human; use the unaccepted result");
+  }
   const plan = planOutput(context);
   const implementation = implementationOutput(context);
   const verification = verificationOutput(context);
@@ -902,13 +950,11 @@ function finish(context: WorkflowNodeContext): BuildAccepted {
       ? decisionFrom(context, PLAN_GATE, "plan")
       : undefined;
   return {
-    schema: BUILD_REPORT_SCHEMA,
     status: "accepted",
-    task: input.task,
-    projectCwd: input.projectCwd,
-    baseBranch: input.baseBranch,
-    scope: input.scope,
-    authority: input.authority,
+    ...reportBase(context),
+    approvalMode: "human",
+    accepted: true,
+    acceptedBy: "human",
     plan,
     implementation,
     verification,
@@ -923,7 +969,52 @@ function finish(context: WorkflowNodeContext): BuildAccepted {
             reason: "authority.commit is false; the accepted change stays in the working tree",
           }
         : parseBuildCommit(context.outputs.commit),
-    rounds: roundCounts(context),
+  };
+}
+
+/**
+ * The `approvalMode: "none"` terminal result.
+ *
+ * It is the reviewed change and nothing more: no person accepted it, so it
+ * carries `accepted: false`, `acceptedBy: null`, and a commit outcome that says
+ * why nothing was committed. An approving agent review is evidence for a person
+ * to read later, not acceptance.
+ */
+function unacceptedReport(context: WorkflowNodeContext): BuildUnaccepted {
+  const input = buildInput(context);
+  if (input.approvalMode !== "none") {
+    throw new Error("build unaccepted result requires approvalMode none");
+  }
+  const plan = planOutput(context);
+  const implementation = implementationOutput(context);
+  const verification = verificationOutput(context);
+  const review = reviewOutput(context);
+  if (plan === undefined) throw new Error("build unaccepted result has no plan");
+  if (implementation === undefined) {
+    throw new Error("build unaccepted result has no implementation");
+  }
+  if (verification === undefined) throw new Error("build unaccepted result has no verification");
+  if (review === undefined) throw new Error("build unaccepted result has no review");
+  if (review.verdict !== "approve") {
+    throw new Error("build unaccepted result requires an approving review");
+  }
+  return {
+    status: "unaccepted",
+    ...reportBase(context),
+    approvalMode: "none",
+    accepted: false,
+    acceptedBy: null,
+    note: "An independent reviewing agent approved this change against the plan and the verification evidence. No person accepted it: it is unaccepted work, it was not committed, and nothing may be merged on this review alone.",
+    plan,
+    implementation,
+    verification,
+    review,
+    commit: {
+      committed: false,
+      adopted: false,
+      reason:
+        "approvalMode none never commits: no person accepted the work, so the reviewed change stays in the working tree",
+    },
   };
 }
 
@@ -1037,6 +1128,11 @@ async function classifyReportedPaths(
  * routed to this node.
  */
 function assertCommitAuthorized(context: WorkflowActionContext): void {
+  if (buildInput(context).approvalMode !== "human") {
+    throw new Error(
+      "build commit action requires approvalMode human: approvalMode none never commits unaccepted work",
+    );
+  }
   if (!buildInput(context).authority.commit) {
     throw new Error("build commit action requires authority.commit true");
   }
@@ -1181,6 +1277,7 @@ export const buildWorkflow = defineWorkflow({
     accepted: { from: "finish", validate: parseBuildAccepted },
     stopped: { from: "stopped", validate: parseBuildStopped },
     blocked: { from: "blocked", validate: parseBuildBlocked },
+    unaccepted: { from: "unaccepted", validate: parseBuildUnaccepted },
   },
   nodes: {
     [PLAN_NODE]: coAgent({
@@ -1207,17 +1304,20 @@ export const buildWorkflow = defineWorkflow({
     approvePlan: humanDecision({
       audience: "operator",
       choices: planChoices,
-      request: (context) => ({
-        title: "Approve the build plan",
-        subject: {
-          task: buildInput(context).task,
-          projectCwd: buildInput(context).projectCwd,
-          baseBranch: buildInput(context).baseBranch,
-          scope: buildInput(context).scope,
-          plan: planOutput(context),
-        },
-        presentation: planPresentation(context),
-      }),
+      request: (context) => {
+        assertHumanGate(context, "plan");
+        return {
+          title: "Approve the build plan",
+          subject: {
+            task: buildInput(context).task,
+            projectCwd: buildInput(context).projectCwd,
+            baseBranch: buildInput(context).baseBranch,
+            scope: buildInput(context).scope,
+            plan: planOutput(context),
+          },
+          presentation: planPresentation(context),
+        };
+      },
     }),
     [IMPLEMENT_NODE]: coAgent({
       role: "implementer",
@@ -1273,19 +1373,22 @@ export const buildWorkflow = defineWorkflow({
     humanReview: humanDecision({
       audience: "operator",
       choices: reviewChoices,
-      request: (context) => ({
-        title: "Accept the reviewed build",
-        subject: {
-          task: buildInput(context).task,
-          projectCwd: buildInput(context).projectCwd,
-          plan: planOutput(context),
-          implementation: implementationOutput(context),
-          verification: verificationOutput(context),
-          review: reviewOutput(context),
-          authority: buildInput(context).authority,
-        },
-        presentation: reviewPresentation(context),
-      }),
+      request: (context) => {
+        assertHumanGate(context, "review");
+        return {
+          title: "Accept the reviewed build",
+          subject: {
+            task: buildInput(context).task,
+            projectCwd: buildInput(context).projectCwd,
+            plan: planOutput(context),
+            implementation: implementationOutput(context),
+            verification: verificationOutput(context),
+            review: reviewOutput(context),
+            authority: buildInput(context).authority,
+          },
+          presentation: reviewPresentation(context),
+        };
+      },
     }),
     routeCommit: compute({ run: routeCommit }),
     commit: action({
@@ -1294,6 +1397,7 @@ export const buildWorkflow = defineWorkflow({
     }),
     routeHumanRepair: compute({ run: routeHumanRepair }),
     finish: compute({ run: finish }),
+    unaccepted: compute({ run: unacceptedReport }),
     stopped: compute({ run: stoppedReport }),
     blocked: compute({ run: blockedReport }),
   },
@@ -1327,7 +1431,12 @@ export const buildWorkflow = defineWorkflow({
       from: "routeReview",
       switch: {
         on: "$.route",
-        cases: { human: "humanReview", repair: IMPLEMENT_NODE, blocked: "blocked" },
+        cases: {
+          human: "humanReview",
+          unaccepted: "unaccepted",
+          repair: IMPLEMENT_NODE,
+          blocked: "blocked",
+        },
       },
     },
     humanDecisionEdge({

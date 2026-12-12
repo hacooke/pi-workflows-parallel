@@ -2,10 +2,12 @@
  * Input and report contracts for the built-in `build` workflow.
  *
  * The workflow runs four isolated co-agent workers (planner, implementer,
- * tester, reviewer) in one existing project directory, with two verified-human
- * gates and an optional scoped local commit. V1 is deliberately local: it never
- * pushes, opens a pull request, merges, releases, or deploys, and it never
- * creates, switches, or removes a worktree or branch.
+ * tester, reviewer) in one existing project directory. `approvalMode: "human"`
+ * (the default) keeps two verified-human gates and an optional scoped local
+ * commit. `approvalMode: "none"` removes both human gates, never commits, and
+ * completes with an explicitly unaccepted candidate result. V1 is
+ * deliberately local: it never pushes, opens a pull request, merges, releases,
+ * or deploys, and it never creates, switches, or removes a worktree or branch.
  */
 
 import { execFileSync } from "node:child_process";
@@ -52,12 +54,20 @@ export const BUILD_RELATIVE_PATH_PATTERN = String.raw`^(?=.*\S)(?![A-Za-z]:[\\/]
 /** Text that must contain a non-whitespace character, matching `nonEmptyText`. */
 export const BUILD_NON_BLANK_TEXT_PATTERN = String.raw`\S`;
 
+/**
+ * Who approves the result. `human` keeps both protected gates; `none` removes
+ * them and finishes as an unaccepted candidate.
+ */
+export const BUILD_APPROVAL_MODES = ["human", "none"] as const;
+export type BuildApprovalMode = (typeof BUILD_APPROVAL_MODES)[number];
+
 export type BuildInput = {
   task: string;
   projectCwd: string;
   baseBranch: string;
   scope: string;
   authority: BuildAuthority;
+  approvalMode: BuildApprovalMode;
   requirePlanApproval: boolean;
   maxRepairRounds: number;
   nodeTimeoutMinutes: number;
@@ -130,6 +140,9 @@ export type BuildRounds = {
 export type BuildAccepted = {
   schema: typeof BUILD_REPORT_SCHEMA;
   status: "accepted";
+  approvalMode: "human";
+  accepted: true;
+  acceptedBy: "human";
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -187,9 +200,40 @@ export type BuildEvidence = {
   review?: BuildReview;
 };
 
+/**
+ * A finished `approvalMode: "none"` run: independently reviewed work that no
+ * person accepted. `accepted: false` and `acceptedBy: null` are the point of
+ * this status, so no consumer can read it as human-accepted work.
+ */
+export type BuildUnaccepted = {
+  schema: typeof BUILD_REPORT_SCHEMA;
+  status: "unaccepted";
+  approvalMode: "none";
+  accepted: false;
+  acceptedBy: null;
+  /**
+   * Durable prose that states the review basis. An independent reviewing agent
+   * approved this change; no person accepted it, and nothing may be committed
+   * or merged on that review alone.
+   */
+  note: string;
+  task: string;
+  projectCwd: string;
+  baseBranch: string;
+  scope: string;
+  authority: BuildAuthority;
+  plan: BuildPlan;
+  implementation: BuildImplementation;
+  verification: BuildVerification;
+  review: BuildReview;
+  commit: BuildCommit;
+  rounds: BuildRounds;
+};
+
 export type BuildStopped = {
   schema: typeof BUILD_REPORT_SCHEMA;
   status: "stopped";
+  approvalMode: BuildApprovalMode;
   reason: BuildStoppedReason;
   task: string;
   projectCwd: string;
@@ -203,6 +247,7 @@ export type BuildStopped = {
 export type BuildBlocked = {
   schema: typeof BUILD_REPORT_SCHEMA;
   status: "blocked";
+  approvalMode: BuildApprovalMode;
   reason: BuildBlockedReason;
   task: string;
   projectCwd: string;
@@ -342,6 +387,14 @@ export function parseBuildAuthority(value: unknown): BuildAuthority {
   return parsed;
 }
 
+export function parseBuildApprovalMode(value: unknown): BuildApprovalMode {
+  if (value === undefined) return "human";
+  if (typeof value !== "string" || !(BUILD_APPROVAL_MODES as readonly string[]).includes(value)) {
+    throw new Error(`build approvalMode must be one of ${BUILD_APPROVAL_MODES.join(", ")}`);
+  }
+  return value as BuildApprovalMode;
+}
+
 export function parseBuildInput(value: unknown): BuildInput {
   const input = record(value, "build input");
   exactKeys(
@@ -352,16 +405,26 @@ export function parseBuildInput(value: unknown): BuildInput {
       "baseBranch",
       "scope",
       "authority",
+      "approvalMode",
       "requirePlanApproval",
       "maxRepairRounds",
       "nodeTimeoutMinutes",
     ],
     "build input",
   );
-  const planApproval =
+  const approvalMode = parseBuildApprovalMode(input.approvalMode);
+  // Validate the field before it can be short-circuited by the mode, so a
+  // malformed value is rejected instead of silently coerced to false.
+  const requestedPlanApproval =
     input.requirePlanApproval === undefined
-      ? true
+      ? undefined
       : booleanValue(input.requirePlanApproval, "build requirePlanApproval");
+  if (approvalMode === "none" && requestedPlanApproval === true) {
+    throw new Error(
+      "build approvalMode none has no human plan gate; set requirePlanApproval to false or omit it. Use approvalMode human to keep the plan gate.",
+    );
+  }
+  const planApproval = approvalMode === "none" ? false : (requestedPlanApproval ?? true);
   const maxRepairRounds =
     input.maxRepairRounds === undefined
       ? DEFAULT_MAX_REPAIR_ROUNDS
@@ -378,12 +441,19 @@ export function parseBuildInput(value: unknown): BuildInput {
   const projectCwd = parseBuildProjectCwd(input.projectCwd);
   const baseBranch = nonEmptyText(input.baseBranch, "build baseBranch");
   assertGitRepository(projectCwd, baseBranch);
+  const authority = parseBuildAuthority(input.authority);
+  if (approvalMode === "none" && authority.commit) {
+    throw new Error(
+      "build approvalMode none never commits: no person accepted the work. Set authority.commit to false, or use approvalMode human for a local commit after the acceptance gate.",
+    );
+  }
   return {
     task: nonEmptyText(input.task, "build task"),
     projectCwd,
     baseBranch,
     scope: nonEmptyText(input.scope, "build scope"),
-    authority: parseBuildAuthority(input.authority),
+    authority,
+    approvalMode,
     requirePlanApproval: planApproval,
     maxRepairRounds,
     nodeTimeoutMinutes,
@@ -575,14 +645,19 @@ function parseReportBase(value: Record<string, unknown>): {
   baseBranch: string;
   scope: string;
   authority: BuildAuthority;
+  approvalMode: BuildApprovalMode;
   rounds: BuildRounds;
 } {
+  if (value.approvalMode === undefined) {
+    throw new Error("build report approvalMode is required");
+  }
   return {
     task: nonEmptyText(value.task, "build report task"),
     projectCwd: nonEmptyText(value.projectCwd, "build report projectCwd"),
     baseBranch: nonEmptyText(value.baseBranch, "build report baseBranch"),
     scope: nonEmptyText(value.scope, "build report scope"),
     authority: parseBuildAuthority(value.authority),
+    approvalMode: parseBuildApprovalMode(value.approvalMode),
     rounds: parseBuildRounds(value.rounds),
   };
 }
@@ -605,6 +680,7 @@ function parseReportEvidence(value: Record<string, unknown>): BuildEvidence {
 const UNFINISHED_REPORT_KEYS = [
   "schema",
   "status",
+  "approvalMode",
   "reason",
   "task",
   "projectCwd",
@@ -625,6 +701,9 @@ export function parseBuildAccepted(value: unknown): BuildAccepted {
     [
       "schema",
       "status",
+      "approvalMode",
+      "accepted",
+      "acceptedBy",
       "task",
       "projectCwd",
       "baseBranch",
@@ -647,10 +726,23 @@ export function parseBuildAccepted(value: unknown): BuildAccepted {
   if (report.status !== "accepted") {
     throw new Error("build accepted result status must be accepted");
   }
+  const base = parseReportBase(report);
+  if (base.approvalMode !== "human") {
+    throw new Error("build accepted result requires approvalMode human; use the unaccepted result");
+  }
+  if (report.accepted !== true) {
+    throw new Error("build accepted result requires accepted true");
+  }
+  if (report.acceptedBy !== "human") {
+    throw new Error("build accepted result requires acceptedBy human");
+  }
   return {
     schema: BUILD_REPORT_SCHEMA,
     status: "accepted",
-    ...parseReportBase(report),
+    ...base,
+    approvalMode: "human",
+    accepted: true,
+    acceptedBy: "human",
     plan: parseBuildPlan(report.plan),
     implementation: parseBuildImplementation(report.implementation),
     verification: parseBuildVerification(report.verification),
@@ -660,6 +752,81 @@ export function parseBuildAccepted(value: unknown): BuildAccepted {
       : { planDecision: parseBuildDecision(report.planDecision, "build plan decision") }),
     decision: parseBuildDecision(report.decision),
     commit: parseBuildCommit(report.commit),
+  };
+}
+
+/**
+ * The `approvalMode: "none"` terminal result. It carries the reviewing worker's
+ * report as evidence and never claims that a person accepted anything.
+ */
+export function parseBuildUnaccepted(value: unknown): BuildUnaccepted {
+  const report = record(value, "build unaccepted result");
+  exactKeys(
+    report,
+    [
+      "schema",
+      "status",
+      "approvalMode",
+      "accepted",
+      "acceptedBy",
+      "note",
+      "task",
+      "projectCwd",
+      "baseBranch",
+      "scope",
+      "authority",
+      "plan",
+      "implementation",
+      "verification",
+      "review",
+      "commit",
+      "rounds",
+    ],
+    "build unaccepted result",
+  );
+  if (report.schema !== BUILD_REPORT_SCHEMA) {
+    throw new Error(`build unaccepted result schema must be ${BUILD_REPORT_SCHEMA}`);
+  }
+  if (report.status !== "unaccepted") {
+    throw new Error("build unaccepted result status must be unaccepted");
+  }
+  const note = nonEmptyText(report.note, "build unaccepted result note");
+  if (!note.includes("independent")) {
+    throw new Error(
+      "build unaccepted result note must state that an independent reviewing agent approved the change and no person accepted it",
+    );
+  }
+  const base = parseReportBase(report);
+  if (base.approvalMode !== "none") {
+    throw new Error("build unaccepted result requires approvalMode none");
+  }
+  if (report.accepted !== false) {
+    throw new Error("build unaccepted result requires accepted false: no person accepted it");
+  }
+  if (report.acceptedBy !== null) {
+    throw new Error("build unaccepted result requires acceptedBy null: no person accepted it");
+  }
+  const review = parseBuildReview(report.review);
+  if (review.verdict !== "approve") {
+    throw new Error("build unaccepted result requires an approving review");
+  }
+  const commit = parseBuildCommit(report.commit);
+  if (commit.committed) {
+    throw new Error("build unaccepted result cannot claim a commit");
+  }
+  return {
+    schema: BUILD_REPORT_SCHEMA,
+    status: "unaccepted",
+    ...base,
+    approvalMode: "none",
+    accepted: false,
+    acceptedBy: null,
+    note,
+    plan: parseBuildPlan(report.plan),
+    implementation: parseBuildImplementation(report.implementation),
+    verification: parseBuildVerification(report.verification),
+    review,
+    commit,
   };
 }
 

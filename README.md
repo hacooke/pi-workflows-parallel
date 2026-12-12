@@ -45,7 +45,7 @@ The Pi package includes the extension and eight optional skills:
 - `autoplan` selects the best practical solution and writes an implementation plan.
 - `autodoc` records an existing plan in canonical documentation.
 - `autoimplement` implements an existing plan and verifies the result.
-- `build` starts the built-in build workflow: one Plan→Implement→Test→Review run with isolated co-agent workers, two verified-human gates, and a local-only commit option. V1 never pushes, opens a pull request, merges, releases, or deploys.
+- `build` starts the built-in build workflow: one Plan→Implement→Test→Review run with isolated co-agent workers, two verified-human gates by default, an explicit `approvalMode: "none"` unattended mode that skips human approval but not agent review, and a local-only commit option. V1 never pushes, opens a pull request, merges, releases, or deploys.
 - `sanity-check` reviews whether a contribution is necessary, and whether it is focused and well supported.
 - `workflow-author` scaffolds and fixes a `.workflow.ts` definition: it ships the authoring template with a typed input parser, a co-agent report contract, an explicit base branch, and one terminal path, plus a copy-ready test scaffold, and it validates the file before the single start call.
 
@@ -266,12 +266,16 @@ earlier `autodevise` name, and the old command and export are not retained.
 
 The built-in `build` workflow is the dogfooding path from a task to a reviewed
 change. A planner, an implementer, an independent tester, and a reviewer run as
-separate co-agent workers in one existing project directory. The run pauses for
-a person to approve the plan and again to accept the reviewed change. A failed
+separate co-agent workers in one existing project directory. By default the run
+pauses for a person to approve the plan and again to accept the reviewed change.
+An explicit `approvalMode: "none"` removes both human gates for unattended work;
+it finishes as an `unaccepted` candidate with `accepted: false` and
+`acceptedBy: null`, so nothing can mistake it for human-accepted work. A failed
 verification or a change request repairs the same working tree within a bounded
 number of rounds. V1 is local-only: it never creates a worktree or branch, and it
 never pushes, opens a pull request, merges, releases, or deploys. A local commit
-happens only when `authority.commit` is true and a person accepted the change.
+happens only when `authority.commit` is true and a person accepted the change;
+the unattended mode rejects commit authority.
 Separate concurrent builds need separate project directories. See
 [docs/WORKFLOWS.md](docs/WORKFLOWS.md#built-in-build) and the `build` skill.
 
