@@ -407,17 +407,18 @@ export function parseBuildInput(value: unknown): BuildInput {
     "build input",
   );
   const approvalMode = parseBuildApprovalMode(input.approvalMode);
-  if (approvalMode === "none" && input.requirePlanApproval === true) {
+  // Validate the field before it can be short-circuited by the mode, so a
+  // malformed value is rejected instead of silently coerced to false.
+  const requestedPlanApproval =
+    input.requirePlanApproval === undefined
+      ? undefined
+      : booleanValue(input.requirePlanApproval, "build requirePlanApproval");
+  if (approvalMode === "none" && requestedPlanApproval === true) {
     throw new Error(
       "build approvalMode none has no human plan gate; set requirePlanApproval to false or omit it. Use approvalMode human to keep the plan gate.",
     );
   }
-  const planApproval =
-    approvalMode === "none"
-      ? false
-      : input.requirePlanApproval === undefined
-        ? true
-        : booleanValue(input.requirePlanApproval, "build requirePlanApproval");
+  const planApproval = approvalMode === "none" ? false : (requestedPlanApproval ?? true);
   const maxRepairRounds =
     input.maxRepairRounds === undefined
       ? DEFAULT_MAX_REPAIR_ROUNDS

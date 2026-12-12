@@ -921,7 +921,9 @@ function blockedReport(context: WorkflowNodeContext): BuildBlocked {
       `build repair limit is ${repairs.limit}; ${counts} exhausted it.`,
       reason === "plan-blocked"
         ? "No implementation started from an unapproved plan, so nothing was committed."
-        : "Accepted work stayed in the working tree and was not committed.",
+        : humanGates(context)
+          ? "Accepted work stayed in the working tree and was not committed."
+          : "The reviewed changes stayed in the working tree and were not committed; no person accepted them.",
       ...(detail.length === 0
         ? ["The report that exhausted the bound named no specific failure."]
         : detail),

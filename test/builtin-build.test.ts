@@ -356,6 +356,13 @@ describe("build input", () => {
     expect(() => parseBuildInput({ ...base, approvalMode: "auto" })).toThrow(
       /approvalMode must be one of human, none/u,
     );
+    // A malformed field is rejected even when the mode would short-circuit it.
+    expect(() =>
+      parseBuildInput({ ...base, approvalMode: "none", requirePlanApproval: "yes" }),
+    ).toThrow(/must be a boolean/u);
+    expect(() =>
+      parseBuildInput({ ...base, approvalMode: "none", requirePlanApproval: 1 }),
+    ).toThrow(/must be a boolean/u);
   });
 
   it("keeps the human default and rejects contradictions in unattended mode", async () => {
@@ -1749,6 +1756,9 @@ describe("build unattended mode with a scripted co-agent transport", () => {
         reason: "review-blocked",
       });
       expect(run.state.finalOutput).not.toHaveProperty("acceptedBy");
+      // No person accepted anything, so the durable prose must not say so.
+      expect(output.blocker).toContain("no person accepted them");
+      expect(output.blocker).not.toContain("Accepted work stayed");
     } finally {
       store.close();
     }
