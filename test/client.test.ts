@@ -13,6 +13,7 @@ import {
   encodeProtocolLine,
   maxSocketPathBytes,
   parseClientMessage,
+  serverLogPath,
   type ClientRequest,
 } from "../src/client/protocol.js";
 import { serverLockPath, stopRecordedServer } from "../src/server/lock.js";
@@ -76,6 +77,38 @@ describe("WorkflowClient", () => {
       timers.mockRestore();
       await client.close();
     }
+  });
+
+  it("keeps the detached server stderr in the state directory", async () => {
+    const directory = await makeTempDir("client-server-log");
+    const databasePath = path.join(directory, "state.sqlite");
+    const serverEntryPath = path.join(directory, "logging-server.mjs");
+    await fs.writeFile(
+      serverEntryPath,
+      'import fs from "node:fs"; fs.writeSync(2, "server diagnostic line\\n"); process.exit(0);',
+    );
+    // One previous generation survives so a restart keeps the log that explains it.
+    const logPath = serverLogPath(databasePath);
+    await fs.mkdir(path.dirname(logPath), { recursive: true });
+    await fs.writeFile(logPath, "previous epoch\n".padEnd(1024 * 1024, "x"));
+    const client = new WorkflowClient({ databasePath, serverEntryPath });
+    const failure = await (
+      client as unknown as { startDetached: () => Promise<Error> }
+    ).startDetached();
+    expect(failure.message).toContain("Workflow server process exited before becoming ready");
+    expect(await fs.readFile(logPath, "utf8")).toBe("server diagnostic line\n");
+    expect(await fs.readFile(`${logPath}.1`, "utf8")).toContain("previous epoch");
+
+    // A log the client cannot open never blocks the server start.
+    const blockedParent = path.join(directory, "not-a-directory");
+    await fs.writeFile(blockedParent, "file");
+    const blocked = new WorkflowClient({
+      databasePath: path.join(blockedParent, "state.sqlite"),
+      serverEntryPath,
+    });
+    await expect(
+      (blocked as unknown as { startDetached: () => Promise<Error> }).startDetached(),
+    ).resolves.toBeInstanceOf(Error);
   });
 
   it("connects when another client wins the concurrent server startup race", async () => {
@@ -227,6 +260,35 @@ describe("WorkflowClient", () => {
       expect(available).toHaveBeenCalledOnce();
     } finally {
       await client.close();
+    }
+  });
+
+  it("rejects an oversized idempotency key locally and keeps the connection", async () => {
+    const databasePath = path.join(await makeTempDir("client-opaque-limit"), "state.sqlite");
+    const server = new WorkflowServer({ databasePath, claimPollMs: 10 });
+    await server.start();
+    const client = new WorkflowClient({ databasePath, clientId: "client-opaque-limit" });
+    try {
+      await client.connect();
+      const connectionId = client.connectionId;
+      // The server destroys the socket on a frame it cannot parse, and the retry
+      // kept the same oversized key, so one bad field used to cost the whole
+      // connection and surface as "Workflow server connection closed".
+      await expect(
+        client.requestDurable({
+          operation: "server.status",
+          idempotencyKey: "k".repeat(257),
+          payload: {},
+        }),
+      ).rejects.toThrow("idempotencyKey must be nonempty text of at most 256 bytes");
+      // The frame never left, so the connection still serves the next request.
+      await expect(client.request({ operation: "server.status" })).resolves.toMatchObject({
+        outcome: "accepted",
+      });
+      expect(client.connectionId).toBe(connectionId);
+    } finally {
+      await client.close();
+      await server.stop();
     }
   });
 

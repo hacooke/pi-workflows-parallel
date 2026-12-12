@@ -725,7 +725,11 @@ export class WorkflowServer {
       let frames: Buffer[];
       try {
         frames = decoder.push(chunk);
-      } catch {
+      } catch (error) {
+        // One unparseable frame must not close the connection silently: the
+        // client only sees its socket close, and the reason has to survive in
+        // the server log for an operator to read afterwards.
+        this.log(`closing ${connection.id} on an unreadable frame: ${errorMessage(error)}`);
         socket.destroy();
         return;
       }
@@ -750,7 +754,8 @@ export class WorkflowServer {
             await written.drained;
           }
           this.publishConnection(connection);
-        })().catch(() => {
+        })().catch((error: unknown) => {
+          this.log(`closing ${connection.id} after a rejected request: ${errorMessage(error)}`);
           socket.destroy();
         });
       }

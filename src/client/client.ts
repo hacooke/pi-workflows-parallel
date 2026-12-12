@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net, { type Socket } from "node:net";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isCoAgentAttemptList,
@@ -15,11 +16,14 @@ import { workflowStatePath } from "../state/database.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
 import {
   CLIENT_PROTOCOL_SCHEMA,
+  ClientProtocolError,
   NdjsonFrameDecoder,
+  assertClientRequestIds,
   assertSocketPathSupported,
   clientSocketPath,
   encodeProtocolLine,
   parseClientMessage,
+  serverLogPath,
   type ClientEvent,
   type ClientHello,
   type ClientOperation,
@@ -46,6 +50,8 @@ const MAX_START_SPAWN_ATTEMPTS = 3;
 /** After a spawned child exits, keep polling this long for a competing holder. */
 const SPAWN_EXIT_GRACE_MS = 250;
 const RESOLVER_TIMEOUT_MS = 30_000;
+/** One previous server log generation is kept, so the epoch before a restart survives. */
+const SERVER_LOG_ROTATE_BYTES = 1024 * 1024;
 const CLIENT_PACKAGE_VERSION = runtimePackageVersion();
 
 type PendingRequest = {
@@ -154,7 +160,11 @@ export class WorkflowClient {
       if (
         this.closed ||
         options.signal?.aborted === true ||
-        error instanceof WorkflowClientVersionError
+        error instanceof WorkflowClientVersionError ||
+        // A protocol rejection is local and deterministic: the frame never
+        // reached the server, and a fresh request ID cannot repair the field it
+        // names, so a retry would only repeat the same rejection.
+        error instanceof ClientProtocolError
       ) {
         throw error;
       }
@@ -650,6 +660,7 @@ export class WorkflowClient {
   private async send(request: ClientRequest, signal?: AbortSignal): Promise<ClientResponse> {
     const socket = this.socket;
     if (socket === null || socket.destroyed) throw new Error("Workflow server is unavailable");
+    assertClientRequestIds(request);
     if (signal?.aborted === true) throw abortReason(signal);
     if (this.pending.has(request.requestId)) {
       throw new Error(`Workflow request is already pending: ${request.requestId}`);
@@ -995,11 +1006,20 @@ export class WorkflowClient {
       this.serverEntryPath === undefined && !fs.existsSync(builtEntry)
         ? ["--import", createRequire(import.meta.url).resolve("tsx"), sourceEntry]
         : [entry];
-    const child = spawn(process.execPath, [...args, "--database", this.databasePath], {
-      detached: true,
-      stdio: ["ignore", "ignore", "ignore", "pipe"],
-      env: { ...process.env, ...this.env, PI_WORKFLOWS_STARTUP_FD: "3" },
-    });
+    // A detached server has no terminal, so its stderr has to reach a file the
+    // operator can read after a stop, crash, or takeover. Diagnostics that only
+    // existed on a discarded stream left an unexplained closed connection.
+    const logFd = openServerLog(this.databasePath);
+    let child: ChildProcess;
+    try {
+      child = spawn(process.execPath, [...args, "--database", this.databasePath], {
+        detached: true,
+        stdio: ["ignore", "ignore", logFd ?? "ignore", "pipe"],
+        env: { ...process.env, ...this.env, PI_WORKFLOWS_STARTUP_FD: "3" },
+      });
+    } finally {
+      if (logFd !== null) fs.closeSync(logFd);
+    }
     const startupDiagnostic = child.stdio[3];
     if (startupDiagnostic === null || startupDiagnostic === undefined) {
       child.unref();
@@ -1046,6 +1066,25 @@ function startupErrorDetail(chunks: Buffer[], truncated: boolean): string {
   return detail.length > 0 && truncated
     ? `${detail}\n[workflow server startup diagnostic truncated]`
     : detail;
+}
+
+/**
+ * Open the append-only detached server log, rotating one generation first so
+ * restarts keep the tail of the epoch that ended. The server has no terminal,
+ * so this file is the only place its diagnostics survive.
+ */
+function openServerLog(databasePath: string): number | null {
+  const logPath = serverLogPath(databasePath);
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size >= SERVER_LOG_ROTATE_BYTES) {
+      fs.renameSync(logPath, `${logPath}.1`);
+    }
+    return fs.openSync(logPath, "a");
+  } catch {
+    // A server that cannot be logged still has to start.
+    return null;
+  }
 }
 
 function requireSubscriptionId(value: JsonValue): string {

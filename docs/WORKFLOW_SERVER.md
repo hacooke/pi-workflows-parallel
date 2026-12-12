@@ -73,6 +73,8 @@ pi-workflows server run
 
 `run` stays attached for direct operation and tests. `start` starts the package process on demand and waits for a ready handshake. It does not install systemd, launchd, or another persistent service.
 
+A detached server writes its stderr to `server/server.log` beside its socket and lock file, because it has no terminal. The client opens that file, rotates one previous generation to `server/server.log.1` when the file reaches 1 MiB, and never fails a start because the log is unavailable. A connection the server closes, including one it closes on a frame it cannot parse, logs the reason there before it closes the socket, so the client's generic closed-connection error stays explainable afterwards.
+
 The server uses one global lock and one server epoch. Socket creation and the SQLite server claim must agree before the server accepts commands. A second live server refuses to start. After the old server lease expires, a new server increases the epoch before it handles work. Messages from an older epoch are rejected.
 
 The server stays alive while it has a connected client, an active runner, a scheduled wake, a pending managed resource, a pending external-channel decision, or other unsettled work. An idle server may exit after a documented idle period. A later client can start it again.

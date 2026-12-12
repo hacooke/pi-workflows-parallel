@@ -58,6 +58,8 @@ A request uses a stable request ID and idempotency key:
 
 The closed outcomes are `accepted`, `adopted`, `rejected`, `conflict`, `notFound`, `claimLost`, and `unavailable`.
 
+`requestId`, `clientId`, `idempotencyKey`, and `runId` are opaque text of at most 256 bytes. A client checks them before it writes a frame, so an identifier that breaks the limit is a local rejection that names the field and leaves the connection usable. The server applies the same limits to a frame it receives, and it logs the reason before it closes that one connection. A host-owned identifier, such as the Pi tool-call ID the extension derives a durable identity from, is hashed into the protocol field instead of being passed through unbounded.
+
 ## Run and session views
 
 The server produces `pi-workflows.run-view.v1` from one consistent database read. The view contains the bounded workflow state, graph, trace, session projection, page cursors, presentation revision, and one `display` object. A terminal display includes the stored failure reason, not only its machine error code. A reason above the shared 16 KiB inline-content threshold uses a small `reason` notice and a digest-bound `reasonContent` reference. This keeps the run list below the 1 MiB frame limit and keeps the complete diagnostic available.

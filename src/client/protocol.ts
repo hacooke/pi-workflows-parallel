@@ -147,6 +147,20 @@ export function encodeProtocolLine(message: ClientMessage): Buffer {
   return encoded;
 }
 
+/**
+ * Check the opaque identifiers one outbound request carries before a client
+ * writes it. The server applies the same limits and answers a frame that breaks
+ * them by destroying the socket, so one unchecked identifier turns a single bad
+ * request into a lost connection and a retry that loses it again. A local
+ * rejection names the field and keeps the connection usable.
+ */
+export function assertClientRequestIds(request: ClientRequest): void {
+  requireOpaqueId(request.requestId, "requestId");
+  requireOpaqueId(request.clientId, "clientId");
+  requireOpaqueId(request.idempotencyKey, "idempotencyKey");
+  if (request.runId !== undefined) requireOpaqueId(request.runId, "runId");
+}
+
 export function parseClientMessage(line: string | Buffer): ClientMessage {
   const value = parseProtocolValue(line);
   if (value.schema !== CLIENT_PROTOCOL_SCHEMA) {
@@ -211,6 +225,14 @@ export function clientSocketPath(databasePath: string): string {
   }
   const socketPath = path.join(stateDirectory, "server", "server.sock");
   return socketPath;
+}
+
+/**
+ * Where a detached server writes its stderr. A detached process has no terminal,
+ * so the file beside its lock and socket is the only place its log survives.
+ */
+export function serverLogPath(databasePath: string): string {
+  return path.join(path.dirname(path.resolve(databasePath)), "server", "server.log");
 }
 
 /**

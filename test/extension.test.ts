@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -1265,7 +1266,10 @@ describe("pi-workflows workflow server extension", () => {
       expect(
         afterRejection.interactionSubmission(
           afterRejection.listPendingInteractions("session-one")[0]?.requestId ?? "",
-          "submit-invalid",
+          // The extension derives every durable identity from one digest of the
+          // Pi tool-call ID, so a host-owned ID of any length stays inside the
+          // protocol's opaque-ID limit.
+          createHash("sha256").update("submit-invalid").digest("hex"),
         ),
       ).toMatchObject({
         outcome: "rejected",
@@ -1392,6 +1396,50 @@ describe("pi-workflows workflow server extension", () => {
       try {
         const runs = store.listWorkflowRuns();
         expect(runs).toHaveLength(1);
+        return runs[0]?.status === "done";
+      } finally {
+        store.close();
+      }
+    }, 30_000);
+    await fake.emit("session_shutdown");
+  }, 60_000);
+
+  it("starts a run from a tool call id longer than the protocol opaque-id limit", async () => {
+    const { cwd } = await setupProject();
+    const workflowPath = path.join(cwd, "compute-only.workflow.ts");
+    await fs.writeFile(
+      workflowPath,
+      `import { compute, defineWorkflow } from ${JSON.stringify(
+        path.resolve("src/workflows/index.ts"),
+      )};
+export default defineWorkflow({
+  name: "compute-only",
+  startAt: "one",
+  nodes: { one: compute({ run: () => "ok" }) },
+  edges: [],
+});\n`,
+    );
+    const fake = makePi({ cwd });
+    await fake.emit("session_start");
+    // Pi owns the workflow tool's call id, and a host or provider can return one
+    // longer than the 256-byte opaque id the client protocol accepts. Unbounded,
+    // the server destroyed the socket, so both durable attempts ended as
+    // "Workflow server connection closed" and no run was created.
+    const toolCallId = `call-${"a".repeat(400)}`;
+    const started = (await fake.runTool(toolCallId, {
+      action: "start",
+      workflow: workflowPath,
+      input: {},
+    })) as { content: Array<{ text?: string }> };
+    expect(started.content[0]?.text).toContain("Created workflow run compute-only");
+    await waitUntil(() => {
+      const store = new WorkflowRunQueueStore(workflowStatePath(), {
+        readOnly: true,
+        global: true,
+      });
+      try {
+        const runs = store.listWorkflowRuns();
+        expect(runs.map((run) => run.workflowName)).toEqual(["compute-only"]);
         return runs[0]?.status === "done";
       } finally {
         store.close();

@@ -1023,6 +1023,53 @@ describe("global workflow server", () => {
     expect(socket.destroyed).toBe(true);
   });
 
+  it("logs why it drops a connection whose frame breaks the protocol", async () => {
+    const databasePath = path.join(await makeTempDir("server-bad-frame"), "state.sqlite");
+    const logs: string[] = [];
+    const server = new WorkflowServer({
+      databasePath,
+      claimPollMs: 10,
+      onLog: (message) => logs.push(message),
+    });
+    await server.start();
+    try {
+      const socket = net.createConnection(server.endpoint);
+      await once(socket, "connect");
+      socket.resume();
+      const closed = once(socket, "close");
+      // The server answers a frame it cannot parse by destroying the socket, and
+      // the client only sees its connection close. The reason has to be readable.
+      socket.write(
+        encodeProtocolLine({
+          schema: CLIENT_PROTOCOL_SCHEMA,
+          type: "request",
+          requestId: "oversized-idempotency-key",
+          clientId: "server-bad-frame",
+          operation: "server.status",
+          idempotencyKey: "k".repeat(257),
+          payload: {},
+        }),
+      );
+      await closed;
+      expect(logs.join("\n")).toContain(
+        "idempotencyKey must be nonempty text of at most 256 bytes",
+      );
+      expect(logs.join("\n")).toContain("after a rejected request");
+
+      // A frame that never ends inside the 1 MiB limit fails in the decoder, and
+      // that reason has to be readable too.
+      const oversized = net.createConnection(server.endpoint);
+      await once(oversized, "connect");
+      oversized.resume();
+      const oversizedClosed = once(oversized, "close");
+      oversized.write(Buffer.alloc(MAX_PROTOCOL_MESSAGE_BYTES + 1, 0x20));
+      await oversizedClosed;
+      expect(logs.join("\n")).toContain("on an unreadable frame");
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("contains accepted-client socket errors", async () => {
     const databasePath = path.join(await makeTempDir("server-client-error"), "state.sqlite");
     const logs: string[] = [];

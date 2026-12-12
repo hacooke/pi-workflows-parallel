@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_WORKFLOW_METADATA } from "../builtins/metadata.js";
@@ -558,8 +558,9 @@ export default function piWorkflows(pi: ExtensionAPI): void {
       "Recovery may correct or restart within existing user permission. Explicit cancellation stops automatic continuation. Never repeat uncertain side effects or bypass the recovery limit.",
     ].join(" "),
     parameters: WorkflowToolParameters,
-    async execute(toolCallId, rawParams, signal, _onUpdate, ctx) {
+    async execute(rawToolCallId, rawParams, signal, _onUpdate, ctx) {
       return await runToolInOrder(async () => {
+        const toolCallId = durableToolCallKey(rawToolCallId);
         const params = parseWorkflowToolInput(rawParams);
         if (params.action === "update" || params.action === "submit") {
           let response: ClientResponse;
@@ -1563,6 +1564,19 @@ function restartReceipt(value: JsonValue | undefined): {
     parentRunId: value.parentRunId,
     restartNumber: value.restartNumber as number,
   };
+}
+
+/**
+ * Pi owns the workflow tool's call identifier, and a host or provider can return
+ * one longer than the 256-byte opaque identifier the client protocol accepts.
+ * Passing it through unbounded made the server destroy the socket, so the
+ * start failed with a generic closed-connection error and no run was created.
+ * One digest derives every durable identity from that identifier, which keeps a
+ * retried tool call on the same idempotency key and every derived request ID
+ * inside the protocol limit.
+ */
+function durableToolCallKey(toolCallId: string): string {
+  return createHash("sha256").update(toolCallId).digest("hex");
 }
 
 async function requestAccepted(
