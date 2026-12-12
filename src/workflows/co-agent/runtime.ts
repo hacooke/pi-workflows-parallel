@@ -42,6 +42,12 @@ import {
   reconcileCoAgentAttempt,
   type CoAgentRecoveryStore,
 } from "./recovery.js";
+import {
+  CO_AGENT_REPORT_SCHEMA_ENV,
+  coAgentReportDataIssues,
+  coAgentReportSchemaEnvValue,
+  type CoAgentReportSchemaDocument,
+} from "./report-schema.js";
 
 /**
  * Co-agent node runtime: recovery, spawn, wait, report, reminder, cleanup.
@@ -329,7 +335,7 @@ export async function runCoAgentNode(
           // Validate before the terminal commit and ack. A rejected report is
           // never stored as accepted; the orchestrator acks it and the node
           // fails.
-          prepareTerminal: (data) => validatedData(node, data, context),
+          prepareTerminal: (data) => validatedData(node, data, context, nodeId),
           settledReason: () => durableSettledReason(store, runId, nodeId, boundAttemptId),
         }),
       );
@@ -337,26 +343,30 @@ export async function runCoAgentNode(
 
     // An accepted report from a previous run of this exact attempt is the
     // answer: reuse it instead of waiting for a worker that already reported.
-    const accepted =
-      storedReport === undefined
-        ? await awaitTerminalReport({
-            client,
-            orchestrator,
-            // A worker exists whenever there is no stored report to replay.
-            worker: worker as CoAgentWorker,
-            node,
-            nodeId,
-            runId,
-            attemptId,
-            boundAttemptId,
-            initialReminders,
-            store,
-            signal,
-            waitSliceMs,
-            publishUpdate,
-            ...(drainOnly === undefined ? {} : { drainOnly }),
-          })
-        : acceptedFromRecord(storedReport, worker);
+    const replaying = storedReport !== undefined;
+    const accepted = replaying
+      ? acceptedFromRecord(storedReport as CoAgentReportRecord, worker)
+      : await awaitTerminalReport({
+          client,
+          orchestrator,
+          // A worker exists whenever there is no stored report to replay.
+          worker: worker as CoAgentWorker,
+          node,
+          nodeId,
+          runId,
+          attemptId,
+          boundAttemptId,
+          initialReminders,
+          store,
+          signal,
+          waitSliceMs,
+          publishUpdate,
+          ...(drainOnly === undefined ? {} : { drainOnly }),
+        });
+    // The replay path has no bridge in front of it: an accepted row written
+    // before the contract changed, or by a runner that never enforced it, still
+    // has to satisfy the node's schema before it becomes this node's output.
+    if (replaying) assertReplayReportData(node, accepted, nodeId);
     storedReport = undefined;
     const result = nodeResult({
       accepted,
@@ -405,7 +415,7 @@ type LaunchOptions = {
 /** Record the launch intent, spawn one worker, and record its identity. */
 async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   const { node, context, client, store, runId, nodeId, attemptId, signal } = init;
-  const prompt = await node.prompt(context);
+  const prompt = coAgentReportContractPrompt(await node.prompt(context), node);
   if (signal.aborted) throw abortError(signal);
 
   const name = coAgentSpawnName({ runId, nodeId, attemptId });
@@ -524,6 +534,73 @@ export function coAgentReportReminderBudget(node: CoAgentNodeDefinition): number
   if ((node.onMissingReport ?? "remind") === "fail") return 0;
   const configured = node.maxReportReminders ?? DEFAULT_CO_AGENT_REPORT_REMINDERS;
   return Math.min(Math.max(configured, 0), MAX_CO_AGENT_REPORT_REMINDERS);
+}
+
+/**
+ * Child environment entry that carries the report contract into the worker.
+ *
+ * One bounded JSON value in the spawn environment, not a temp file and not a
+ * second channel: the bridge reads the schema from its own process. The value is
+ * re-bounded here so a hand-built definition that skipped `coAgent()` validation
+ * still cannot push an oversized contract into a process environment.
+ */
+export function coAgentReportSchemaEnv(node: CoAgentNodeDefinition): Record<string, string> {
+  if (node.reportSchema === undefined) return {};
+  return {
+    [CO_AGENT_REPORT_SCHEMA_ENV]: coAgentReportSchemaEnvValue(node.reportSchema),
+  };
+}
+
+/**
+ * Worker prompt with the serialisable report contract appended.
+ *
+ * The prompt is guidance: it tells the model the exact shape and gives one valid
+ * example, so a correct first attempt is likely. Enforcement is the
+ * `workflow_status` tool, which rejects data that breaks the same schema.
+ */
+export function coAgentReportContractPrompt(prompt: string, node: CoAgentNodeDefinition): string {
+  const schema: CoAgentReportSchemaDocument | undefined = node.reportSchema;
+  if (schema === undefined) return prompt;
+  const example = node.reportExample;
+  return [
+    prompt,
+    "",
+    "## Report data contract",
+    "",
+    "The `data` field of your final `workflow_status` report must match this JSON Schema:",
+    "",
+    "```json",
+    coAgentReportSchemaEnvValue(schema),
+    "```",
+    "",
+    ...(example === undefined
+      ? []
+      : ["One valid example of `data`:", "", "```json", canonicalJson(example), "```", ""]),
+    "The `workflow_status` tool validates `data` against this schema before it sends the report. Invalid data is rejected with the exact invalid paths and the expected constraint, and you can retry with corrected data. Finishing without a valid terminal report leaves the workflow waiting.",
+  ].join("\n");
+}
+
+/**
+ * Engine-side check of report data against the node's report schema.
+ *
+ * This is the defence in depth: it runs before `node.validate` and therefore
+ * before the terminal commit, so a bridge that is bypassed, missing its
+ * environment, or older than the node contract cannot commit data the node
+ * declared invalid. Every failing path is named, exactly as the child tool does.
+ */
+function assertReportSchemaData(
+  node: CoAgentNodeDefinition,
+  data: unknown,
+  nodeId: string,
+  detail?: string,
+): void {
+  if (node.reportSchema === undefined) return;
+  const issues = coAgentReportDataIssues(node.reportSchema, data);
+  if (issues.length === 0) return;
+  const suffix = detail === undefined ? "" : ` ${detail}`;
+  throw new Error(
+    `Co-agent node ${nodeId} report data does not match reportSchema${suffix}: ${issues.join("; ")}`,
+  );
 }
 
 /**
@@ -849,6 +926,24 @@ function acceptedFromRecord(
   };
 }
 
+/**
+ * Re-check a replayed accepted report against the node's report schema.
+ *
+ * A node with `validate` is skipped on purpose: `validate` may transform the
+ * value (wrap it, normalise it), the stored row holds its output, and the raw
+ * payload was schema-checked before `validate` ran when the report was
+ * committed. With no transformer the stored data *is* the raw data, so it must
+ * satisfy the schema on every replay as well.
+ */
+function assertReplayReportData(
+  node: CoAgentNodeDefinition,
+  accepted: CoAgentAcceptedReport,
+  nodeId: string,
+): void {
+  if (node.validate !== undefined) return;
+  assertReportSchemaData(node, accepted.record.data, nodeId, "(replayed accepted report)");
+}
+
 /** Record and deliver one bounded missing-report reminder. */
 async function remind(
   options: AwaitReportOptions,
@@ -923,12 +1018,19 @@ function nodeResult(options: {
  * Run the node's validator over the report data and prove the result is plain
  * JSON before it becomes durable output. A validator that returns `undefined`
  * leaves `data` out of the node output.
+ *
+ * The node's `reportSchema` is checked first, on the raw worker payload: the
+ * child tool already rejected invalid data, and this is the engine refusing it
+ * again if that tool was bypassed or absent. `validate` runs only on data that
+ * already satisfies the schema, so the two contracts cannot disagree.
  */
 async function validatedData(
   node: CoAgentNodeDefinition,
   data: JsonValue | undefined,
   context: WorkflowNodeContext,
+  nodeId: string,
 ): Promise<JsonValue | undefined> {
+  assertReportSchemaData(node, data, nodeId);
   if (node.validate === undefined) return data;
   const validated = await node.validate(data, context);
   if (validated === undefined) return undefined;
@@ -996,6 +1098,9 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     env: {
       PI_CO_AGENT_STATE_DIR: stateRoot,
       PI_CO_AGENT_BACKEND: backend,
+      // Absent when the node declares no report schema: a child then behaves
+      // exactly as it did before the contract existed.
+      ...coAgentReportSchemaEnv(node),
     },
     ...(node.model === undefined ? {} : { model: node.model }),
     ...(node.thinking === undefined ? {} : { thinking: node.thinking }),

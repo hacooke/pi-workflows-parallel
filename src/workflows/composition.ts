@@ -512,6 +512,12 @@ function wrapNode(
                 node.validate?.(data, project(context)),
             }
           : {}),
+        ...(node.reportSchema === undefined
+          ? {}
+          : { reportSchema: structuredClone(node.reportSchema) }),
+        ...(node.reportExample === undefined
+          ? {}
+          : { reportExample: structuredClone(node.reportExample) }),
         ...(node.onMissingReport === undefined ? {} : { onMissingReport: node.onMissingReport }),
         ...(node.maxReportReminders === undefined
           ? {}

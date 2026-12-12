@@ -6010,6 +6010,15 @@ function snapshotNode(
     if (node.maxReportReminders !== undefined) {
       common.maxReportReminders = node.maxReportReminders;
     }
+    // The report contract is copied, never aliased: the snapshot is durable and
+    // the authored definition stays mutable. Both values were validated as
+    // plain JSON at definition time.
+    if (node.reportSchema !== undefined) {
+      common.reportSchema = structuredClone(node.reportSchema);
+    }
+    if (node.reportExample !== undefined) {
+      common.reportExample = structuredClone(node.reportExample);
+    }
   }
   if (node.nodeType === "checkpoint" && node.summary !== undefined) common.summary = node.summary;
   if (node.nodeType === "checkpoint" && node.humanDecision !== undefined) {

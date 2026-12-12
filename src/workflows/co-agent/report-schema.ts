@@ -1,0 +1,600 @@
+/**
+ * Serialisable report contract for a co-agent node: one small JSON Schema
+ * subset, one validator, shared by the child bridge and the engine.
+ *
+ * The child bridge (`src/extension/co-agent-bridge.ts`) and the node runtime
+ * both need to answer the same question — does this report `data` satisfy the
+ * node's `reportSchema` — so the answer must come from one pure module. It
+ * imports nothing from Pi, TypeBox, or the transport: a managed install loads
+ * this file inside a worker child where only this package's own source exists.
+ *
+ * Two entry points, deliberately separate:
+ *
+ * - {@link coAgentReportSchemaIssues} validates the *schema document* at
+ *   definition time, so an unsupported keyword or a typo fails `coAgent()`
+ *   instead of silently accepting every report.
+ * - {@link coAgentReportDataIssues} validates *report data* against an already
+ *   accepted schema, and names every failing path with its constraint.
+ *
+ * Supported subset (everything else is rejected at definition time):
+ * `type`, `properties`, `required`, `additionalProperties: false`, `enum`,
+ * `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`,
+ * `maximum`, `pattern`, plus the `title`/`description` annotations. Each schema
+ * node declares exactly one `type`; keywords that do not apply to that type are
+ * rejected instead of ignored.
+ */
+
+import { canonicalJson, type JsonValue } from "../../state/json.js";
+
+/**
+ * Environment variable that carries the node's serialised `reportSchema` into
+ * the worker process. One bounded JSON value, no temp file and no second
+ * channel: the child bridge reads it from its own environment.
+ */
+export const CO_AGENT_REPORT_SCHEMA_ENV = "PI_WORKFLOWS_CO_AGENT_REPORT_SCHEMA";
+
+/**
+ * Maximum canonical-JSON size of a node `reportSchema`, and therefore the
+ * maximum size of the child environment value that carries it. A contract
+ * larger than this is a generated schema, not a report shape a model can
+ * satisfy reliably; it is rejected at definition time.
+ */
+export const CO_AGENT_REPORT_SCHEMA_MAX_BYTES = 16 * 1024;
+
+/** Every JSON type the subset can express. */
+export const CO_AGENT_REPORT_SCHEMA_TYPES = [
+  "object",
+  "array",
+  "string",
+  "number",
+  "integer",
+  "boolean",
+  "null",
+] as const;
+
+export type CoAgentReportSchemaType = (typeof CO_AGENT_REPORT_SCHEMA_TYPES)[number];
+
+/**
+ * One validated schema node. Only the supported keywords exist on this type, so
+ * the data walker cannot drift from the definition validator.
+ */
+export type CoAgentReportSchemaNode = {
+  type: CoAgentReportSchemaType;
+  title?: string;
+  description?: string;
+  properties?: Record<string, CoAgentReportSchemaNode>;
+  required?: string[];
+  additionalProperties?: false;
+  enum?: JsonValue[];
+  items?: CoAgentReportSchemaNode;
+  minItems?: number;
+  maxItems?: number;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maximum?: number;
+  pattern?: string;
+};
+
+/**
+ * Public field type of `CoAgentNodeDefinition.reportSchema`.
+ *
+ * Typed as `object`, not as {@link CoAgentReportSchemaNode}: a TypeBox
+ * `Type.Object({...})` value must be assignable without a cast, and TypeBox's
+ * `TSchema` carries no index signature. `coAgent()` validates the document at
+ * definition time, so nothing unsupported reaches the runtime.
+ */
+export type CoAgentReportSchemaDocument = object;
+
+const SCHEMA_TYPES: ReadonlySet<string> = new Set(CO_AGENT_REPORT_SCHEMA_TYPES);
+
+const ANNOTATION_KEYWORDS = ["title", "description"] as const;
+
+/** Keywords each type accepts. A keyword outside its type is a real mistake. */
+const KEYWORDS_BY_TYPE: Readonly<Record<CoAgentReportSchemaType, readonly string[]>> = {
+  object: ["properties", "required", "additionalProperties", "enum"],
+  array: ["items", "minItems", "maxItems", "enum"],
+  string: ["minLength", "maxLength", "pattern", "enum"],
+  number: ["minimum", "maximum", "enum"],
+  integer: ["minimum", "maximum", "enum"],
+  boolean: ["enum"],
+  null: ["enum"],
+};
+
+const ALL_KEYWORDS: ReadonlySet<string> = new Set([
+  "type",
+  ...ANNOTATION_KEYWORDS,
+  ...Object.values(KEYWORDS_BY_TYPE).flat(),
+]);
+
+/**
+ * Validate a schema document and return every problem it has, or an empty list
+ * when it is a supported subset document within the size bound. The caller adds
+ * the node and field context; this module only names keyword paths.
+ */
+export function coAgentReportSchemaIssues(schema: unknown): string[] {
+  if (!isPlainJsonObject(schema)) {
+    return ["must be a plain JSON Schema object"];
+  }
+  const issues: string[] = [];
+  schemaNodeIssues(schema, "reportSchema", issues);
+  for (const issue of jsonSizeIssues(schema, "reportSchema")) issues.push(issue);
+  return issues;
+}
+
+/**
+ * Serialise the schema for the child environment, refusing a document that
+ * would exceed the bound. `coAgent()` already rejected it, so this is the
+ * runtime's last guard before a value reaches a process environment.
+ */
+export function coAgentReportSchemaEnvValue(schema: CoAgentReportSchemaDocument): string {
+  const text = canonicalJson(schema);
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > CO_AGENT_REPORT_SCHEMA_MAX_BYTES) {
+    throw new Error(
+      `Co-agent reportSchema is ${bytes} bytes; the limit is ${CO_AGENT_REPORT_SCHEMA_MAX_BYTES}`,
+    );
+  }
+  return text;
+}
+
+/** Outcome of reading the child environment's serialised report schema. */
+export type CoAgentReportSchemaEnvResult =
+  | { ok: true; schema: CoAgentReportSchemaNode | undefined }
+  | { ok: false; error: string };
+
+/**
+ * Read the schema the runner serialised into the child environment.
+ *
+ * An absent variable means the node declared no `reportSchema`, and the bridge
+ * keeps its pre-existing behaviour. A present but unusable value is an error
+ * rather than a silent pass: the worker would otherwise believe its data was
+ * checked when the runner will reject it later.
+ */
+export function readCoAgentReportSchemaEnv(
+  value: string | undefined,
+): CoAgentReportSchemaEnvResult {
+  if (value === undefined) return { ok: true, schema: undefined };
+  const bytes = Buffer.byteLength(value, "utf8");
+  if (bytes > CO_AGENT_REPORT_SCHEMA_MAX_BYTES) {
+    return {
+      ok: false,
+      error: `${CO_AGENT_REPORT_SCHEMA_ENV} is ${bytes} bytes; the limit is ${CO_AGENT_REPORT_SCHEMA_MAX_BYTES}`,
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value) as unknown;
+  } catch (error) {
+    return {
+      ok: false,
+      error: `${CO_AGENT_REPORT_SCHEMA_ENV} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  const issues = coAgentReportSchemaIssues(parsed);
+  if (issues.length > 0) {
+    return {
+      ok: false,
+      error: `${CO_AGENT_REPORT_SCHEMA_ENV} is not a supported schema: ${issues.join("; ")}`,
+    };
+  }
+  return { ok: true, schema: parsed as CoAgentReportSchemaNode };
+}
+
+/**
+ * Validate report data against an accepted schema document.
+ *
+ * Returns one entry per violation, each naming the data path and the constraint
+ * it broke, so the child bridge can hand the model a list it can act on and the
+ * engine can fail the node with the same detail. Every path is reported: a
+ * model that fixes one field at a time would otherwise need one rejected report
+ * per mistake.
+ */
+export function coAgentReportDataIssues(schema: unknown, data: unknown): string[] {
+  if (!isPlainJsonObject(schema)) return ["reportSchema is not a JSON Schema object"];
+  const issues: string[] = [];
+  dataIssues(schema as CoAgentReportSchemaNode, data, "data", issues);
+  return issues;
+}
+
+/**
+ * Model-facing tool error for rejected data: the paths, the constraints, and
+ * the fact that retrying is allowed. The bridge returns this before it touches
+ * the transport, so nothing invalid is ever acked or committed.
+ */
+export function coAgentReportDataError(issues: readonly string[]): string {
+  const lines = issues.map((issue) => `- ${issue}`).join("\n");
+  return [
+    "workflow_status data does not match this step's reportSchema. Nothing was reported.",
+    "Fix every path below, then call workflow_status again:",
+    lines,
+  ].join("\n");
+}
+
+function schemaNodeIssues(value: unknown, path: string, issues: string[]): void {
+  if (!isPlainJsonObject(value)) {
+    issues.push(`${path} must be a JSON Schema object`);
+    return;
+  }
+  const node = value;
+  const type = node.type;
+  if (typeof type !== "string" || !SCHEMA_TYPES.has(type)) {
+    issues.push(
+      `${path}.type must be one of ${CO_AGENT_REPORT_SCHEMA_TYPES.join(", ")}${
+        type === undefined ? "" : ` (got ${describeJson(type)})`
+      }`,
+    );
+    return;
+  }
+  const schemaType = type as CoAgentReportSchemaType;
+  const allowed = new Set<string>([...KEYWORDS_BY_TYPE[schemaType], ...ANNOTATION_KEYWORDS]);
+  for (const key of Object.keys(node)) {
+    if (key === "type") continue;
+    if (!ALL_KEYWORDS.has(key)) {
+      issues.push(`${path}.${key} is an unsupported keyword`);
+      continue;
+    }
+    if (!allowed.has(key)) {
+      issues.push(`${path}.${key} is not supported for type ${schemaType}`);
+    }
+  }
+  for (const annotation of ANNOTATION_KEYWORDS) {
+    const text = node[annotation];
+    if (text !== undefined && typeof text !== "string") {
+      issues.push(`${path}.${annotation} must be a string`);
+    }
+  }
+  assertEnumIssues(node.enum, path, issues);
+  switch (schemaType) {
+    case "object":
+      objectNodeIssues(node, path, issues);
+      break;
+    case "array":
+      arrayNodeIssues(node, path, issues);
+      break;
+    case "string":
+      stringNodeIssues(node, path, issues);
+      break;
+    case "number":
+    case "integer":
+      numberNodeIssues(node, path, issues);
+      break;
+    case "boolean":
+    case "null":
+      break;
+  }
+}
+
+function objectNodeIssues(node: Record<string, unknown>, path: string, issues: string[]): void {
+  const properties = node.properties;
+  const declared = new Set<string>();
+  if (properties !== undefined) {
+    if (!isPlainJsonObject(properties)) {
+      issues.push(`${path}.properties must be an object of property schemas`);
+    } else {
+      for (const [key, child] of Object.entries(properties)) {
+        if (key.trim().length === 0) {
+          issues.push(`${path}.properties has an empty property name`);
+          continue;
+        }
+        declared.add(key);
+        schemaNodeIssues(child, `${path}.properties.${quotePathKey(key)}`, issues);
+      }
+    }
+  }
+  const required = node.required;
+  if (required !== undefined) {
+    if (!Array.isArray(required)) {
+      issues.push(`${path}.required must be an array of property names`);
+    } else {
+      const seen = new Set<string>();
+      for (const name of required) {
+        if (typeof name !== "string" || name.trim().length === 0) {
+          issues.push(`${path}.required must list non-empty property names`);
+          continue;
+        }
+        if (seen.has(name)) {
+          issues.push(`${path}.required lists ${describeJson(name)} more than once`);
+          continue;
+        }
+        seen.add(name);
+        if (!declared.has(name)) {
+          issues.push(
+            `${path}.required lists ${describeJson(name)}, which ${path}.properties does not declare`,
+          );
+        }
+      }
+    }
+  }
+  const additional = node.additionalProperties;
+  if (additional !== undefined && additional !== false) {
+    issues.push(`${path}.additionalProperties must be false; omit it to allow extra properties`);
+  }
+}
+
+function arrayNodeIssues(node: Record<string, unknown>, path: string, issues: string[]): void {
+  if (node.items !== undefined) {
+    schemaNodeIssues(node.items, `${path}.items`, issues);
+  }
+  countBoundIssues(node, path, "minItems", "maxItems", issues);
+}
+
+function stringNodeIssues(node: Record<string, unknown>, path: string, issues: string[]): void {
+  countBoundIssues(node, path, "minLength", "maxLength", issues);
+  const pattern = node.pattern;
+  if (pattern !== undefined) {
+    if (typeof pattern !== "string") {
+      issues.push(`${path}.pattern must be a string regular expression`);
+    } else {
+      try {
+        new RegExp(pattern);
+      } catch (error) {
+        issues.push(
+          `${path}.pattern is not a valid regular expression: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
+}
+
+function numberNodeIssues(node: Record<string, unknown>, path: string, issues: string[]): void {
+  const minimum = numberBoundIssues(node.minimum, `${path}.minimum`, issues);
+  const maximum = numberBoundIssues(node.maximum, `${path}.maximum`, issues);
+  if (minimum !== undefined && maximum !== undefined && minimum > maximum) {
+    issues.push(`${path}.minimum must not be greater than ${path}.maximum`);
+  }
+}
+
+function countBoundIssues(
+  node: Record<string, unknown>,
+  path: string,
+  minKeyword: string,
+  maxKeyword: string,
+  issues: string[],
+): void {
+  const min = countBoundIssuesFor(node[minKeyword], `${path}.${minKeyword}`, issues);
+  const max = countBoundIssuesFor(node[maxKeyword], `${path}.${maxKeyword}`, issues);
+  if (min !== undefined && max !== undefined && min > max) {
+    issues.push(`${path}.${minKeyword} must not be greater than ${path}.${maxKeyword}`);
+  }
+}
+
+function countBoundIssuesFor(value: unknown, at: string, issues: string[]): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    issues.push(`${at} must be a non-negative integer`);
+    return undefined;
+  }
+  return value;
+}
+
+function numberBoundIssues(value: unknown, at: string, issues: string[]): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    issues.push(`${at} must be a finite number`);
+    return undefined;
+  }
+  return value;
+}
+
+function assertEnumIssues(value: unknown, path: string, issues: string[]): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value)) {
+    issues.push(`${path}.enum must be a non-empty array of JSON values`);
+    return;
+  }
+  if (value.length === 0) {
+    issues.push(`${path}.enum must not be empty`);
+    return;
+  }
+  const seen = new Set<string>();
+  for (const [index, entry] of value.entries()) {
+    let key: string;
+    try {
+      key = canonicalJson(entry);
+    } catch {
+      issues.push(`${path}.enum[${index}] must be a plain JSON value`);
+      continue;
+    }
+    if (seen.has(key)) {
+      issues.push(`${path}.enum lists ${key} more than once`);
+      continue;
+    }
+    seen.add(key);
+  }
+}
+
+/** Size issues for the whole document: the schema is a bounded contract. */
+function jsonSizeIssues(schema: unknown, path: string): string[] {
+  let text: string;
+  try {
+    text = canonicalJson(schema);
+  } catch (error) {
+    return [
+      `${path} must be plain JSON: ${error instanceof Error ? error.message : String(error)}`,
+    ];
+  }
+  const bytes = Buffer.byteLength(text, "utf8");
+  return bytes > CO_AGENT_REPORT_SCHEMA_MAX_BYTES
+    ? [`${path} is ${bytes} bytes; the limit is ${CO_AGENT_REPORT_SCHEMA_MAX_BYTES}`]
+    : [];
+}
+
+/** Walk one data value against one validated schema node. */
+function dataIssues(
+  schema: CoAgentReportSchemaNode,
+  value: unknown,
+  path: string,
+  issues: string[],
+): void {
+  if (!matchesType(schema.type, value)) {
+    issues.push(`${path}: expected ${schema.type}, got ${jsonTypeOf(value)}`);
+    return;
+  }
+  if (schema.enum !== undefined && !enumMatches(schema.enum, value)) {
+    issues.push(
+      `${path}: expected one of ${schema.enum.map((entry) => describeJson(entry)).join(", ")}`,
+    );
+  }
+  switch (schema.type) {
+    case "object":
+      objectDataIssues(schema, value as Record<string, unknown>, path, issues);
+      break;
+    case "array":
+      arrayDataIssues(schema, value as unknown[], path, issues);
+      break;
+    case "string":
+      stringDataIssues(schema, value as string, path, issues);
+      break;
+    case "number":
+    case "integer":
+      numberDataIssues(schema, value as number, path, issues);
+      break;
+    case "boolean":
+    case "null":
+      break;
+  }
+}
+
+function objectDataIssues(
+  schema: CoAgentReportSchemaNode,
+  value: Record<string, unknown>,
+  path: string,
+  issues: string[],
+): void {
+  const properties = schema.properties ?? {};
+  for (const name of schema.required ?? []) {
+    if (!(name in value)) {
+      issues.push(`${propertyPath(path, name)}: required property is missing`);
+    }
+  }
+  for (const [name, child] of Object.entries(properties)) {
+    if (!(name in value)) continue;
+    dataIssues(child, value[name], propertyPath(path, name), issues);
+  }
+  if (schema.additionalProperties === false) {
+    for (const name of Object.keys(value)) {
+      if (name in properties) continue;
+      issues.push(
+        `${propertyPath(path, name)}: property is not allowed (additionalProperties is false)`,
+      );
+    }
+  }
+}
+
+function arrayDataIssues(
+  schema: CoAgentReportSchemaNode,
+  value: unknown[],
+  path: string,
+  issues: string[],
+): void {
+  if (schema.minItems !== undefined && value.length < schema.minItems) {
+    issues.push(`${path}: must have at least ${schema.minItems} item(s), got ${value.length}`);
+  }
+  if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+    issues.push(`${path}: must have at most ${schema.maxItems} item(s), got ${value.length}`);
+  }
+  if (schema.items === undefined) return;
+  for (const [index, entry] of value.entries()) {
+    dataIssues(schema.items, entry, `${path}[${index}]`, issues);
+  }
+}
+
+function stringDataIssues(
+  schema: CoAgentReportSchemaNode,
+  value: string,
+  path: string,
+  issues: string[],
+): void {
+  const length = [...value].length;
+  if (schema.minLength !== undefined && length < schema.minLength) {
+    issues.push(`${path}: must be at least ${schema.minLength} character(s), got ${length}`);
+  }
+  if (schema.maxLength !== undefined && length > schema.maxLength) {
+    issues.push(`${path}: must be at most ${schema.maxLength} character(s), got ${length}`);
+  }
+  if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) {
+    issues.push(`${path}: must match pattern ${schema.pattern}`);
+  }
+}
+
+function numberDataIssues(
+  schema: CoAgentReportSchemaNode,
+  value: number,
+  path: string,
+  issues: string[],
+): void {
+  if (schema.minimum !== undefined && value < schema.minimum) {
+    issues.push(`${path}: must be >= ${schema.minimum}, got ${value}`);
+  }
+  if (schema.maximum !== undefined && value > schema.maximum) {
+    issues.push(`${path}: must be <= ${schema.maximum}, got ${value}`);
+  }
+}
+
+function matchesType(type: CoAgentReportSchemaType, value: unknown): boolean {
+  switch (type) {
+    case "object":
+      return isPlainJsonObject(value);
+    case "array":
+      return Array.isArray(value);
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "null":
+      return value === null;
+  }
+}
+
+function enumMatches(entries: readonly JsonValue[], value: unknown): boolean {
+  let key: string;
+  try {
+    key = canonicalJson(value);
+  } catch {
+    return false;
+  }
+  return entries.some((entry) => canonicalJson(entry) === key);
+}
+
+/** JSON type name used in data errors, with `integer` kept distinct. */
+function jsonTypeOf(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "number") return Number.isInteger(value) ? "integer" : "number";
+  if (typeof value === "object") return "object";
+  return typeof value;
+}
+
+function propertyPath(path: string, key: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)
+    ? `${path}.${key}`
+    : `${path}[${JSON.stringify(key)}]`;
+}
+
+/** Definition-time path form: dotted keywords, bracket-quoted odd property names. */
+function quotePathKey(key: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
+}
+
+function describeJson(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (value === null || typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  try {
+    return canonicalJson(value);
+  } catch {
+    return Array.isArray(value) ? "an array" : typeof value;
+  }
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value) as object | null;
+  return prototype === Object.prototype || prototype === null;
+}

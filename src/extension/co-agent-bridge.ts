@@ -10,7 +10,9 @@
  * This extension is loaded explicitly into the child (`extensions: [path]`), so
  * it stays self-contained: no status file, no pointer file, no wrapper script,
  * and no workflow-runtime import. The only shared code is the Pi-independent
- * report contract in `src/workflows/types.ts`.
+ * report contract in `src/workflows/types.ts` and the pure JSON Schema subset
+ * validator in `src/workflows/co-agent/report-schema.ts`. Neither imports Pi,
+ * TypeBox, or any transport, so a managed install can load them here.
  *
  * It is also never registered in the origin session: `workflow_status` has no
  * meaning outside a spawned worker, and a duplicate registration would let the
@@ -21,6 +23,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getSelfSpawnRecordWithRetry, messageCoAgentParent } from "@hacooke/pi-co-agent";
 import { Type } from "typebox";
 import { canonicalJson } from "../state/json.js";
+import {
+  CO_AGENT_REPORT_SCHEMA_ENV,
+  coAgentReportDataError,
+  coAgentReportDataIssues,
+  readCoAgentReportSchemaEnv,
+} from "../workflows/co-agent/report-schema.js";
 import {
   CO_AGENT_COMMS_TOOLS,
   CO_AGENT_REPORT_DATA_MAX_BYTES,
@@ -125,6 +133,7 @@ export default function coAgentWorkflowBridge(pi: ExtensionAPI): void {
       "Report this workflow step's state to the parent workflow runner.",
       "Use it for progress (`working`, `blocked`, `paused`) and for the final outcome (`completed`, `failed`, `cancelled`, `aborted`).",
       "Terminal states need a non-empty message; pass structured results as `data`.",
+      "When this step declares a report data contract, invalid `data` is rejected before it is sent, with every failing path named so you can retry.",
       "The final report is the only completion signal: finishing your turn without a terminal report leaves the workflow waiting.",
     ].join(" "),
     parameters: Type.Object({
@@ -149,6 +158,8 @@ export default function coAgentWorkflowBridge(pi: ExtensionAPI): void {
     async execute(_toolCallId, params) {
       const validation = buildCoAgentReport(params);
       if (!validation.ok) return failure(validation.error);
+      const contract = checkReportSchema(validation.report);
+      if (contract !== undefined) return failure(contract);
       const spawnRecord = await readSpawnRecord();
       if (!spawnRecord.ok) return failure(spawnRecord.error);
       if (spawnRecord.value === undefined) {
@@ -191,6 +202,43 @@ export default function coAgentWorkflowBridge(pi: ExtensionAPI): void {
 }
 
 type ToolResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/**
+ * Enforce the node's serialisable report contract at the source.
+ *
+ * The runner serialises the node's `reportSchema` into this process environment
+ * as one bounded JSON value. When it is absent the node declared no schema and
+ * the bridge behaves exactly as it did before the contract existed. When it is
+ * present, `data` must satisfy it before a completed report is sent: an invalid
+ * report is returned as a tool error naming every failing path, so the model can
+ * correct the value and call the tool again instead of learning about the
+ * rejection only after the node failed.
+ *
+ * The check covers the `completed` report's `data`, not progress payloads:
+ * progress updates describe the work in flight, while the schema describes the
+ * final structured result. The engine applies the same completed-only rule.
+ *
+ * An environment value that cannot be read is an error, never a silent pass: the
+ * worker would otherwise believe its data was checked when the runner is about
+ * to reject it.
+ *
+ * @returns the tool error text, or `undefined` when the report may be sent.
+ */
+export function checkReportSchema(
+  report: CoAgentReport,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+  const read = readCoAgentReportSchemaEnv(env[CO_AGENT_REPORT_SCHEMA_ENV]);
+  if (!read.ok) {
+    return `workflow_status cannot check this step's report schema: ${read.error}. Nothing was reported; the node contract needs fixing.`;
+  }
+  if (read.schema === undefined || report.data === undefined || report.state !== "completed") {
+    return undefined;
+  }
+  const issues = coAgentReportDataIssues(read.schema, report.data);
+  if (issues.length === 0) return undefined;
+  return coAgentReportDataError(issues);
+}
 
 /** Delivery outcome a successful parent message resolves with. */
 type MessageDelivery = Extract<

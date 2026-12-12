@@ -638,6 +638,10 @@ export const DEFAULT_CO_AGENT_ALLOWED_TOOLS = ["read", "write", "edit", "bash"] 
  * Field notes:
  * - `skills` replaces the old `skillPath`; omission means no skill is passed.
  * - `validate` replaces the old `resultSchema` and mirrors `agent()` validation.
+ * - `reportSchema`/`reportExample` are the serialisable report contract: the
+ *   child `workflow_status` tool enforces the schema before it sends anything,
+ *   and the engine re-checks the same schema. See
+ *   `src/workflows/co-agent/report-schema.ts` for the supported subset.
  * - `onMissingReport`/`maxReportReminders` replace the old `blockedRecovery`.
  * - `workerRetention` replaces the old `paneRetention`.
  * - `allowedTools` defaults to `DEFAULT_CO_AGENT_ALLOWED_TOOLS`. The runtime
@@ -662,6 +666,18 @@ export type CoAgentNodeDefinition = WorkflowNodeCommon & {
   thinking?: CoAgentThinking;
   /** Optional validator for the accepted report's structured data. */
   validate?: (data: unknown, context: WorkflowNodeContext) => MaybePromise<unknown>;
+  /**
+   * Serialisable JSON Schema subset for the report's `data`. Enforced in the
+   * child `workflow_status` tool before the report is sent, and again by the
+   * engine before `validate` runs. Omission keeps the previous behaviour: any
+   * plain JSON `data` is accepted and only `validate` decides.
+   */
+  reportSchema?: import("./co-agent/report-schema.js").CoAgentReportSchemaDocument;
+  /**
+   * Optional valid example of the report `data`, shown to the worker as
+   * guidance. It must satisfy `reportSchema` and is never used as enforcement.
+   */
+  reportExample?: import("../state/json.js").JsonValue;
   /**
    * Missing-report policy. Default `remind`. `fail` rejects
    * `maxReportReminders`, because no reminder can be sent.
@@ -949,6 +965,10 @@ export type WorkflowNodeSnapshot = {
   recovery?: CoAgentRecovery;
   onMissingReport?: CoAgentMissingReportPolicy;
   maxReportReminders?: number;
+  /** Bounded report data contract, copied for viewer and diagnostics. */
+  reportSchema?: import("./co-agent/report-schema.js").CoAgentReportSchemaDocument;
+  /** Valid example of the report data, copied for viewer and diagnostics. */
+  reportExample?: import("../state/json.js").JsonValue;
   settingsRoute?: true;
   actionExecution?: "function" | "shell";
   effect?: { type: string; recovery: WorkflowEffectRecovery };

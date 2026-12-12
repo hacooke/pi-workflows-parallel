@@ -31,6 +31,7 @@ import coAgentWorkflowBridge, {
   WORKFLOW_STATUS_TOOL_NAME,
 } from "../src/extension/co-agent-bridge.js";
 import { canonicalJson } from "../src/state/json.js";
+import { CO_AGENT_REPORT_SCHEMA_ENV } from "../src/workflows/co-agent/report-schema.js";
 import {
   CO_AGENT_COMMS_TOOLS,
   CO_AGENT_REPORT_DATA_MAX_BYTES,
@@ -507,5 +508,136 @@ describe("workflow_status delivery", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("no parent");
     expect(await drainParent()).toHaveLength(0);
+  });
+});
+
+describe("workflow_status report schema enforcement", () => {
+  /** Report contract the runner serialises into the child environment. */
+  const REPORT_SCHEMA = {
+    type: "object",
+    properties: {
+      summary: { type: "string", minLength: 1 },
+      findings: { type: "array", items: { type: "object" } },
+    },
+    required: ["summary"],
+    additionalProperties: false,
+  };
+
+  async function withSchema(value: string | undefined, body: () => Promise<void>): Promise<void> {
+    const key = CO_AGENT_REPORT_SCHEMA_ENV;
+    const previous = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    try {
+      await body();
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  }
+
+  it("delivers data that satisfies the node schema", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-1", {
+        state: "completed",
+        message: "reviewed",
+        data: { summary: "one finding", findings: [{ path: "a.ts" }] },
+      });
+      expect(result.isError).toBeUndefined();
+      const messages = await drainParent();
+      expect(messages).toHaveLength(1);
+      expect(JSON.parse(messages[0]?.body ?? "")).toMatchObject({
+        state: "completed",
+        data: { summary: "one finding", findings: [{ path: "a.ts" }] },
+      });
+    });
+  });
+
+  it("rejects invalid data with every failing path and sends nothing", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-2", {
+        state: "completed",
+        message: "reviewed",
+        data: { findings: "none", extra: true },
+      });
+      expect(result.isError).toBe(true);
+      const text = result.content[0]?.text ?? "";
+      expect(text).toContain("data.summary: required property is missing");
+      expect(text).toContain("data.findings: expected array, got string");
+      expect(text).toContain("data.extra: property is not allowed");
+      expect(text).toContain("call workflow_status again");
+      // Nothing was sent, so nothing can be acked or committed by the runner.
+      expect(await drainParent()).toHaveLength(0);
+      expect(fake.prompts).toHaveLength(0);
+    });
+  });
+
+  it("allows a progress payload outside the completed report schema", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-3", {
+        state: "working",
+        data: { completed: 2, total: 5 },
+      });
+      expect(result.isError).toBeUndefined();
+      expect(await drainParent()).toHaveLength(1);
+    });
+  });
+
+  it("lets the model correct the data and report again", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const rejected = await execute("call-schema-4", {
+        state: "completed",
+        message: "reviewed",
+        data: { summary: 7 },
+      });
+      expect(rejected.isError).toBe(true);
+      expect(await drainParent()).toHaveLength(0);
+
+      const accepted = await execute("call-schema-5", {
+        state: "completed",
+        message: "reviewed",
+        data: { summary: "fixed the summary" },
+      });
+      expect(accepted.isError).toBeUndefined();
+      const messages = await drainParent();
+      expect(messages).toHaveLength(1);
+      expect(JSON.parse(messages[0]?.body ?? "")).toMatchObject({
+        state: "completed",
+        data: { summary: "fixed the summary" },
+      });
+    });
+  });
+
+  it("refuses to guess when the environment value is unusable", async () => {
+    await withSchema("{not json", async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-6", {
+        state: "completed",
+        message: "done",
+        data: { summary: "ok" },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain(
+        `workflow_status cannot check this step's report schema: ${CO_AGENT_REPORT_SCHEMA_ENV} is not valid JSON`,
+      );
+      expect(await drainParent()).toHaveLength(0);
+    });
+  });
+
+  it("keeps the pre-contract behaviour when no schema is serialised", async () => {
+    await withSchema(undefined, async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-7", {
+        state: "completed",
+        message: "done",
+        data: { anything: [1, 2, 3] },
+      });
+      expect(result.isError).toBeUndefined();
+      expect(await drainParent()).toHaveLength(1);
+    });
   });
 });

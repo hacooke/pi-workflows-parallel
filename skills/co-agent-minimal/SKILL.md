@@ -43,6 +43,7 @@ Do not start a second `co-agent-minimal` run for the same task while one is acti
 - The workflow starts exactly one co-agent worker through the configured co-agent backend and waits for its terminal report. The workflow itself runs no backend command.
 - The worker starts in the workflow's project directory with the default worker tools: `read`, `write`, `edit`, and `bash`, plus `workflow_status`, `message_co_agent_parent`, and `drain_inbox`.
 - The worker is told to do the task completely, report progress with `workflow_status`, and finish with exactly one terminal report: `completed` with a message and optional structured data, or `failed` with the reason.
+- When the workflow node declares a report data contract (`reportSchema`), the same text is appended to the worker prompt and `workflow_status` rejects `data` that breaks it, naming every failing path so the worker can retry. This built-in workflow declares no schema, so any plain JSON `data` is accepted.
 - A `completed` report completes the node. The finish step returns the reported `message` and optional `data` as the run output with state `completed`.
 - A `failed` or `aborted` report fails the attempt and the worker is kept for inspection.
 - A worker that stops without a terminal report gets at most two bounded reminders while it is live, then the node fails with a clear missing-report error. Reminders respect an active turn and stop after cancellation or an accepted report.

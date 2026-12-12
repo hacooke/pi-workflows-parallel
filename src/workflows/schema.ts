@@ -1,4 +1,5 @@
 import path from "node:path";
+import { coAgentReportDataIssues, coAgentReportSchemaIssues } from "./co-agent/report-schema.js";
 import { PI_THINKING_LEVELS } from "./types.js";
 import type {
   AgentNodeDefinition,
@@ -348,6 +349,7 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId = "co
     fail(`node ${nodeId} thinking must be one of ${[...THINKING_LEVELS].join(", ")}`);
   }
   assertOptionalFunction(node.validate, `node ${nodeId} validate`);
+  assertCoAgentReportContract(node, nodeId);
   if (node.onMissingReport !== undefined && !CO_AGENT_MISSING_REPORT.has(node.onMissingReport)) {
     fail(`node ${nodeId} onMissingReport must be remind or fail`);
   }
@@ -383,6 +385,36 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId = "co
     assertJsonClonable(node.backendOptions, `node ${nodeId} backendOptions`);
   }
   assertCommonNodeFields(node, nodeId);
+}
+
+/**
+ * Validate the serialisable report contract of a co-agent node.
+ *
+ * The schema is enforced by the child bridge and re-checked by the engine, so
+ * an unsupported keyword or a typo must fail here instead of degrading into a
+ * contract that silently accepts everything. An example is guidance only, but a
+ * wrong example teaches the model the wrong shape, so it must satisfy the
+ * schema it is shown with.
+ */
+function assertCoAgentReportContract(node: CoAgentNodeDefinition, nodeId: string): void {
+  if (node.reportSchema === undefined) {
+    if (node.reportExample !== undefined) {
+      fail(
+        `node ${nodeId} reportExample needs a reportSchema; an example without a schema is not a contract`,
+      );
+    }
+    return;
+  }
+  const schemaIssues = coAgentReportSchemaIssues(node.reportSchema);
+  if (schemaIssues.length > 0) {
+    fail(`node ${nodeId} reportSchema ${schemaIssues.join("; ")}`);
+  }
+  if (node.reportExample === undefined) return;
+  assertJsonClonable(node.reportExample, `node ${nodeId} reportExample`);
+  const exampleIssues = coAgentReportDataIssues(node.reportSchema, node.reportExample);
+  if (exampleIssues.length > 0) {
+    fail(`node ${nodeId} reportExample does not satisfy reportSchema: ${exampleIssues.join("; ")}`);
+  }
 }
 
 function assertValidNode(node: WorkflowNodeDefinition, nodeId: string): void {

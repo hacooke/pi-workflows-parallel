@@ -76,6 +76,20 @@ export {
 } from "./composition.js";
 export { WorkflowEngine, appendStepContract } from "./engine.js";
 export { DEFAULT_CO_AGENT_REPORT_REMINDERS, MAX_CO_AGENT_REPORT_REMINDERS } from "./schema.js";
+export {
+  CO_AGENT_REPORT_SCHEMA_ENV,
+  CO_AGENT_REPORT_SCHEMA_MAX_BYTES,
+  CO_AGENT_REPORT_SCHEMA_TYPES,
+  coAgentReportDataError,
+  coAgentReportDataIssues,
+  coAgentReportSchemaEnvValue,
+  coAgentReportSchemaIssues,
+  readCoAgentReportSchemaEnv,
+  type CoAgentReportSchemaDocument,
+  type CoAgentReportSchemaEnvResult,
+  type CoAgentReportSchemaNode,
+  type CoAgentReportSchemaType,
+} from "./co-agent/report-schema.js";
 export { CancelledError, TimeoutError } from "./errors.js";
 export {
   extractJsonValue,

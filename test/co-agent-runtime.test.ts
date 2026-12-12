@@ -7,12 +7,14 @@ import type {
   WaitSnapshot,
 } from "@hacooke/pi-co-agent";
 import { describe, expect, it } from "vitest";
+import { canonicalJson } from "../src/state/json.js";
 import { type CoAgentClient } from "../src/workflows/co-agent/client.js";
 import {
   coAgentOrchestratorKey,
   coAgentSpawnHash,
   coAgentSpawnName,
 } from "../src/workflows/co-agent/naming.js";
+import { CO_AGENT_REPORT_SCHEMA_ENV } from "../src/workflows/co-agent/report-schema.js";
 import {
   CO_AGENT_DRAIN_SCHEMA,
   CO_AGENT_DRAIN_UPDATE_TYPE,
@@ -873,6 +875,139 @@ describe("runCoAgentNode terminal reports", () => {
     await expect(run(state)).rejects.toThrow(/reported failed/);
     expect(state.calls.closes).toEqual([]);
     expect(state.storeCalls.closes).toEqual([]);
+  });
+});
+
+describe("runCoAgentNode report schema", () => {
+  /** Report contract used by these tests: one required summary string. */
+  const REPORT_SCHEMA = {
+    type: "object",
+    properties: { summary: { type: "string", minLength: 1 } },
+    required: ["summary"],
+    additionalProperties: false,
+  };
+
+  it("spawns with the schema in the child env and the contract in the prompt", async () => {
+    const state = await scenario({
+      node: { reportSchema: REPORT_SCHEMA, reportExample: { summary: "what changed" } },
+    });
+    await deliver(state.inbox, reportBody("completed", "done", { summary: "what changed" }));
+
+    const result = await run(state);
+
+    const spawn = state.calls.spawns[0];
+    // The bridge reads the schema from its own environment; a temp file would be
+    // a second thing to clean up and a second thing the child could lose.
+    expect(spawn?.env?.[CO_AGENT_REPORT_SCHEMA_ENV]).toBe(canonicalJson(REPORT_SCHEMA));
+    // The prompt is guidance: the author prompt is kept, and the shape and one
+    // valid example follow it. Enforcement stays in the tool.
+    expect(spawn?.prompt).toContain("Review the change");
+    expect(spawn?.prompt).toContain("## Report data contract");
+    expect(spawn?.prompt).toContain(canonicalJson(REPORT_SCHEMA));
+    expect(spawn?.prompt).toContain(canonicalJson({ summary: "what changed" }));
+    expect(result.state).toBe("completed");
+    expect(result.data).toEqual({ summary: "what changed" });
+  });
+
+  it("keeps the child env and prompt unchanged when the node declares no schema", async () => {
+    const state = await scenario();
+    await deliver(state.inbox, reportBody("completed", "done", { anything: true }));
+
+    await run(state);
+
+    const spawn = state.calls.spawns[0];
+    expect(spawn?.env ?? {}).not.toHaveProperty(CO_AGENT_REPORT_SCHEMA_ENV);
+    expect(spawn?.prompt).toBe("Review the change");
+  });
+
+  it("rejects data the bridge would have rejected, even when the bridge is bypassed", async () => {
+    const state = await scenario({ node: { reportSchema: REPORT_SCHEMA } });
+    // A child that sent data anyway: no bridge check happened in this path.
+    await deliver(state.inbox, reportBody("completed", "done", { findings: 1 }));
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(
+      /report data does not match reportSchema: data\.summary: required property is missing/,
+    );
+    expect(state.storeCalls.reports).toEqual([]);
+    await expect(state.inbox.pendingCount(RUN_KEY)).resolves.toBe(0);
+    expect(state.calls.interrupts).toEqual(["be-1"]);
+  });
+
+  it("checks the schema before the node validate callback", async () => {
+    const seen: unknown[] = [];
+    const state = await scenario({
+      node: {
+        reportSchema: REPORT_SCHEMA,
+        validate: (data) => {
+          seen.push(data);
+          return data;
+        },
+      },
+    });
+    await deliver(state.inbox, reportBody("completed", "done", { summary: 7 }));
+
+    await expect(run(state)).rejects.toThrow(/data\.summary: expected string, got integer/);
+    // A validator never sees data the declared contract already rejected.
+    expect(seen).toEqual([]);
+    expect(state.storeCalls.reports).toEqual([]);
+  });
+
+  it("rejects a replayed accepted report that breaks the schema", async () => {
+    const state = await scenario({
+      node: { reportSchema: REPORT_SCHEMA },
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        {
+          launchStatus: "closed",
+          backendId: "be-0",
+          inboxKey: CHILD_KEY,
+          report: {
+            attemptId: ATTEMPT_ID,
+            reportId: "report-1",
+            state: "completed",
+            message: "accepted before the contract existed",
+            data: { findings: 1 },
+            recordedAt: 1,
+          },
+        },
+      ),
+      open: [],
+    });
+
+    const error = await rejection(run(state));
+
+    expect(error.message).toMatch(/replayed accepted report/);
+    expect(error.message).toMatch(/data\.summary: required property is missing/);
+    expect(state.calls.spawns).toEqual([]);
+  });
+
+  it("replays an accepted report that satisfies the schema", async () => {
+    const state = await scenario({
+      node: { reportSchema: REPORT_SCHEMA },
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        {
+          launchStatus: "closed",
+          backendId: "be-0",
+          inboxKey: CHILD_KEY,
+          report: {
+            attemptId: ATTEMPT_ID,
+            reportId: "report-1",
+            state: "completed",
+            message: "already accepted",
+            data: { summary: "ok" },
+            recordedAt: 1,
+          },
+        },
+      ),
+      open: [],
+    });
+
+    const result = await run(state);
+    expect(result.state).toBe("completed");
+    expect(result.data).toEqual({ summary: "ok" });
   });
 });
 

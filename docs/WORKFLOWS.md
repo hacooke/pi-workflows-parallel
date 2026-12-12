@@ -549,8 +549,12 @@ close before the run goes terminal, under `coAgentAbortCleanupGraceMs`
 rather than claiming a close that did not happen.
 
 The worker always receives `workflow_status`, `message_co_agent_parent`, and
-`drain_inbox` on top of `allowedTools`. `validate` checks a `completed` report's
-`data` before it becomes node output. `onMissingReport` defaults to `remind`
+`drain_inbox` on top of `allowedTools`. `reportSchema` declares the completed
+report `data` shape once: the `workflow_status` tool rejects invalid data with
+the exact failing paths so the worker can retry, and the engine re-checks the
+same schema before `validate` runs. Progress payloads are not final results and
+are not checked against it. `validate` checks a `completed` report's `data`
+before it becomes node output. `onMissingReport` defaults to `remind`
 with at most two reminders; `fail` stops immediately. `workerRetention`
 defaults to `never`, and `recovery` defaults to `manual`. The node never creates
 a worktree, and `projectCwd` must already exist.
