@@ -25,6 +25,7 @@ describe("bundled workflow skills", () => {
       "monitor",
       "pi-workflows",
       "sanity-check",
+      "workflow-author",
     ]);
     for (const name of names) {
       expect(skill(name)).toContain(`name: ${name}`);

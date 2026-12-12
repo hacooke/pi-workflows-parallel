@@ -24,7 +24,7 @@
 
 import { statSync, type Stats } from "node:fs";
 import path from "node:path";
-import { authoringError } from "../authoring-error.js";
+import { authoringError, type WorkflowAuthoringError } from "../authoring-error.js";
 import { errorMessage } from "../errors.js";
 import { hasParentSegment } from "../path-rules.js";
 import type { CoAgentNodeDefinition, WorkflowDefinition } from "../types.js";
@@ -114,11 +114,33 @@ export function resolveCoAgentSkills(
  * id and the `skills` field without a second wrap.
  */
 export function assertStaticCoAgentSkills(workflow: WorkflowDefinition): void {
+  const problem = staticCoAgentSkillProblems(workflow)[0];
+  if (problem !== undefined) throw problem;
+}
+
+/**
+ * Every static skill-path fault of a workflow, one per node, in node order. The
+ * runtime throws the first one and the authoring lint reports all of them, so
+ * one rule decides what a usable skill path is for both surfaces.
+ */
+export function staticCoAgentSkillProblems(workflow: WorkflowDefinition): WorkflowAuthoringError[] {
+  const problems: WorkflowAuthoringError[] = [];
   for (const [nodeId, node] of Object.entries(workflow.nodes)) {
     if (node.nodeType !== "co-agent") continue;
     if (typeof node.projectCwd !== "string") continue;
-    resolveCoAgentSkills(node, node.projectCwd, nodeId);
+    try {
+      resolveCoAgentSkills(node, node.projectCwd, nodeId);
+    } catch (error) {
+      problems.push(
+        authoringError(errorMessage(error), {
+          code: "invalidNodeField",
+          nodeId,
+          field: "skills",
+        }),
+      );
+    }
   }
+  return problems;
 }
 
 function resolveSkillEntry(entry: string, projectCwd: string, nodeId: string): string {

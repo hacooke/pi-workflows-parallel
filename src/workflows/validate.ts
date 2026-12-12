@@ -1,34 +1,18 @@
 import {
-  isWorkflowAuthoringError,
+  authoringDiagnosticsFor,
   sortWorkflowDiagnostics,
-  type WorkflowDiagnosticCode,
+  type WorkflowDiagnostic,
 } from "./authoring-error.js";
 import type { BuiltinWorkflowCatalog } from "./catalog.js";
 import { compositionMetadata } from "./composition.js";
 import { errorMessage } from "./errors.js";
-import type { WorkflowSearchPaths } from "./loader.js";
-import { preflightWorkflowRef, runDeclaredInputParser } from "./preflight.js";
+import { lintWorkflowDefinition } from "./lint.js";
+import { resolveWorkflowRef, type WorkflowSearchPaths } from "./loader.js";
+import { runDeclaredInputParser } from "./preflight.js";
 import type { WorkflowDefinition, WorkflowSource } from "./types.js";
 
 /** Persisted/reported shape of one validation result. */
 export const WORKFLOW_VALIDATION_SCHEMA = "pi-workflows.workflow-validation.v1";
-
-export type WorkflowDiagnosticSeverity = "error" | "warning";
-
-/** One authoring fault located in a workflow file, node, or field. */
-export type WorkflowDiagnostic = {
-  severity: WorkflowDiagnosticSeverity;
-  code: WorkflowDiagnosticCode;
-  message: string;
-  /** Workflow source path or ref the fault was found through. */
-  ref: string;
-  /** Resolved workflow name, once the module loaded far enough to declare one. */
-  workflow?: string;
-  /** Mount or authored node the fault belongs to, when it is node-scoped. */
-  nodeId?: string;
-  /** Field path inside the node or workflow, when it is field-scoped. */
-  field?: string;
-};
 
 export type WorkflowValidationInputState =
   | "validated"
@@ -75,10 +59,11 @@ export type WorkflowValidationOptions = WorkflowSearchPaths & {
  * durable row, or a model turn. Every fault becomes one structured diagnostic
  * instead of an exception, so a caller can report all of them at once.
  *
- * The validators throw on the first structural fault they reach, so a file with
- * three faults needs three runs. A workflow that never resolved reports that
- * fault alone; one that resolved but failed graph validation still reports its
- * input fault. A fault that names several nodes reports one diagnostic per node.
+ * The authoring lint collector reports every independent structural fault, and
+ * the workflow's own input parser runs on supplied input. A workflow that never
+ * resolved reports that fault alone; one that resolved but failed graph
+ * validation still reports its input fault. Lint warnings never fail a result;
+ * lint errors do.
  */
 export async function validateWorkflowRef(
   ref: string,
@@ -95,9 +80,9 @@ export async function validateWorkflowRef(
     diagnostics,
   };
 
-  let prepared: Awaited<ReturnType<typeof preflightWorkflowRef>>;
+  let resolved: Awaited<ReturnType<typeof resolveWorkflowRef>>;
   try {
-    prepared = await preflightWorkflowRef(
+    resolved = await resolveWorkflowRef(
       ref,
       {
         cwd: options.cwd,
@@ -106,69 +91,22 @@ export async function validateWorkflowRef(
       options.catalog,
     );
   } catch (error) {
-    // A preflight reports its fault instead of throwing; a throw here means the
-    // resolver itself failed outside the classification contract.
-    diagnostics.push(...diagnosticsFor(error, ref));
-    if (provided) result.input = "notValidated";
-    return result;
-  }
-  if (!prepared.ok) {
-    diagnostics.push(...diagnosticsFor(prepared.error, ref, prepared.resolved?.definition.name));
-  }
-  const resolved = prepared.resolved;
-  if (resolved === undefined) {
-    // The workflow never loaded, so no parser could consume the supplied input.
+    // A resolver reports its fault instead of throwing; a throw here means the
+    // resolution failed outside the classified fault contract.
+    diagnostics.push(...authoringDiagnosticsFor(error, ref));
     if (provided) result.input = "notValidated";
     return result;
   }
 
   const definition = resolved.definition;
   result.workflow = summarize(definition, resolved.source, resolved.sourceKind);
+  diagnostics.push(...lintWorkflowDefinition(definition, ref));
   result.input = await validateInput(definition, options.input, provided, ref, diagnostics);
   result.ok = diagnostics.every((diagnostic) => diagnostic.severity !== "error");
   // Reporting order is the published vocabulary order, and a stable sort keeps
   // the order of the faults that share one code.
   result.diagnostics = sortWorkflowDiagnostics(diagnostics);
   return result;
-}
-
-/** One diagnostic per named node, so a reporter never hides part of a fault. */
-function diagnosticsFor(error: unknown, ref: string, workflow?: string): WorkflowDiagnostic[] {
-  const common = {
-    severity: "error" as const,
-    ref,
-    ...(workflow === undefined ? {} : { workflow }),
-  };
-  if (isWorkflowAuthoringError(error)) {
-    const nodes = error.nodes;
-    if (nodes !== undefined && nodes.length > 0) {
-      return nodes.map((nodeId, index) => ({
-        ...common,
-        code: error.code,
-        // A node-scoped message names that node; the aggregated list stays on
-        // the thrown error, which is the runtime's single summary.
-        message: error.nodeMessages?.[index] ?? error.message,
-        nodeId,
-        ...(error.field === undefined ? {} : { field: error.field }),
-      }));
-    }
-    return [
-      {
-        ...common,
-        code: error.code,
-        message: error.message,
-        ...(error.nodeId === undefined ? {} : { nodeId: error.nodeId }),
-        ...(error.field === undefined ? {} : { field: error.field }),
-      },
-    ];
-  }
-  return [
-    {
-      ...common,
-      code: "workflowValidationFailed",
-      message: errorMessage(error),
-    },
-  ];
 }
 
 async function validateInput(

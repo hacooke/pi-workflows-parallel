@@ -8,6 +8,9 @@
  * exactly it, and diagnostics are reported in its order (load, compose, shape,
  * graph, input).
  */
+
+import { errorMessage } from "./errors.js";
+
 export const WORKFLOW_DIAGNOSTIC_CODES = [
   // Ref resolution and loading.
   "workflowRefUnknown",
@@ -138,6 +141,70 @@ export function remountAuthoringError(
     // ids, so a reporter falls back to the fault's own message instead.
     ...(error.nodes === undefined ? {} : { nodes: error.nodes.map(qualifyId) }),
   });
+}
+
+/** One authoring severity. A warning never fails a validation result. */
+export type WorkflowDiagnosticSeverity = "error" | "warning";
+
+/** One authoring fault located in a workflow file, node, or field. */
+export type WorkflowDiagnostic = {
+  severity: WorkflowDiagnosticSeverity;
+  code: WorkflowDiagnosticCode;
+  message: string;
+  /** Workflow source path or ref the fault was found through. */
+  ref: string;
+  /** Resolved workflow name, once the module loaded far enough to declare one. */
+  workflow?: string;
+  /** Mount or authored node the fault belongs to, when it is node-scoped. */
+  nodeId?: string;
+  /** Field path inside the node or workflow, when it is field-scoped. */
+  field?: string;
+};
+
+/**
+ * Turn one thrown authoring fault into diagnostics. A fault that names several
+ * nodes reports one diagnostic per node, so no reporter hides part of it.
+ */
+export function authoringDiagnosticsFor(
+  error: unknown,
+  ref: string,
+  workflow?: string,
+): WorkflowDiagnostic[] {
+  const common = {
+    severity: "error" as const,
+    ref,
+    ...(workflow === undefined ? {} : { workflow }),
+  };
+  if (isWorkflowAuthoringError(error)) {
+    const nodes = error.nodes;
+    if (nodes !== undefined && nodes.length > 0) {
+      return nodes.map((nodeId, index) => ({
+        ...common,
+        code: error.code,
+        // A node-scoped message names that node; the aggregated list stays on
+        // the thrown error, which is the runtime's single summary.
+        message: error.nodeMessages?.[index] ?? error.message,
+        nodeId,
+        ...(error.field === undefined ? {} : { field: error.field }),
+      }));
+    }
+    return [
+      {
+        ...common,
+        code: error.code,
+        message: error.message,
+        ...(error.nodeId === undefined ? {} : { nodeId: error.nodeId }),
+        ...(error.field === undefined ? {} : { field: error.field }),
+      },
+    ];
+  }
+  return [
+    {
+      ...common,
+      code: "workflowValidationFailed",
+      message: errorMessage(error),
+    },
+  ];
 }
 
 /** Sort diagnostics into the published reporting order, stable within a code. */

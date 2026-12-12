@@ -38,7 +38,7 @@ Or try the npm package without installing it:
 pi -e npm:@hacooke/pi-workflows-parallel
 ```
 
-The Pi package includes the extension and eight optional skills:
+The Pi package includes the extension and nine optional skills:
 
 - `pi-workflows` teaches the agent how to operate and author workflows.
 - `monitor` starts and operates the built-in monitor workflow.
@@ -47,6 +47,7 @@ The Pi package includes the extension and eight optional skills:
 - `autoimplement` implements an existing plan and verifies the result.
 - `build` starts the built-in build workflow: one Plan→Implement→Test→Review run with isolated co-agent workers, two verified-human gates, and a local-only commit option. V1 never pushes, opens a pull request, merges, releases, or deploys.
 - `sanity-check` reviews whether a contribution is necessary, and whether it is focused and well supported.
+- `workflow-author` scaffolds and fixes a `.workflow.ts` definition: it ships the authoring template with a typed input parser, a co-agent report contract, fixed skill paths, and one terminal path, and it validates the file before the single start call.
 - `co-agent-minimal` starts the built-in co-agent workflow: one worker on one bounded task. The worker runs in its own Pi process and project directory, or in an explicit existing directory passed as the optional `projectCwd` input, and the workflow completes on its terminal report. Co-agent nodes require the `@hacooke/pi-co-agent` runtime; see the [co-agent reference](docs/CO_AGENT.md).
 
 Pi discovers these skills when it loads the package. Use `pi config` to disable

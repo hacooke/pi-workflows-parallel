@@ -153,6 +153,7 @@ describe("Pi package resources", () => {
       "monitor/SKILL.md",
       "pi-workflows/SKILL.md",
       "sanity-check/SKILL.md",
+      "workflow-author/SKILL.md",
     ]);
 
     const names: string[] = [];

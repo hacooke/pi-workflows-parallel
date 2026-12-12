@@ -110,6 +110,56 @@ limit keeps every node identity inside one bounded client frame, because the run
 view carries the identity in full and never cuts it. A longer ID fails the
 definition with a message that names the limit.
 
+## Authoring a workflow
+
+Author in one loop: copy the template, run lint and `validate`, then start once.
+Do not author by starting a run and reading the failure.
+
+The shipped template at
+[examples/workflows/authoring-template.workflow.ts](../examples/workflows/authoring-template.workflow.ts)
+is a complete starting point rather than a minimal one. It declares a typed
+input parser with `task`, `projectCwd`, `scope`, and an `authority` object whose
+six actions default to `false`; one co-agent node with `role`, a typed
+`reportSchema`, a `reportExample` that satisfies it, a filesystem skill path,
+`allowedTools`, `timeoutMs`, and `workerRetention`; and one explicit terminal
+path. It validates clean with `validate` and with lint, so a copy is correct
+before it is edited. The `workflow-author` skill describes the same loop and the
+exact start call.
+
+The authoring lint (`lintWorkflowDefinition`) is the collector, `validate` runs
+it as part of one report, and both report the same diagnostic shape and the same
+stable codes. Lint reuses the checks a start runs instead of reimplementing
+them, and never runs inside a run:
+
+- Composition, node shape, `startAt`, edges, reachability, and named exits are
+  reported by resolution, which compiles the graph.
+- Node fields are validated eagerly by the node constructors and
+  `defineWorkflow`, so most node faults fail the module import.
+- Static co-agent skill paths are the structural check resolution does not run,
+  so lint reports every unusable path, one diagnostic per node, with the node
+  id and the `skills` field.
+
+Lint is authoring-time only: it creates no run, row, attempt, worker, or model
+turn, and it changes no runtime behaviour. Lint errors fail a validation result;
+lint warnings never do.
+
+Three authoring defects are deliberately not linted, because the definition
+declares nothing to check them against. Each needs a new contract before a rule
+can be exact, and a rule guessed from callback bodies would be noise:
+
+- an input field a node reads but the workflow's parser does not accept;
+- a node report that no downstream node or terminal summary consumes;
+- authority that contradicts itself, which is workflow-specific: `build` rejects
+  `push`, `openPullRequest`, `merge`, `release`, and `deploy` in its own parser
+  rather than in a shared rule.
+
+A workflow earns a focused test next to the code it ships with. The template's
+scaffold at [test/authoring-template.test.ts](../test/authoring-template.test.ts)
+validates the file, asserts no lint diagnostics, exercises the input parser,
+asserts every route has a declared terminal node, and snapshots the authored
+structure. A co-agent worker is asserted at the definition level, because
+spawning a real worker belongs to the manual live suites.
+
 ## Validating a workflow
 
 A workflow can be checked without starting a run. The `workflow` tool action
@@ -145,11 +195,12 @@ the other commands instead of ignoring them.
 
 ### Diagnostics
 
-One result carries the first structural fault the validator reaches, plus any
-input fault when the workflow still loaded, in reporting order and without
-truncation. The validators throw on the first structural fault, so a file with
-three faults needs three runs. A fault that names several nodes reports one
-diagnostic per node, each with a message about that node.
+One result carries the first structural fault resolution reaches, every static
+skill-path fault the authoring lint finds, and any input fault when the workflow
+still loaded, in reporting order and without truncation. Resolution throws on
+the first composition or graph fault, so a file with several of those still
+needs one run per fault. A fault that names several nodes reports one diagnostic
+per node, each with a message about that node.
 
 Each diagnostic has a `severity` (`error` or `warning`), a stable `code`, the
 `message` the validator already produced, the workflow `ref`, the resolved

@@ -138,20 +138,21 @@ export {
   type WorkflowSettingsPermission,
 } from "./settings.js";
 export { resolveNext, resolveNextForOutcome, validateWorkflowDefinition } from "./graph.js";
+export { lintWorkflowDefinition } from "./lint.js";
 export {
   WORKFLOW_DIAGNOSTIC_CODES,
   WorkflowAuthoringError,
   isWorkflowAuthoringError,
   isWorkflowDiagnosticCode,
   type WorkflowAuthoringProblem,
+  type WorkflowDiagnostic,
   type WorkflowDiagnosticCode,
+  type WorkflowDiagnosticSeverity,
 } from "./authoring-error.js";
 export {
   WORKFLOW_VALIDATION_SCHEMA,
   renderWorkflowValidationReport,
   validateWorkflowRef,
-  type WorkflowDiagnostic,
-  type WorkflowDiagnosticSeverity,
   type WorkflowValidationInputState,
   type WorkflowValidationOptions,
   type WorkflowValidationResult,
