@@ -2,9 +2,9 @@
  * Focused test scaffold for one authored workflow.
  *
  * Copy this file next to the workflow it tests, set `WORKFLOW_FILE` to that
- * file name, and run the project's test runner. It imports only the package's
- * public API, so it works in any project that depends on
- * `@hacooke/pi-workflows-parallel`.
+ * file name, and run it with Vitest. It imports only the package's public API;
+ * adapt its three test-runner imports if the destination project uses another
+ * runner.
  *
  * It asserts name-independent facts, so renaming the workflow, adding nodes, or
  * changing its edges does not break it:

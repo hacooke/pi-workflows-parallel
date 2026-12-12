@@ -148,10 +148,11 @@ work: coAgent({
   it broke, including the filesystem error code when the probe itself fails
   (`EACCES`, `ELOOP`, and `ENAMETOOLONG` are reported, never as a raw fs error).
 - A static `projectCwd` is checked by workflow validate and start, before the run
-  row exists; an unusable static path is an `invalidNodeField` diagnostic on the
-  node's `skills` field. A resolver is checked once per attempt, before the
-  launch intent is recorded, so a failure spawns no worker and leaves no
-  `launching` row. The spawn receives the resolved absolute paths.
+  row exists; an unusable static directory is an `invalidNodeField` diagnostic
+  on the node's `projectCwd` field, while an unusable skill path is one on
+  `skills`. A resolver is checked once per attempt, before the launch intent is
+  recorded, so a failure spawns no worker and leaves no `launching` row. The
+  spawn receives the resolved absolute paths.
 
 ## Dynamic worker directory (`projectCwd`)
 

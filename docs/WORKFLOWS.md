@@ -162,11 +162,12 @@ can be exact, and a rule guessed from callback bodies would be noise:
   `push`, `openPullRequest`, `merge`, `release`, and `deploy` in its own parser
   rather than in a shared rule.
 
-A workflow earns a focused test next to the code it ships with. The copy-ready
+A workflow earns a focused test next to the code it ships with. The shipped
 scaffold at
 [examples/workflows/authoring-template.test.ts](../examples/workflows/authoring-template.test.ts)
-imports only the package's public API, so it works in any project: set its
-`WORKFLOW_FILE` constant to the copied workflow and run the project's test
+imports only the package's public API and uses Vitest for its assertions. Set
+its `WORKFLOW_FILE` constant to the copied workflow and run your Vitest suite;
+adapt the three test-runner imports if the destination project uses a different
 runner. It validates the file, asserts no lint diagnostics, checks that every
 node is reachable from `startAt`, that at least one node is terminal, that every
 co-agent node declares a report contract, and that the declared input parser

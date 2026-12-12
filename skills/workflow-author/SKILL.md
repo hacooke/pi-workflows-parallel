@@ -8,7 +8,7 @@ compatibility: Requires the pi-workflows extension. A workflow with a co-agent n
 
 Write a complete workflow file, then validate it, then start it once. Do not author by starting a run and reading the failure.
 
-Copy [examples/workflows/authoring-template.workflow.ts](../../examples/workflows/authoring-template.workflow.ts) into the project as `<name>.workflow.ts` and replace the `replace-me` values. Copy the focused test scaffold [examples/workflows/authoring-template.test.ts](../../examples/workflows/authoring-template.test.ts) next to it, set its `WORKFLOW_FILE` constant to the new file name, and run the project's test runner: it imports only the `@hacooke/pi-workflows-parallel` public API. The template already contains the typed input parser with `task`, `projectCwd`, `baseBranch`, `scope`, and `authority`, a co-agent node with `reportSchema` and `reportExample`, the prompt function, the optional `role`, and one explicit terminal path.
+Copy [examples/workflows/authoring-template.workflow.ts](../../examples/workflows/authoring-template.workflow.ts) into the project as `<name>.workflow.ts` and replace the `replace-me` values. Copy the focused test scaffold [examples/workflows/authoring-template.test.ts](../../examples/workflows/authoring-template.test.ts) next to it, set its `WORKFLOW_FILE` constant to the new file name, and run it with your Vitest suite (adapt its three test-runner imports for another runner): it imports only the `@hacooke/pi-workflows-parallel` public API. The template already contains the typed input parser with `task`, `projectCwd`, `baseBranch`, `scope`, and `authority`, a co-agent node with `reportSchema` and `reportExample`, the prompt function, the optional `role`, and one explicit terminal path.
 
 ## Start the workflow
 
