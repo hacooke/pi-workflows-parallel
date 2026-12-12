@@ -827,6 +827,16 @@ function reportEvidence(context: WorkflowNodeContext): BuildEvidence {
   };
 }
 
+/**
+ * The worker model every attempt of this run must use, in one place.
+ *
+ * A run that omits `model` requests nothing, so each worker resolves its own
+ * default; the reports record that as `null` instead of an invented identity.
+ * This resolver is the only source of the requested model, so the four worker
+ * nodes and every report cannot drift apart.
+ */
+const workerModel = (context: WorkflowNodeContext): string | undefined => buildInput(context).model;
+
 function reportBase(context: WorkflowNodeContext): {
   schema: typeof BUILD_REPORT_SCHEMA;
   task: string;
@@ -835,6 +845,7 @@ function reportBase(context: WorkflowNodeContext): {
   scope: string;
   authority: BuildAuthority;
   approvalMode: BuildInput["approvalMode"];
+  workerModel: string | null;
   rounds: BuildRounds;
 } {
   const input = buildInput(context);
@@ -846,6 +857,7 @@ function reportBase(context: WorkflowNodeContext): {
     scope: input.scope,
     authority: input.authority,
     approvalMode: input.approvalMode,
+    workerModel: workerModel(context) ?? null,
     rounds: roundCounts(context),
   };
 }
@@ -1284,6 +1296,7 @@ export const buildWorkflow = defineWorkflow({
       role: "planner",
       prompt: plannerPrompt,
       projectCwd: workerProjectCwd,
+      model: workerModel,
       allowedTools: ["read", "grep", "find", "ls"],
       reportSchema: PLAN_SCHEMA,
       reportExample: {
@@ -1323,6 +1336,7 @@ export const buildWorkflow = defineWorkflow({
       role: "implementer",
       prompt: implementerPrompt,
       projectCwd: workerProjectCwd,
+      model: workerModel,
       allowedTools: ["read", "write", "edit", "bash", "grep", "find", "ls"],
       reportSchema: IMPLEMENTATION_SCHEMA,
       reportExample: {
@@ -1339,6 +1353,7 @@ export const buildWorkflow = defineWorkflow({
       role: "tester",
       prompt: testerPrompt,
       projectCwd: workerProjectCwd,
+      model: workerModel,
       allowedTools: ["read", "bash", "grep", "find", "ls"],
       reportSchema: VERIFICATION_SCHEMA,
       reportExample: {
@@ -1356,6 +1371,7 @@ export const buildWorkflow = defineWorkflow({
       role: "reviewer",
       prompt: reviewerPrompt,
       projectCwd: workerProjectCwd,
+      model: workerModel,
       allowedTools: ["read", "bash", "grep", "find", "ls"],
       reportSchema: REVIEW_SCHEMA,
       reportExample: {

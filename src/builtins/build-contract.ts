@@ -13,6 +13,7 @@
 import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 import path from "node:path";
+import { CO_AGENT_MODEL_SHAPE, coAgentModelViolation } from "../workflows/co-agent/model.js";
 import { hasParentSegment } from "../workflows/path-rules.js";
 
 export const BUILD_REPORT_SCHEMA = "pi-workflows.build-report.v1";
@@ -55,6 +56,32 @@ export const BUILD_RELATIVE_PATH_PATTERN = String.raw`^(?=.*\S)(?![A-Za-z]:[\\/]
 export const BUILD_NON_BLANK_TEXT_PATTERN = String.raw`\S`;
 
 /**
+ * One requested worker model. An empty, malformed, or whitespace-carrying value
+ * fails at start: a worker that falls back to its own default model is exactly
+ * the failure this field exists to prevent, so a near miss is never coerced. The
+ * shape is the engine's own `co-agent.model` rule, so the value a run accepts,
+ * the value a worker spawns on, and the durable `workerModel` cannot disagree.
+ */
+export function parseBuildWorkerModel(value: unknown, label = "build model"): string {
+  if (typeof value !== "string" || coAgentModelViolation(value) !== undefined) {
+    throw new Error(`${label} must be ${CO_AGENT_MODEL_SHAPE}`);
+  }
+  return value;
+}
+
+/**
+ * The durable report spelling. `null` is meaningful: each worker resolved its
+ * own default model, which is what a run that omits `model` still does.
+ */
+export function parseReportWorkerModel(value: unknown, label: string): string | null {
+  if (value === null) return null;
+  if (value === undefined) {
+    throw new Error(`${label} workerModel must be ${CO_AGENT_MODEL_SHAPE} or null`);
+  }
+  return parseBuildWorkerModel(value, `${label} workerModel`);
+}
+
+/**
  * Who approves the result. `human` keeps both protected gates; `none` removes
  * them and finishes as an unaccepted candidate.
  */
@@ -71,6 +98,11 @@ export type BuildInput = {
   requirePlanApproval: boolean;
   maxRepairRounds: number;
   nodeTimeoutMinutes: number;
+  /**
+   * Exact model every worker of this run must use. Omitted means each worker
+   * resolves its own default, which is the behaviour every earlier run had.
+   */
+  model?: string;
 };
 
 export type BuildPlan = {
@@ -137,12 +169,20 @@ export type BuildRounds = {
   review: number;
 };
 
+/**
+ * The worker model a report is evidence from. `null` records that the run
+ * requested no model, so each worker resolved its own default; it is not an
+ * unknown value.
+ */
+export type BuildWorkerModel = string | null;
+
 export type BuildAccepted = {
   schema: typeof BUILD_REPORT_SCHEMA;
   status: "accepted";
   approvalMode: "human";
   accepted: true;
   acceptedBy: "human";
+  workerModel: BuildWorkerModel;
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -217,6 +257,7 @@ export type BuildUnaccepted = {
    * or merged on that review alone.
    */
   note: string;
+  workerModel: BuildWorkerModel;
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -235,6 +276,7 @@ export type BuildStopped = {
   status: "stopped";
   approvalMode: BuildApprovalMode;
   reason: BuildStoppedReason;
+  workerModel: BuildWorkerModel;
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -249,6 +291,7 @@ export type BuildBlocked = {
   status: "blocked";
   approvalMode: BuildApprovalMode;
   reason: BuildBlockedReason;
+  workerModel: BuildWorkerModel;
   task: string;
   projectCwd: string;
   baseBranch: string;
@@ -409,9 +452,13 @@ export function parseBuildInput(value: unknown): BuildInput {
       "requirePlanApproval",
       "maxRepairRounds",
       "nodeTimeoutMinutes",
+      "model",
     ],
     "build input",
   );
+  // Parsed before anything expensive so a near miss fails at start, not after a
+  // worker has already spawned on the wrong model.
+  const model = input.model === undefined ? undefined : parseBuildWorkerModel(input.model);
   const approvalMode = parseBuildApprovalMode(input.approvalMode);
   // Validate the field before it can be short-circuited by the mode, so a
   // malformed value is rejected instead of silently coerced to false.
@@ -457,6 +504,7 @@ export function parseBuildInput(value: unknown): BuildInput {
     requirePlanApproval: planApproval,
     maxRepairRounds,
     nodeTimeoutMinutes,
+    ...(model === undefined ? {} : { model }),
   };
 }
 
@@ -646,6 +694,7 @@ function parseReportBase(value: Record<string, unknown>): {
   scope: string;
   authority: BuildAuthority;
   approvalMode: BuildApprovalMode;
+  workerModel: BuildWorkerModel;
   rounds: BuildRounds;
 } {
   if (value.approvalMode === undefined) {
@@ -658,6 +707,7 @@ function parseReportBase(value: Record<string, unknown>): {
     scope: nonEmptyText(value.scope, "build report scope"),
     authority: parseBuildAuthority(value.authority),
     approvalMode: parseBuildApprovalMode(value.approvalMode),
+    workerModel: parseReportWorkerModel(value.workerModel, "build report"),
     rounds: parseBuildRounds(value.rounds),
   };
 }
@@ -687,6 +737,7 @@ const UNFINISHED_REPORT_KEYS = [
   "baseBranch",
   "scope",
   "authority",
+  "workerModel",
   "plan",
   "implementation",
   "verification",
@@ -704,6 +755,7 @@ export function parseBuildAccepted(value: unknown): BuildAccepted {
       "approvalMode",
       "accepted",
       "acceptedBy",
+      "workerModel",
       "task",
       "projectCwd",
       "baseBranch",
@@ -770,6 +822,7 @@ export function parseBuildUnaccepted(value: unknown): BuildUnaccepted {
       "accepted",
       "acceptedBy",
       "note",
+      "workerModel",
       "task",
       "projectCwd",
       "baseBranch",

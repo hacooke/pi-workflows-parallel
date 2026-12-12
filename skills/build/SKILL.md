@@ -16,7 +16,7 @@ This workflow runs one plan step, an optional human plan gate, an implementation
 
 Derive a narrow scope from the conversation when one repository and task are unambiguous. Do not ask the user to restate facts that are already clear. A repository path alone is not a scope.
 
-The public input has nine fields:
+The public input has ten fields:
 
 - `task`: Required. The concrete change to make and the behaviour that must be true afterwards. Include inherited user and repository constraints. Keep it about the change, not another directory.
 - `projectCwd`: Required. Absolute path of the existing directory the workers must use. Prefer a dedicated worktree when one is already open for this task; otherwise use the repository checkout. The workflow never creates a worktree. Resolve a relative name against the session project directory before sending it. A relative path, a path with a `..` segment, a missing directory, a file, or a directory that is not inside a git work tree is rejected before any worker starts.
@@ -27,6 +27,7 @@ The public input has nine fields:
 - `requirePlanApproval`: Optional boolean, default `true` in `approvalMode: "human"` and always `false` in `approvalMode: "none"`. When true, a person approves or replans the plan before any edit. Use `false` only when the user explicitly wants the plan to proceed without a human gate.
 - `maxRepairRounds`: Optional integer from `0` through `5`, default `2`. The bound counts rounds, not node visits: it covers the plan gate's `replan` rounds and each of the verification and review loops, so it allows that many person-requested replans and that many failed rounds per loop. A person's `changes` answer at the acceptance gate counts as a review round. A loop that exceeds its bound completes with a `blocked` report that names the real round counts, and accepted work stays uncommitted.
 - `nodeTimeoutMinutes`: Optional integer from `1` through `480`, default `30`. It applies to each isolated worker.
+- `model`: Optional exact worker model identity, `"<provider>/<model-id>"`, applied to all four workers. Omit it only when the worker default is already the intended model: an omitted value means each worker resolves its own default, which in a child process is the first entry of `settings.enabledModels` — often a free-tier probe model that fails on its own rate limit. Send the exact identity the user named whenever the conversation names one, and never guess a model or invent a provider prefix. An empty value, a value with whitespace, or anything that is not exactly one `provider/model` pair is rejected at start.
 
 Do not send any other field. Unknown fields are rejected, not ignored.
 
@@ -52,10 +53,13 @@ Replace the example values with facts from the conversation:
     "requirePlanApproval": true,
     "approvalMode": "human",
     "maxRepairRounds": 2,
-    "nodeTimeoutMinutes": 30
+    "nodeTimeoutMinutes": 30,
+    "model": "anthropic/claude-sonnet-4-5"
   }
 }
 ```
+
+Replace `model` with the exact `<provider>/<model-id>` the conversation names, or delete the key to let each worker resolve its own default.
 
 Set `authority.commit` to `true` only when the user explicitly asked for a local commit after acceptance. Never set the other authority fields to `true`; the workflow rejects that input and no run is created. Omit `approvalMode` unless the user explicitly asked to run without human check-ins; then send `"approvalMode": "none"`, leave `requirePlanApproval` out (or `false`), and leave `authority.commit` `false`.
 
@@ -82,7 +86,7 @@ When this skill is loaded inside a workflow step, complete that step. Do not sta
 
 ## Result data shape
 
-The accepted result carries `schema: "pi-workflows.build-report.v1"`, `status: "accepted"`, `approvalMode: "human"`, `accepted: true`, `acceptedBy: "human"`, the task, directory, base branch, scope, authority, the validated plan, implementation, verification, review, both human decisions, the commit outcome, and per-step round counts. The unaccepted result carries the same schema with `status: "unaccepted"`, `approvalMode: "none"`, `accepted: false`, `acceptedBy: null`, a `note` stating that an independent reviewing agent approved the change and no person accepted it, the same evidence including the approving review, a commit outcome with `committed: false` and the reason, and the round counts. It is a candidate for a person to inspect, never approved work. A stopped result carries the same schema with `status: "stopped"`, `approvalMode`, `reason: "plan-stopped"` or `"review-stopped"`, the gate decision, the round counts, and every piece of evidence the run already had. A blocked result carries the same schema with `status: "blocked"`, `approvalMode`, `reason: "plan-blocked"`, `"verification-blocked"`, or `"review-blocked"`, a `repairs` object holding the declared `limit` and the real `planReplans`, `verificationFailures`, `reviewFailures`, and `humanChangeRounds` counts, a `blocker` sentence that quotes what exhausted the bound, the round counts, and the same evidence. The four exits are named `accepted`, `unaccepted`, `stopped`, and `blocked`.
+The accepted result carries `schema: "pi-workflows.build-report.v1"`, `status: "accepted"`, `approvalMode: "human"`, `accepted: true`, `acceptedBy: "human"`, the task, directory, base branch, scope, authority, `workerModel`, the validated plan, implementation, verification, review, both human decisions, the commit outcome, and per-step round counts. `workerModel` is the model the run requested for its workers, or `null` when the input omitted `model` and each worker resolved its own default; it is present in every result, including the unaccepted, stopped, and blocked ones, so the evidence names the model that produced it. The unaccepted result carries the same schema with `status: "unaccepted"`, `approvalMode: "none"`, `accepted: false`, `acceptedBy: null`, a `note` stating that an independent reviewing agent approved the change and no person accepted it, the same evidence including the approving review, a commit outcome with `committed: false` and the reason, and the round counts. It is a candidate for a person to inspect, never approved work. A stopped result carries the same schema with `status: "stopped"`, `approvalMode`, `reason: "plan-stopped"` or `"review-stopped"`, the gate decision, the round counts, and every piece of evidence the run already had. A blocked result carries the same schema with `status: "blocked"`, `approvalMode`, `reason: "plan-blocked"`, `"verification-blocked"`, or `"review-blocked"`, a `repairs` object holding the declared `limit` and the real `planReplans`, `verificationFailures`, `reviewFailures`, and `humanChangeRounds` counts, a `blocker` sentence that quotes what exhausted the bound, the round counts, and the same evidence. The four exits are named `accepted`, `unaccepted`, `stopped`, and `blocked`.
 
 ## Limits and recovery
 

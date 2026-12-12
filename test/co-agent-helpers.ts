@@ -175,7 +175,14 @@ export type ScenarioWorkerAction = {
 };
 
 export type ScenarioClientCalls = {
-  spawns: Array<{ backendId: string; terminalName: string; prompt: string; parentKey?: string }>;
+  spawns: Array<{
+    backendId: string;
+    terminalName: string;
+    prompt: string;
+    parentKey?: string;
+    /** Resolved worker model the node passed, or absent when it passed none. */
+    model?: string;
+  }>;
   interrupts: string[];
   closes: string[];
   purged: string[];
@@ -275,6 +282,7 @@ export async function createScenarioClient(options: {
         terminalName,
         prompt: params.prompt,
         ...(params.parentKey === undefined ? {} : { parentKey: params.parentKey }),
+        ...(params.model === undefined ? {} : { model: params.model }),
       });
       terminals.set(backendId, { address: backendId, name: terminalName, state: "live" });
       workers.set(backendId, {

@@ -148,6 +148,7 @@ function acceptedReport(overrides: Partial<BuildAccepted> = {}): BuildAccepted {
     approvalMode: "human",
     accepted: true,
     acceptedBy: "human",
+    workerModel: null,
     task: "Reject the empty value",
     projectCwd: "/absolute/path/to/repository",
     baseBranch: "main",
@@ -170,6 +171,7 @@ function blockedReport(overrides: Partial<BuildBlocked> = {}): BuildBlocked {
     status: "blocked",
     approvalMode: "human",
     reason: "verification-blocked",
+    workerModel: null,
     task: "Reject the empty value",
     projectCwd: "/absolute/path/to/repository",
     baseBranch: "main",
@@ -196,6 +198,7 @@ function unacceptedReport(overrides: Partial<BuildUnaccepted> = {}): BuildUnacce
     accepted: false,
     acceptedBy: null,
     note: "An independent reviewing agent approved this change. No person accepted it.",
+    workerModel: null,
     task: "Reject the empty value",
     projectCwd: "/absolute/path/to/repository",
     baseBranch: "main",
@@ -366,6 +369,41 @@ describe("build input", () => {
     ).toThrow(/must be a boolean/u);
   });
 
+  it("pins one exact worker model and rejects a value a worker cannot use", async () => {
+    const directory = await makeGitRepo("build-input-model");
+    const base = {
+      task: "Do the work",
+      projectCwd: directory,
+      baseBranch: "main",
+      scope: "One file",
+    };
+    expect(parseBuildInput({ ...base, model: "anthropic/claude-sonnet-4-5" })).toMatchObject({
+      model: "anthropic/claude-sonnet-4-5",
+    });
+    // Omitted means every worker resolves its own default, which is the
+    // behaviour a run had before this field existed.
+    expect(parseBuildInput(base).model).toBeUndefined();
+    // An empty, bare, padded, or double-separator value is rejected at start
+    // instead of letting a worker fall back to the free-tier default model.
+    for (const model of [
+      "",
+      "nonsense",
+      "anthropic/claude sonnet 4.5",
+      " anthropic/claude-sonnet-4-5",
+      "anthropic/claude-sonnet-4-5 ",
+      "anthropic/",
+      "/claude-sonnet-4-5",
+      "anthropic/claude/sonnet",
+    ]) {
+      expect(() => parseBuildInput({ ...base, model }), model).toThrow(
+        /must be "<provider>\/<model-id>"/u,
+      );
+    }
+    expect(() => parseBuildInput({ ...base, model: 42 })).toThrow(
+      /must be "<provider>\/<model-id>"/u,
+    );
+  });
+
   it("keeps the human default and rejects contradictions in unattended mode", async () => {
     const directory = await makeGitRepo("build-input-approval-mode");
     const base = {
@@ -421,6 +459,32 @@ describe("build input", () => {
   it("normalizes the first line for titles and commit subjects", () => {
     expect(firstLine("\n  Fix the parser  \nsecond line")).toBe("Fix the parser");
     expect(firstLine("   ")).toBe("");
+  });
+});
+
+describe("build worker model pin", () => {
+  const workerNodeIds = ["plan", "implement", "verify", "review"] as const;
+
+  /** The authored `model` of one worker node, as the runtime will call it. */
+  function resolverOf(nodeId: string): (context: WorkflowNodeContext) => string | undefined {
+    const node = buildWorkflow.nodes[nodeId] as CoAgentNodeDefinition;
+    expect(node.nodeType, nodeId).toBe("co-agent");
+    expect(node.model, nodeId).toBeTypeOf("function");
+    return node.model as (context: WorkflowNodeContext) => string | undefined;
+  }
+
+  it("gives the four worker nodes one shared resolver reading the run input", () => {
+    const pinned = "openai/gpt-5.6-luna";
+    const pinnedContext = context({ input: { ...buildInputFields, model: pinned } });
+    const unpinnedContext = context({ input: buildInputFields });
+    const resolvers = workerNodeIds.map((nodeId) => resolverOf(nodeId));
+    // One helper, so no worker node can drift onto another model or stop
+    // applying the run-level pin at all.
+    expect(new Set(resolvers).size).toBe(1);
+    for (const [index, resolve] of resolvers.entries()) {
+      expect(resolve(pinnedContext), workerNodeIds[index]).toBe(pinned);
+      expect(resolve(unpinnedContext), workerNodeIds[index]).toBeUndefined();
+    }
   });
 });
 
@@ -608,6 +672,7 @@ describe("build worker report contracts", () => {
       status: "stopped",
       approvalMode: "human",
       reason: "plan-stopped",
+      workerModel: null,
       task: "Reject the empty value",
       projectCwd: "/absolute/path/to/repository",
       baseBranch: "main",
@@ -666,6 +731,47 @@ describe("build worker report contracts", () => {
     expect(() =>
       parseBuildUnaccepted({ ...unacceptedReport(), note: "a person accepted this" }),
     ).toThrow(/must state that an independent reviewing agent/u);
+  });
+  it("records the requested worker model in every durable report", () => {
+    const pinned = "openai/gpt-5.6-luna";
+    // Null is meaningful evidence: the run requested no model, so each worker
+    // resolved its own default.
+    expect(parseBuildAccepted(acceptedReport()).workerModel).toBeNull();
+    expect(parseBuildAccepted({ ...acceptedReport(), workerModel: pinned }).workerModel).toBe(
+      pinned,
+    );
+    expect(parseBuildUnaccepted(unacceptedReport()).workerModel).toBeNull();
+    expect(parseBuildUnaccepted({ ...unacceptedReport(), workerModel: pinned }).workerModel).toBe(
+      pinned,
+    );
+    expect(parseBuildBlocked(blockedReport()).workerModel).toBeNull();
+    expect(parseBuildBlocked({ ...blockedReport(), workerModel: pinned }).workerModel).toBe(pinned);
+    const stopped = {
+      schema: BUILD_REPORT_SCHEMA,
+      status: "stopped",
+      approvalMode: "human",
+      reason: "plan-stopped",
+      task: "Reject the empty value",
+      projectCwd: "/absolute/path/to/repository",
+      baseBranch: "main",
+      scope: "One file",
+      authority: parseBuildAuthority(undefined),
+      workerModel: pinned,
+      plan,
+      decision: { choice: "stop", provenance: "human" },
+      rounds: { plan: 1, implement: 0, verify: 0, review: 0 },
+    };
+    expect(parseBuildStopped(stopped).workerModel).toBe(pinned);
+
+    // A report cannot drop the field or name a model the run could not have used.
+    const missing: Record<string, unknown> = { ...acceptedReport() };
+    delete missing.workerModel;
+    expect(() => parseBuildAccepted(missing)).toThrow(/workerModel must be/u);
+    for (const workerModel of ["", "nonsense", " anthropic/x", "anthropic/x/y", 7]) {
+      expect(() => parseBuildUnaccepted({ ...unacceptedReport(), workerModel })).toThrow(
+        /workerModel must be/u,
+      );
+    }
   });
 });
 
@@ -1674,6 +1780,80 @@ describe("build unattended mode with a scripted co-agent transport", () => {
     } finally {
       store.close();
     }
+  });
+
+  it("keeps the same steps when the run pins one worker model", async () => {
+    const pinned = "openai/gpt-5.6-luna";
+    const runSteps: string[][] = [];
+    const workerModels: (string | null)[] = [];
+    const spawnedModels: Array<Array<string | undefined>> = [];
+    for (const [label, model] of [
+      ["build-worker-model-default", undefined],
+      ["build-worker-model-pinned", pinned],
+    ] as const) {
+      const workspace = await makeGitRepo(label);
+      mkdirSync(path.join(workspace, "src"), { recursive: true });
+      const harness = await createScenarioClient({
+        workspace,
+        actions: [
+          { report: { state: "completed", message: "planned", data: plan } },
+          {
+            files: { "src/parser.ts": "export const parse = () => null;\n" },
+            report: { state: "completed", message: "implemented", data: implementation },
+          },
+          { report: { state: "completed", message: "passed", data: verification } },
+          { report: { state: "completed", message: "approved", data: review } },
+        ],
+      });
+      const store = new WorkflowRunStore(await makeStateDatabasePath(label));
+      try {
+        const run = await engine(store, harness.client).run(
+          buildWorkflow,
+          {
+            task: "Reject the empty value",
+            projectCwd: workspace,
+            baseBranch: "main",
+            scope: "Only the parser",
+            approvalMode: "none",
+            ...(model === undefined ? {} : { model }),
+          },
+          { runId: label },
+        );
+        expect(run.state.status, label).toBe("completed");
+        expect(harness.calls.spawns, label).toHaveLength(4);
+        const output = parseBuildUnaccepted(run.state.finalOutput);
+        expect(output.workerModel, label).toBe(model ?? null);
+        workerModels.push(output.workerModel);
+        // The recorded reports are not evidence on their own: every spawn must
+        // have carried the same model, or the run said one thing and did another.
+        spawnedModels.push(harness.calls.spawns.map((spawn) => spawn.model));
+        runSteps.push(run.state.steps.map((item) => item.nodeId));
+      } finally {
+        store.close();
+      }
+    }
+    // The field selects the model, never the routing: both runs take the same
+    // steps in the same order.
+    expect(workerModels).toEqual([null, pinned]);
+    // Four workers, one model: a pinned run starts plan, implement, verify, and
+    // review on the requested model, and an unpinned run passes none, so each
+    // worker keeps its own default.
+    expect(spawnedModels).toEqual([
+      [undefined, undefined, undefined, undefined],
+      [pinned, pinned, pinned, pinned],
+    ]);
+    expect(runSteps[0]).toEqual(runSteps[1]);
+    expect(runSteps[0]).toEqual([
+      "plan",
+      "routePlan",
+      "baseline",
+      "implement",
+      "verify",
+      "routeVerification",
+      "review",
+      "routeReview",
+      "unaccepted",
+    ]);
   });
 
   it("still requires an approving agent review and repairs a change request", async () => {
