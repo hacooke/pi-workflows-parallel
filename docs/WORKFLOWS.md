@@ -1114,7 +1114,8 @@ each run alone, one after another, in the same directory.
     "merge": false,
     "release": false,
     "deploy": false
-  }
+  },
+  "approvalMode": "human"
 }
 ```
 
@@ -1123,13 +1124,24 @@ be an absolute, existing directory inside a git work tree, with no `..` segment,
 and `baseBranch` must already resolve to a commit in it; both are checked at
 start, so a typo cannot silently weaken the review. The workflow never creates a
 worktree or branch, so a caller that wants isolation passes a worktree that
-already exists. `requirePlanApproval` defaults to `true`.
+already exists. `requirePlanApproval` defaults to `true` in `approvalMode:
+"human"`.
 `maxRepairRounds` is an integer from 0 through 5 and defaults to 2. It is one
 declared budget, shared by the plan gate's replan rounds and by each of the
 verification and review loops, so a gate that keeps asking for more work
 completes with a report instead of the step budget.
 `nodeTimeoutMinutes` is an integer from 1 through 480 and defaults to 30.
 Unknown input fields are rejected.
+
+`approvalMode` is `"human"` (default) or `"none"`. `"human"` keeps both
+protected human gates: the plan gate (per `requirePlanApproval`) and the
+acceptance gate. `"none"` is an explicit opt-in for unattended work: it removes
+both human gates, never commits, and completes through the `unreviewed` exit
+with `accepted: false` and `acceptedBy: null`. The independent agent review and
+the repair bounds are unchanged, so `"none"` skips human approval, not code
+review. Contradictions are rejected at start rather than silently overridden:
+`"none"` with `requirePlanApproval: true`, and `"none"` with
+`authority.commit: true`.
 
 `authority` has six booleans and every one defaults to false. Only `commit` may
 be true, and it means one local commit after the human acceptance gate. V1
@@ -1140,21 +1152,25 @@ workflow never infers remote authority from a build request.
 The graph:
 
 1. `plan` runs the planner with only `read`, `grep`, `find`, and `ls`. It
-   returns validated `summary`, `steps`, `files`, `tests`, and `risks` data.
-2. When `requirePlanApproval` is true, `approvePlan` parks on a protected human
-   decision with `continue`, `replan` plus exact instructions, and `stop`.
-   `replan` returns to the planner within `maxRepairRounds` person-requested
-   replans and records the instructions it carried; a replan beyond that bound
-   completes with a `plan-blocked` report. `stop` completes with a
-   `plan-stopped` report. The model-facing workflow tool cannot answer this
-   gate.
+   returns validated `summary`, `steps`, `files`, `tests`, and `risks` data, and
+   its prompt forbids creating, modifying, deleting, or moving a file.
+2. When `approvalMode` is `human` and `requirePlanApproval` is true, `approvePlan`
+   parks on a protected human decision with `continue`, `replan` plus exact
+   instructions, and `stop`. `replan` returns to the planner within
+   `maxRepairRounds` person-requested replans and records the instructions it
+   carried; a replan beyond that bound completes with a `plan-blocked` report.
+   `stop` completes with a `plan-stopped` report. The model-facing workflow tool
+   cannot answer this gate, and `approvalMode: "none"` never reaches it.
 3. `baseline` records `HEAD` and the current branch before any worker runs, so a
    worker that commits or switches branches is visible instead of silently kept.
    `implement` then edits only inside `projectCwd` with the normal edit tools. Its
    validated report names every file the run changed, including files changed in
    an earlier round.
-4. `verify` runs the plan's tests and repository checks with read-only tools.
-   The report lists every exact command and exit code. A passing report needs at
+4. `verify` runs the plan's tests and repository checks. Its tools include
+   `bash` because tests need it, which is write-capable; the tool allowlist
+   cannot express read-only-with-command-execution, so the prompt states that
+   enforcement is prompt-only and that editing is forbidden. The report lists
+   every exact command and exit code. A passing report needs at
    least one command. Both that rule and every other report-shape rule are in the
    worker's JSON Schema, so the `workflow_status` tool rejects a bad report before
    it is acked. The one remaining validator rule, "a passing report cannot carry
@@ -1164,19 +1180,25 @@ The graph:
    commands, within `maxRepairRounds` failed verification reports. The bound
    counts failures, not visits: a passing verification never consumes a repair.
 6. `review` compares the working tree with `baseBranch` and returns a validated
-   verdict, summary, and path/severity/summary findings. `approve` cannot carry
+   verdict, summary, and path/severity/summary findings. It holds `bash` for
+   read-only git inspection and checks only; editing is forbidden by prompt.
+   `approve` cannot carry
    an `error` finding, and `changes_requested` needs at least one finding.
    `changes_requested` routes back to `implement` within the same bound, counted
-   as failed review reports.
-7. After an approving review, `humanReview` parks on a protected human decision
-   with `accept`, `changes` plus exact instructions, and `stop`. `changes`
+   as failed review reports. The reviewer runs in both approval modes.
+7. After an approving review in `approvalMode: "human"`, `humanReview` parks on a
+   protected human decision with `accept`, `changes` plus exact instructions, and
+   `stop`. `changes`
    starts another implement, verify, and review round, and counts toward the
    same `maxRepairRounds` bound as a failed review, so a gate that keeps
    answering `changes` reaches a `review-blocked` report instead of the step
-   budget. `stop` completes with a `review-stopped` report and no commit.
-8. `accept` routes to `commit` only when `authority.commit` is true, then
-   `finish`. The commit action re-reads `authority.commit` and the recorded
-   `accept` answer itself, then stages exactly the reported files and writes a
+   budget. `stop` completes with a `review-stopped` report and no commit. After
+   an approving review in `approvalMode: "none"`, the run goes straight to
+   `unreviewed` with no gate.
+8. In `approvalMode: "human"`, `accept` routes to `commit` only when
+   `authority.commit` is true, then `finish`. The commit action re-reads
+   `authority.commit` and the recorded `accept` answer itself, refuses the
+   unattended mode outright, then stages exactly the reported files and writes a
    `Pi-Build-Run: <runId>` trailer. It refuses, with a reason in the report, when
    a reported path is a directory, when a reported path is neither present nor
    tracked, when the git index already holds staged changes, when the staged set
@@ -1188,15 +1210,23 @@ The graph:
    context shape. The definition snapshot records `projectCwdDynamic` instead of
    a guessed path, and every attempt re-derives and re-validates the directory.
 
-The accepted result uses `schema: "pi-workflows.build-report.v1"` and
-`status: "accepted"`, and carries the task, project directory, base branch,
+The accepted result uses `schema: "pi-workflows.build-report.v1"`,
+`status: "accepted"`, `approvalMode: "human"`, `accepted: true`, and
+`acceptedBy: "human"`, and carries the task, project directory, base branch,
 scope, authority, validated plan, implementation, verification, review, both
-human decisions, the commit outcome, and per-step round counts. A stopped result
-uses the same schema with `status: "stopped"`, `reason: "plan-stopped"` or
+human decisions, the commit outcome, and per-step round counts. The unreviewed
+result uses the same schema with `status: "unreviewed"`, `approvalMode: "none"`,
+`accepted: false`, `acceptedBy: null`, the same reviewed evidence, a commit
+outcome with `committed: false` and its reason, and the round counts. It is a
+candidate for a person to inspect, never approved work; nothing may commit,
+merge, release, or deploy on it alone. A stopped result
+uses the same schema with `status: "stopped"`, `approvalMode`, `reason:
+"plan-stopped"` or
 `"review-stopped"`, the gate decision, the round counts, and whatever plan,
 implementation, verification, and review evidence already existed. Exhausting
 the repair bound completes through the `blocked` exit with `status: "blocked"`,
-`reason: "plan-blocked"`, `"verification-blocked"`, or `"review-blocked"`, a
+`approvalMode`, `reason: "plan-blocked"`, `"verification-blocked"`, or
+`"review-blocked"`, a
 `repairs` object naming the declared `limit` and the real `planReplans`,
 `verificationFailures`, `reviewFailures`, and `humanChangeRounds`, a `blocker`
 sentence that quotes the replan instructions, failing commands, or error findings
@@ -1205,7 +1235,7 @@ that exhausted the bound, the same evidence, and uncommitted working-tree work.
 implementation starts from an unapproved plan.
 
 The workflow declares exactly one exit per terminal node — `accepted`,
-`stopped`, and `blocked` — so it can be included as a sub-workflow.
+`unreviewed`, `stopped`, and `blocked` — so it can be included as a sub-workflow.
 
 One run owns one directory. A session can hold several `build` runs at once and
 its model turns interleave, but two runs that edit the same directory race on
