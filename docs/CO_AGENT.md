@@ -703,7 +703,9 @@ attempt could still report. `--json` prints one
 
 Both built-ins require the co-agent runtime dependency described above. Their
 worker prompts use `workflow_status`; the node contract and report rules are the
-same for hand-written workflows.
+same for hand-written workflows. The operator-facing `build` workflow composes
+four sequential co-agent nodes against one project directory; see
+[the build workflow](WORKFLOWS.md#built-in-build).
 
 ## Interactive E2E scenarios
 

@@ -38,13 +38,14 @@ Or try the npm package without installing it:
 pi -e npm:@hacooke/pi-workflows-parallel
 ```
 
-The Pi package includes the extension and seven optional skills:
+The Pi package includes the extension and eight optional skills:
 
 - `pi-workflows` teaches the agent how to operate and author workflows.
 - `monitor` starts and operates the built-in monitor workflow.
 - `autoplan` selects the best practical solution and writes an implementation plan.
 - `autodoc` records an existing plan in canonical documentation.
 - `autoimplement` implements an existing plan and verifies the result.
+- `build` starts the built-in build workflow: one Plan→Implement→Test→Review run with isolated co-agent workers, two verified-human gates, and a local-only commit option. V1 never pushes, opens a pull request, merges, releases, or deploys.
 - `sanity-check` reviews whether a contribution is necessary, and whether it is focused and well supported.
 - `co-agent-minimal` starts the built-in co-agent workflow: one worker on one bounded task. The worker runs in its own Pi process and project directory, or in an explicit existing directory passed as the optional `projectCwd` input, and the workflow completes on its terminal report. Co-agent nodes require the `@hacooke/pi-co-agent` runtime; see the [co-agent reference](docs/CO_AGENT.md).
 
@@ -246,6 +247,17 @@ current authority cannot block a valid practical solution. The workflow keeps
 the detailed implementation plan and shows one short assistant response with
 the selected plan and a gist of every rejected option. `autoplan` replaces the
 earlier `autodevise` name, and the old command and export are not retained.
+
+The built-in `build` workflow is the dogfooding path from a task to a reviewed
+change. A planner, an implementer, an independent tester, and a reviewer run as
+separate co-agent workers in one existing project directory. The run pauses for
+a person to approve the plan and again to accept the reviewed change. A failed
+verification or a change request repairs the same working tree within a bounded
+number of rounds. V1 is local-only: it never creates a worktree or branch, and it
+never pushes, opens a pull request, merges, releases, or deploys. A local commit
+happens only when `authority.commit` is true and a person accepted the change.
+Separate concurrent builds need separate project directories. See
+[docs/WORKFLOWS.md](docs/WORKFLOWS.md#built-in-build) and the `build` skill.
 
 ## Viewers
 

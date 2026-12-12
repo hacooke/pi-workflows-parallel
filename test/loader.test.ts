@@ -58,6 +58,7 @@ describe("discoverWorkflows", () => {
       ["autoimplement", "builtin"],
       ["plan-approval", "builtin"],
       ["sanity-check", "builtin"],
+      ["build", "builtin"],
       ["co-agent-minimal", "builtin"],
       ["monitor", "builtin"],
     ]);
@@ -70,7 +71,7 @@ describe("discoverWorkflows", () => {
 
     const discovered = await discoverWorkflows({ cwd, homeDir }, builtinWorkflowCatalog);
 
-    expect(discovered).toHaveLength(9);
+    expect(discovered).toHaveLength(10);
     expect(discovered[0]?.source).toBe("project");
     expect(discovered.slice(1).map((item) => item.name)).toEqual([
       "plain-summary",
@@ -79,6 +80,7 @@ describe("discoverWorkflows", () => {
       "autoimplement",
       "plan-approval",
       "sanity-check",
+      "build",
       "co-agent-minimal",
       "monitor",
     ]);
@@ -96,6 +98,7 @@ describe("discoverWorkflows", () => {
       "autoimplement",
       "plan-approval",
       "sanity-check",
+      "build",
       "co-agent-minimal",
       "monitor",
     ]);

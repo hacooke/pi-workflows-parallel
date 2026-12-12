@@ -2,6 +2,7 @@ import { BuiltinWorkflowCatalog } from "../workflows/catalog.js";
 import autodocWorkflow from "./autodoc.workflow.js";
 import autoimplementWorkflow from "./autoimplement.workflow.js";
 import autoplanWorkflow from "./autoplan.workflow.js";
+import buildWorkflow from "./build.workflow.js";
 import changeVerificationWorkflow from "./change-verification.workflow.js";
 import coAgentMinimalWorkflow from "./co-agent-minimal.workflow.js";
 import coAgentReviewedWorkflow from "./co-agent-reviewed.workflow.js";
@@ -19,6 +20,7 @@ export const builtinWorkflowCatalog = new BuiltinWorkflowCatalog([
   { id: "autoimplement", revision: "14", definition: autoimplementWorkflow },
   { id: "plan-approval", revision: "4", definition: planApprovalWorkflow },
   { id: "sanity-check", revision: "6", definition: sanityCheckWorkflow },
+  { id: "build", revision: "1", definition: buildWorkflow },
   { id: "co-agent-minimal", revision: "1", definition: coAgentMinimalWorkflow },
   {
     // Reference example, not an operator workflow: start it by the explicit ref

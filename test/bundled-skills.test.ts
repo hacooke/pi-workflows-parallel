@@ -20,6 +20,7 @@ describe("bundled workflow skills", () => {
       "autodoc",
       "autoimplement",
       "autoplan",
+      "build",
       "co-agent-minimal",
       "monitor",
       "pi-workflows",
@@ -30,7 +31,7 @@ describe("bundled workflow skills", () => {
     }
   });
 
-  it.each(["autodoc", "autoimplement", "autoplan", "co-agent-minimal", "sanity-check"])(
+  it.each(["autodoc", "autoimplement", "autoplan", "build", "co-agent-minimal", "sanity-check"])(
     "routes %s through its built-in workflow",
     (name) => {
       expect(skill(name)).toContain(`built-in \`${name}\` workflow`);

@@ -1,0 +1,564 @@
+/**
+ * Input and report contracts for the built-in `build` workflow.
+ *
+ * The workflow runs four isolated co-agent workers (planner, implementer,
+ * tester, reviewer) in one existing project directory, with two verified-human
+ * gates and an optional scoped local commit. V1 is deliberately local: it never
+ * pushes, opens a pull request, merges, releases, or deploys, and it never
+ * creates, switches, or removes a worktree or branch.
+ */
+
+import { statSync } from "node:fs";
+import path from "node:path";
+
+export const BUILD_REPORT_SCHEMA = "pi-workflows.build-report.v1";
+
+export const BUILD_AUTHORITY_FIELDS = [
+  "commit",
+  "push",
+  "openPullRequest",
+  "merge",
+  "release",
+  "deploy",
+] as const;
+
+export type BuildAuthorityField = (typeof BUILD_AUTHORITY_FIELDS)[number];
+
+export type BuildAuthority = Record<BuildAuthorityField, boolean>;
+
+const UNSUPPORTED_AUTHORITY: Record<Exclude<BuildAuthorityField, "commit">, string> = {
+  push: "push",
+  openPullRequest: "open pull requests",
+  merge: "merge",
+  release: "release",
+  deploy: "deploy",
+};
+
+export const DEFAULT_MAX_REPAIR_ROUNDS = 2;
+export const MAX_MAX_REPAIR_ROUNDS = 5;
+export const DEFAULT_NODE_TIMEOUT_MINUTES = 30;
+export const MAX_NODE_TIMEOUT_MINUTES = 480;
+
+export type BuildInput = {
+  task: string;
+  projectCwd: string;
+  baseBranch: string;
+  scope: string;
+  authority: BuildAuthority;
+  requirePlanApproval: boolean;
+  maxRepairRounds: number;
+  nodeTimeoutMinutes: number;
+};
+
+export type BuildPlan = {
+  summary: string;
+  steps: string[];
+  files: string[];
+  tests: string[];
+  risks: string[];
+};
+
+export type BuildImplementation = {
+  summary: string;
+  changedFiles: string[];
+  notes: string[];
+};
+
+export type BuildCheck = {
+  command: string;
+  exitCode: number;
+  summary: string;
+};
+
+export type BuildVerification = {
+  passed: boolean;
+  commands: BuildCheck[];
+  notes: string[];
+};
+
+export const BUILD_FINDING_SEVERITIES = ["error", "warning", "info"] as const;
+export type BuildFindingSeverity = (typeof BUILD_FINDING_SEVERITIES)[number];
+
+export type BuildFinding = {
+  path: string;
+  severity: BuildFindingSeverity;
+  summary: string;
+};
+
+export const BUILD_REVIEW_VERDICTS = ["approve", "changes_requested"] as const;
+export type BuildReviewVerdict = (typeof BUILD_REVIEW_VERDICTS)[number];
+
+export type BuildReview = {
+  verdict: BuildReviewVerdict;
+  summary: string;
+  findings: BuildFinding[];
+};
+
+export type BuildCommit = {
+  committed: boolean;
+  adopted: boolean;
+  revision?: string;
+  reason?: string;
+};
+
+export type BuildDecision = {
+  choice: string;
+  provenance?: "human" | "timeout";
+  input?: Record<string, string>;
+};
+
+export type BuildRounds = {
+  plan: number;
+  implement: number;
+  verify: number;
+  review: number;
+};
+
+export type BuildAccepted = {
+  schema: typeof BUILD_REPORT_SCHEMA;
+  status: "accepted";
+  task: string;
+  projectCwd: string;
+  baseBranch: string;
+  scope: string;
+  authority: BuildAuthority;
+  plan: BuildPlan;
+  implementation: BuildImplementation;
+  verification: BuildVerification;
+  review: BuildReview;
+  planDecision?: BuildDecision;
+  decision: BuildDecision;
+  commit: BuildCommit;
+  rounds: BuildRounds;
+};
+
+export type BuildStoppedReason = "plan-stopped" | "review-stopped";
+
+export type BuildStopped = {
+  schema: typeof BUILD_REPORT_SCHEMA;
+  status: "stopped";
+  reason: BuildStoppedReason;
+  task: string;
+  projectCwd: string;
+  baseBranch: string;
+  scope: string;
+  authority: BuildAuthority;
+  plan?: BuildPlan;
+  decision: BuildDecision;
+  rounds: BuildRounds;
+};
+
+export function record(value: unknown, label: string): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+export function nonEmptyText(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function exactKeys(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+  label: string,
+): void {
+  const unknown = Object.keys(value).find((key) => !allowed.includes(key));
+  if (unknown !== undefined) {
+    throw new Error(`${label} does not accept ${unknown}`);
+  }
+}
+
+function booleanValue(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") throw new Error(`${label} must be a boolean`);
+  return value;
+}
+
+function optionalBoolean(value: unknown, label: string, fallback: boolean): boolean {
+  return value === undefined ? fallback : booleanValue(value, label);
+}
+
+function integerInRange(value: unknown, label: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} must be an integer from ${min} through ${max}`);
+  }
+  return value;
+}
+
+function textList(value: unknown, label: string): string[] {
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array`);
+  return value.map((item, index) => nonEmptyText(item, `${label}[${index}]`));
+}
+
+/** Repository-relative path with no `..` segment and no absolute form. */
+export function parseChangedPath(value: unknown, label: string): string {
+  const text = nonEmptyText(value, label);
+  if (path.isAbsolute(text) || /^[A-Za-z]:[\\/]/u.test(text)) {
+    throw new Error(`${label} must be relative to the project directory, received ${text}`);
+  }
+  if (text.split(/[\\/]/u).includes("..")) {
+    throw new Error(`${label} must not contain a '..' segment, received ${text}`);
+  }
+  return text;
+}
+
+/** Absolute existing directory, with no `..` segment. */
+export function parseBuildProjectCwd(value: unknown): string {
+  const text = nonEmptyText(value, "build projectCwd");
+  if (!path.isAbsolute(text)) throw new Error("build projectCwd must be an absolute path");
+  if (text.split(/[\\/]/u).includes("..")) {
+    throw new Error("build projectCwd must not contain a '..' segment");
+  }
+  const stats = statSync(text, { throwIfNoEntry: false });
+  if (stats === undefined) throw new Error("build projectCwd does not exist");
+  if (!stats.isDirectory()) throw new Error("build projectCwd is not a directory");
+  return text;
+}
+
+export function parseBuildAuthority(value: unknown): BuildAuthority {
+  const authority = value === undefined ? {} : record(value, "build authority");
+  exactKeys(authority, BUILD_AUTHORITY_FIELDS, "build authority");
+  const parsed = Object.fromEntries(
+    BUILD_AUTHORITY_FIELDS.map((field) => [
+      field,
+      optionalBoolean(authority[field], `build authority ${field}`, false),
+    ]),
+  ) as BuildAuthority;
+  for (const [field, description] of Object.entries(UNSUPPORTED_AUTHORITY)) {
+    if (parsed[field as keyof typeof UNSUPPORTED_AUTHORITY]) {
+      throw new Error(
+        `build v1 does not ${description}; set authority.${field} to false. Start a separate authorized step for that action.`,
+      );
+    }
+  }
+  return parsed;
+}
+
+export function parseBuildInput(value: unknown): BuildInput {
+  const input = record(value, "build input");
+  exactKeys(
+    input,
+    [
+      "task",
+      "projectCwd",
+      "baseBranch",
+      "scope",
+      "authority",
+      "requirePlanApproval",
+      "maxRepairRounds",
+      "nodeTimeoutMinutes",
+    ],
+    "build input",
+  );
+  const planApproval =
+    input.requirePlanApproval === undefined
+      ? true
+      : booleanValue(input.requirePlanApproval, "build requirePlanApproval");
+  const maxRepairRounds =
+    input.maxRepairRounds === undefined
+      ? DEFAULT_MAX_REPAIR_ROUNDS
+      : integerInRange(input.maxRepairRounds, "build maxRepairRounds", 0, MAX_MAX_REPAIR_ROUNDS);
+  const nodeTimeoutMinutes =
+    input.nodeTimeoutMinutes === undefined
+      ? DEFAULT_NODE_TIMEOUT_MINUTES
+      : integerInRange(
+          input.nodeTimeoutMinutes,
+          "build nodeTimeoutMinutes",
+          1,
+          MAX_NODE_TIMEOUT_MINUTES,
+        );
+  return {
+    task: nonEmptyText(input.task, "build task"),
+    projectCwd: parseBuildProjectCwd(input.projectCwd),
+    baseBranch: nonEmptyText(input.baseBranch, "build baseBranch"),
+    scope: nonEmptyText(input.scope, "build scope"),
+    authority: parseBuildAuthority(input.authority),
+    requirePlanApproval: planApproval,
+    maxRepairRounds,
+    nodeTimeoutMinutes,
+  };
+}
+
+/** First non-empty line, used for run titles and commit subjects. */
+export function firstLine(value: string): string {
+  const line = value
+    .split(/\r?\n/u)
+    .map((item) => item.trim())
+    .find((item) => item.length > 0);
+  return line ?? value.trim();
+}
+
+export function parseBuildPlan(value: unknown): BuildPlan {
+  const plan = record(value, "build plan");
+  exactKeys(plan, ["summary", "steps", "files", "tests", "risks"], "build plan");
+  const steps = textList(plan.steps, "build plan steps");
+  if (steps.length === 0) throw new Error("build plan steps must contain at least one step");
+  return {
+    summary: nonEmptyText(plan.summary, "build plan summary"),
+    steps,
+    files: textList(plan.files, "build plan files"),
+    tests: textList(plan.tests, "build plan tests"),
+    risks: textList(plan.risks, "build plan risks"),
+  };
+}
+
+export function parseBuildImplementation(value: unknown): BuildImplementation {
+  const implementation = record(value, "build implementation");
+  exactKeys(implementation, ["summary", "changedFiles", "notes"], "build implementation");
+  const changedFiles = textList(implementation.changedFiles, "build implementation changedFiles");
+  return {
+    summary: nonEmptyText(implementation.summary, "build implementation summary"),
+    changedFiles: changedFiles.map((file, index) =>
+      parseChangedPath(file, `build implementation changedFiles[${index}]`),
+    ),
+    notes: textList(implementation.notes, "build implementation notes"),
+  };
+}
+
+export function parseBuildCheck(value: unknown, index: number): BuildCheck {
+  const label = `build verification commands[${index}]`;
+  const check = record(value, label);
+  exactKeys(check, ["command", "exitCode", "summary"], label);
+  if (!Number.isInteger(check.exitCode)) {
+    throw new Error(`${label} exitCode must be an integer`);
+  }
+  return {
+    command: nonEmptyText(check.command, `${label} command`),
+    exitCode: check.exitCode as number,
+    summary: nonEmptyText(check.summary, `${label} summary`),
+  };
+}
+
+export function parseBuildVerification(value: unknown): BuildVerification {
+  const verification = record(value, "build verification");
+  exactKeys(verification, ["passed", "commands", "notes"], "build verification");
+  if (!Array.isArray(verification.commands)) {
+    throw new Error("build verification commands must be an array");
+  }
+  const commands = verification.commands.map(parseBuildCheck);
+  const passed = booleanValue(verification.passed, "build verification passed");
+  if (passed && commands.length === 0) {
+    throw new Error("build verification cannot pass without at least one command");
+  }
+  const failed = commands.filter((check) => check.exitCode !== 0);
+  if (passed && failed.length > 0) {
+    throw new Error(
+      `build verification cannot pass while ${failed
+        .map((check) => `${JSON.stringify(check.command)} exited ${check.exitCode}`)
+        .join(", ")}`,
+    );
+  }
+  return {
+    passed,
+    commands,
+    notes: textList(verification.notes, "build verification notes"),
+  };
+}
+
+export function parseBuildFinding(value: unknown, index: number): BuildFinding {
+  const label = `build review findings[${index}]`;
+  const finding = record(value, label);
+  exactKeys(finding, ["path", "severity", "summary"], label);
+  const severity = finding.severity;
+  if (
+    typeof severity !== "string" ||
+    !(BUILD_FINDING_SEVERITIES as readonly string[]).includes(severity)
+  ) {
+    throw new Error(`${label} severity must be one of ${BUILD_FINDING_SEVERITIES.join(", ")}`);
+  }
+  return {
+    path: parseChangedPath(finding.path, `${label} path`),
+    severity: severity as BuildFindingSeverity,
+    summary: nonEmptyText(finding.summary, `${label} summary`),
+  };
+}
+
+export function parseBuildReview(value: unknown): BuildReview {
+  const review = record(value, "build review");
+  exactKeys(review, ["verdict", "summary", "findings"], "build review");
+  const verdict = review.verdict;
+  if (
+    typeof verdict !== "string" ||
+    !(BUILD_REVIEW_VERDICTS as readonly string[]).includes(verdict)
+  ) {
+    throw new Error(`build review verdict must be one of ${BUILD_REVIEW_VERDICTS.join(", ")}`);
+  }
+  if (!Array.isArray(review.findings)) throw new Error("build review findings must be an array");
+  const findings = review.findings.map(parseBuildFinding);
+  if (verdict === "approve" && findings.some((finding) => finding.severity === "error")) {
+    throw new Error("build review cannot approve while it reports an error finding");
+  }
+  if (verdict === "changes_requested" && findings.length === 0) {
+    throw new Error("build review changes_requested requires at least one finding");
+  }
+  return {
+    verdict: verdict as BuildReviewVerdict,
+    summary: nonEmptyText(review.summary, "build review summary"),
+    findings,
+  };
+}
+
+export function parseBuildCommit(value: unknown): BuildCommit {
+  const commit = record(value, "build commit");
+  exactKeys(commit, ["committed", "adopted", "revision", "reason"], "build commit");
+  const committed = booleanValue(commit.committed, "build commit committed");
+  const adopted = booleanValue(commit.adopted, "build commit adopted");
+  const revision =
+    commit.revision === undefined
+      ? undefined
+      : nonEmptyText(commit.revision, "build commit revision");
+  const reason =
+    commit.reason === undefined ? undefined : nonEmptyText(commit.reason, "build commit reason");
+  if (committed && revision === undefined) {
+    throw new Error("build commit committed requires a revision");
+  }
+  if (!committed && reason === undefined) {
+    throw new Error("build commit not committed requires a reason");
+  }
+  return {
+    committed,
+    adopted,
+    ...(revision === undefined ? {} : { revision }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+export function parseBuildDecision(value: unknown, label = "build decision"): BuildDecision {
+  const decision = record(value, label);
+  exactKeys(decision, ["choice", "provenance", "input"], label);
+  const provenance = decision.provenance;
+  if (provenance !== undefined && provenance !== "human" && provenance !== "timeout") {
+    throw new Error(`${label} provenance must be human or timeout`);
+  }
+  let input: Record<string, string> | undefined;
+  if (decision.input !== undefined) {
+    const rawInput = record(decision.input, `${label} input`);
+    input = Object.fromEntries(
+      Object.entries(rawInput).map(([key, item]) => [
+        key,
+        nonEmptyText(item, `${label} input ${key}`),
+      ]),
+    );
+  }
+  return {
+    choice: nonEmptyText(decision.choice, `${label} choice`),
+    ...(provenance === undefined ? {} : { provenance }),
+    ...(input === undefined ? {} : { input }),
+  };
+}
+
+export function parseBuildRounds(value: unknown): BuildRounds {
+  const rounds = record(value, "build rounds");
+  exactKeys(rounds, ["plan", "implement", "verify", "review"], "build rounds");
+  return {
+    plan: integerInRange(rounds.plan, "build rounds plan", 0, 1_000_000),
+    implement: integerInRange(rounds.implement, "build rounds implement", 0, 1_000_000),
+    verify: integerInRange(rounds.verify, "build rounds verify", 0, 1_000_000),
+    review: integerInRange(rounds.review, "build rounds review", 0, 1_000_000),
+  };
+}
+
+function parseReportBase(value: Record<string, unknown>): {
+  task: string;
+  projectCwd: string;
+  baseBranch: string;
+  scope: string;
+  authority: BuildAuthority;
+  rounds: BuildRounds;
+} {
+  return {
+    task: nonEmptyText(value.task, "build report task"),
+    projectCwd: nonEmptyText(value.projectCwd, "build report projectCwd"),
+    baseBranch: nonEmptyText(value.baseBranch, "build report baseBranch"),
+    scope: nonEmptyText(value.scope, "build report scope"),
+    authority: parseBuildAuthority(value.authority),
+    rounds: parseBuildRounds(value.rounds),
+  };
+}
+
+export function parseBuildAccepted(value: unknown): BuildAccepted {
+  const report = record(value, "build accepted result");
+  exactKeys(
+    report,
+    [
+      "schema",
+      "status",
+      "task",
+      "projectCwd",
+      "baseBranch",
+      "scope",
+      "authority",
+      "plan",
+      "implementation",
+      "verification",
+      "review",
+      "planDecision",
+      "decision",
+      "commit",
+      "rounds",
+    ],
+    "build accepted result",
+  );
+  if (report.schema !== BUILD_REPORT_SCHEMA) {
+    throw new Error(`build accepted result schema must be ${BUILD_REPORT_SCHEMA}`);
+  }
+  if (report.status !== "accepted") {
+    throw new Error("build accepted result status must be accepted");
+  }
+  return {
+    schema: BUILD_REPORT_SCHEMA,
+    status: "accepted",
+    ...parseReportBase(report),
+    plan: parseBuildPlan(report.plan),
+    implementation: parseBuildImplementation(report.implementation),
+    verification: parseBuildVerification(report.verification),
+    review: parseBuildReview(report.review),
+    ...(report.planDecision === undefined
+      ? {}
+      : { planDecision: parseBuildDecision(report.planDecision, "build plan decision") }),
+    decision: parseBuildDecision(report.decision),
+    commit: parseBuildCommit(report.commit),
+  };
+}
+
+export function parseBuildStopped(value: unknown): BuildStopped {
+  const report = record(value, "build stopped result");
+  exactKeys(
+    report,
+    [
+      "schema",
+      "status",
+      "reason",
+      "task",
+      "projectCwd",
+      "baseBranch",
+      "scope",
+      "authority",
+      "plan",
+      "decision",
+      "rounds",
+    ],
+    "build stopped result",
+  );
+  if (report.schema !== BUILD_REPORT_SCHEMA) {
+    throw new Error(`build stopped result schema must be ${BUILD_REPORT_SCHEMA}`);
+  }
+  if (report.status !== "stopped") {
+    throw new Error("build stopped result status must be stopped");
+  }
+  if (report.reason !== "plan-stopped" && report.reason !== "review-stopped") {
+    throw new Error("build stopped result reason must be plan-stopped or review-stopped");
+  }
+  return {
+    schema: BUILD_REPORT_SCHEMA,
+    status: "stopped",
+    reason: report.reason,
+    ...parseReportBase(report),
+    ...(report.plan === undefined ? {} : { plan: parseBuildPlan(report.plan) }),
+    decision: parseBuildDecision(report.decision),
+  };
+}

@@ -42,7 +42,7 @@ Files are discovered by suffix (`.workflow.ts`, `.workflow.js`, `.workflow.mts`,
 3. Workflows built into Pi Workflows
 
 Pi Workflows includes built-in `plain-summary`, `autoplan`, `autodoc`,
-`autoimplement`, `plan-approval`, `sanity-check`, `monitor`,
+`autoimplement`, `plan-approval`, `sanity-check`, `build`, `monitor`,
 `co-agent-minimal`, and the non-discoverable `co-agent-reviewed` workflows.
 `autoplan` is the current name for the
 planning workflow that was first released as `autodevise`; the old command and
@@ -880,6 +880,92 @@ Autoimplement inspects every pull request before it waits for CI. It accepts onl
 The action abort signal stops active command process groups and prevents queued commands from starting. Accepted outputs use immutable events and content-addressed blobs. An interrupted unaccepted batch runs again because batch commands are read-only or isolated local checks. Progress updates contain metadata only and never control routing. Truncated reviewer or CI output cannot count as clean. See [Run independent commands in bounded batches](plans/2026-08-20-bounded-command-batches-plan.md) for the complete contract and implementation plan.
 
 A branch blocker does not end Autoimplement by itself. The controller can repair, retry, redesign, move to another safe branch, or return blocked. A blocked decision requires current evidence and at least one checked alternative. The loop permits at most 40 accepted decisions and removes a route after three consecutive returns with the same stable facts. Changed evidence resets that route count. If the controller itself fails or times out three times without an accepted decision, Autoimplement returns a normal blocked result. These limits prevent blind retries while allowing real progress.
+
+### Built-in build
+
+The built-in `build` workflow is one scoped Plan→Implement→Test→Review run in
+one existing project directory. It uses four co-agent nodes and no group,
+swarm, or fan-out: the planner, implementer, independent tester, and reviewer
+each run alone, one after another, in the same directory.
+
+```json
+{
+  "task": "Reject an empty parser value with a clear error and cover it with a focused test.",
+  "projectCwd": "/absolute/path/to/repository",
+  "baseBranch": "main",
+  "scope": "Only /absolute/path/to/repository. Allowed: edit src/parser.ts and test/parser.test.ts, run the parser test. Forbidden: other repositories, commit, push, pull request, merge, release, deploy.",
+  "authority": {
+    "commit": false,
+    "push": false,
+    "openPullRequest": false,
+    "merge": false,
+    "release": false,
+    "deploy": false
+  }
+}
+```
+
+`task`, `projectCwd`, `baseBranch`, and `scope` are required. `projectCwd` must
+be an absolute, existing directory with no `..` segment. The workflow never
+creates a worktree or branch, so a caller that wants isolation passes a
+worktree that already exists. `requirePlanApproval` defaults to `true`.
+`maxRepairRounds` is an integer from 0 through 5 and defaults to 2.
+`nodeTimeoutMinutes` is an integer from 1 through 480 and defaults to 30.
+Unknown input fields are rejected.
+
+`authority` has six booleans and every one defaults to false. Only `commit` may
+be true, and it means one local commit after the human acceptance gate. V1
+rejects `push`, `openPullRequest`, `merge`, `release`, and `deploy` when they are
+true, with an error that says the action is not available in this version. The
+workflow never infers remote authority from a build request.
+
+The graph:
+
+1. `plan` runs the planner with only `read`, `grep`, `find`, and `ls`. It
+   returns validated `summary`, `steps`, `files`, `tests`, and `risks` data.
+2. When `requirePlanApproval` is true, `approvePlan` parks on a protected human
+   decision with `continue`, `replan` plus exact instructions, and `stop`.
+   `replan` returns to the planner; `stop` completes with a `plan-stopped`
+   report. The model-facing workflow tool cannot answer this gate.
+3. `implement` edits only inside `projectCwd` with the normal edit tools. Its
+   validated report names every file the run changed, including files changed
+   in an earlier round.
+4. `verify` runs the plan's tests and repository checks with read-only tools.
+   The report lists every exact command and exit code. A passing report needs at
+   least one command and exit code 0 for all of them.
+5. A failed verification routes back to `implement` with the exact failing
+   commands, within `maxRepairRounds`.
+6. `review` compares the working tree with `baseBranch` and returns a validated
+   verdict, summary, and path/severity/summary findings. `approve` cannot carry
+   an `error` finding. `changes_requested` routes back to `implement` within the
+   same bound.
+7. After an approving review, `humanReview` parks on a protected human decision
+   with `accept`, `changes` plus exact instructions, and `stop`. `changes`
+   starts another implement, verify, and review round. `stop` completes with a
+   `review-stopped` report and no commit.
+8. `accept` routes to `commit` only when `authority.commit` is true, then
+   `finish`. The commit stages only the reported files and writes a
+   `Pi-Build-Run: <runId>` trailer. A retried commit that finds its own trailer
+   adopts the existing commit instead of committing twice.
+9. Every worker directory is a `projectCwd` resolver with the normal node
+   context shape. The definition snapshot records `projectCwdDynamic` instead of
+   a guessed path, and every attempt re-derives and re-validates the directory.
+
+The accepted result uses `schema: "pi-workflows.build-report.v1"` and
+`status: "accepted"`, and carries the task, project directory, base branch,
+scope, authority, validated plan, implementation, verification, review, both
+human decisions, the commit outcome, and per-step round counts. A stopped result
+uses the same schema with `status: "stopped"`, `reason: "plan-stopped"` or
+`"review-stopped"`, the decision, and any plan that existed. Exhausting the
+repair bound fails the run with a blocker naming the failing commands or error
+findings; accepted working-tree work stays uncommitted.
+
+One run owns one directory. A session can hold several `build` runs at once and
+its model turns interleave, but two runs that edit the same directory race on
+the same working tree. Separate concurrent builds need separate `projectCwd`
+directories, and each active co-agent run holds one server runner slot. The
+workflow spawns no terminal itself; co-agent transport requirements and
+retention rules are in [CO_AGENT.md](CO_AGENT.md).
 
 ### Built-in sanity check
 
