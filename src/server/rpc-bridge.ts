@@ -3,8 +3,9 @@ import {
   parseWorkflowSubmissionInput,
   WorkflowSubmissionToolParameters,
 } from "../workflows/tool-input.js";
+import { RPC_SUBMISSION_PREFIX } from "./rpc-submission.js";
 
-export const RPC_SUBMISSION_PREFIX = "PI_WORKFLOWS_STEP_SUBMISSION ";
+export { RPC_SUBMISSION_PREFIX };
 
 /**
  * Loaded into headless `pi --mode rpc` children spawned by the standalone

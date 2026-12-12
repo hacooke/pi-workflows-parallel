@@ -25,6 +25,7 @@ const DIST_CATALOG = path.join(REPO_ROOT, "dist", "builtins", "catalog.js");
 const DIST_LOADER = path.join(REPO_ROOT, "dist", "workflows", "loader.js");
 const DIST_GRAPH = path.join(REPO_ROOT, "dist", "workflows", "graph.js");
 const DIST_AGENT_GROUP = path.join(REPO_ROOT, "dist", "builtins", "pi-agent-group.js");
+const DIST_RPC_EXECUTOR = path.join(REPO_ROOT, "dist", "server", "rpc-executor.js");
 
 /**
  * Loader registration must resolve host packages exactly as an installed package
@@ -138,5 +139,17 @@ describe.skipIf(!hasDist)("builtin catalog without Pi host packages", () => {
     const result = await runIsolated(script);
     expect(result.code).not.toBe(0);
     expect(result.stderr).toContain("Cannot find package '@earendil-works/pi-ai'");
+  });
+
+  it("loads the runner RPC executor without pulling a Pi host package", async () => {
+    const script = [
+      `await import(${JSON.stringify(pathToFileURL(DIST_RPC_EXECUTOR).href)});`,
+      'process.stdout.write("loaded");',
+      "",
+    ].join("\n");
+    const result = await runIsolated(script);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("loaded");
   });
 });

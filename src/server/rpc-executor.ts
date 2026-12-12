@@ -7,7 +7,7 @@ import type {
   AgentStepRequest,
   AgentStepSubmission,
 } from "../workflows/types.js";
-import { RPC_SUBMISSION_PREFIX } from "./rpc-bridge.js";
+import { RPC_SUBMISSION_PREFIX } from "./rpc-submission.js";
 
 // Production resolves the compiled .js; tests and dev checkouts load the .ts
 // source, which pi compiles itself when loading extensions.
