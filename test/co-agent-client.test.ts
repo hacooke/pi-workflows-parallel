@@ -7,6 +7,7 @@ import {
   resetCoAgentClient,
   type CoAgentClient,
 } from "../src/workflows/co-agent/client.js";
+import { coAgentSessionEnv, coAgentSessionPiArgs } from "../src/workflows/co-agent/session.js";
 import { createFakeBackend, createTestInboxStore, type FakeBackend } from "./co-agent-helpers.js";
 
 const RUN_KEY = "pi-workflows-run-run-1";
@@ -106,6 +107,32 @@ describe("CoAgentClient", () => {
       parentKey: RUN_KEY,
     });
     await expect(store.hasInbox(RUN_KEY)).resolves.toBe(true);
+  });
+
+  it("forwards the child session flags and environment through existing spawn parameters", async () => {
+    const { store, backend, client } = await harness("co-agent-session-spawn");
+    const identity = {
+      sessionId: "piw-co-agent-0123456789abcdef0123456789abcdef",
+      sessionDir: `${store.rootDir}/co-agent-sessions/run-1`,
+    };
+    const spawned = await client.spawn({
+      name: "session-worker",
+      prompt: "work",
+      parentKey: RUN_KEY,
+      env: { PI_CO_AGENT_STATE_DIR: store.rootDir, ...coAgentSessionEnv(identity) },
+      piArgs: coAgentSessionPiArgs(identity),
+    });
+    expect(spawned.ok).toBe(true);
+
+    const call = backend.spawns[0];
+    const harnessCommand = call?.harness.join(" ") ?? "";
+    // Pi CLI flags only, so pi-co-agent keeps owning the harness command.
+    expect(harnessCommand).toContain(`--session-dir ${identity.sessionDir}`);
+    expect(harnessCommand).toContain(`--session-id ${identity.sessionId}`);
+    expect(harnessCommand).toContain(`PI_WORKFLOWS_CO_AGENT_SESSION_DIR=${identity.sessionDir}`);
+    expect(harnessCommand).toContain(
+      `PI_WORKFLOWS_CO_AGENT_SESSION_SPOOL=${identity.sessionDir}/capture`,
+    );
   });
 
   it("returns a spawn failure instead of throwing", async () => {

@@ -159,6 +159,30 @@ describe("pi-workflows co-agent output", () => {
     expect(text).toContain("error=worker went idle without a report");
   });
 
+  it("prints the child Pi session identity and says when it was never reported", () => {
+    const text = renderCoAgentAttemptList(
+      coAgentAttemptList({
+        runId: "run-1",
+        runStatus: "completed",
+        attempts: [
+          {
+            ...attempt,
+            sessionId: "piw-co-agent-0123456789abcdef0123456789abcdef",
+            sessionDir: "/tmp/piw/co-agent-sessions/run-1",
+            sessionFile: "/tmp/piw/co-agent-sessions/run-1/file.jsonl",
+          },
+          { ...attempt, attemptId: "attempt-2", sessionId: "piw-co-agent-feedface" },
+        ],
+      }),
+    );
+    expect(text).toContain(
+      "session=piw-co-agent-0123456789abcdef0123456789abcdef " +
+        "dir=/tmp/piw/co-agent-sessions/run-1 file=/tmp/piw/co-agent-sessions/run-1/file.jsonl",
+    );
+    // Degraded identity: the id is printed, the missing file is stated.
+    expect(text).toContain("session=piw-co-agent-feedface dir=unknown file=not reported");
+  });
+
   it("shows a refusal and an empty run without inventing an attempt", () => {
     const blocked = renderCoAgentAttemptList(
       coAgentAttemptList({

@@ -98,6 +98,36 @@ describe("StateDatabase", () => {
     ).toThrow(/CHECK constraint failed/);
   });
 
+  it("pins the co-agent attempt session identity columns", async () => {
+    const state = open(path.join(await makeTempDir("state-co-agent-session"), "state.sqlite"));
+    state.connection.pragma("foreign_keys = OFF");
+    const insert = state.connection.prepare(
+      `INSERT INTO co_agent_attempts
+         (attempt_id, run_id, node_id, terminal_name, orchestrator_key, launch_status,
+          session_id, session_dir, session_file, updated_at)
+       VALUES (?, ?, ?, 'terminal', 'orchestrator', 'launching', ?, ?, ?, 0)`,
+    );
+    // Identity is all-or-nothing per attempt: id and directory travel together.
+    insert.run("a-session", "r-session", "node", "piw-co-agent-a", "/tmp/sessions", null);
+    insert.run(
+      "a-session-file",
+      "r-session-file",
+      "node",
+      "piw-co-agent-b",
+      "/tmp/sessions",
+      "/tmp/sessions/file.jsonl",
+    );
+    for (const [sessionId, sessionDir, sessionFile] of [
+      [null, "/tmp/sessions", null],
+      [null, null, "/tmp/sessions/file.jsonl"],
+      ["piw-co-agent-c", null, null],
+    ]) {
+      expect(() =>
+        insert.run("a-bad-session", "r-bad-session", "node", sessionId, sessionDir, sessionFile),
+      ).toThrow(/CHECK constraint failed/);
+    }
+  });
+
   it("stores canonical JSON and text by content hash", async () => {
     const state = open(path.join(await makeTempDir("state-blobs"), "state.sqlite"));
     const first = state.putJson({ z: 1, a: [true, "x"] });

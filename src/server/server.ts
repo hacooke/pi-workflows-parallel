@@ -107,6 +107,7 @@ import {
   type CoAgentOperatorRetryRequest,
   type CoAgentReportReminderRequest,
   type CoAgentReportRequest,
+  type CoAgentSessionIdentityRequest,
 } from "../workflows/store.js";
 import type { WorkflowTransition } from "../workflows/transitions.js";
 import type {
@@ -4803,6 +4804,15 @@ export class WorkflowServer {
               payload.request,
               "co-agent launch result",
             ) as CoAgentCompleteLaunchRequest,
+          );
+          break;
+        case "store.recordCoAgentSessionIdentity":
+          result = await this.runStore.recordCoAgentSessionIdentity(
+            message.runId,
+            requireRecord(
+              payload.request,
+              "co-agent session identity request",
+            ) as CoAgentSessionIdentityRequest,
           );
           break;
         case "store.markCoAgentAdopted":

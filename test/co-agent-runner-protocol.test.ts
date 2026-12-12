@@ -25,6 +25,7 @@ type ProbeResults = {
   attemptId?: string;
   begin?: Record<string, unknown>;
   complete?: Record<string, unknown>;
+  sessionIdentity?: Record<string, unknown>;
   adopted?: Record<string, unknown>;
   foundAfterLaunch?: Record<string, unknown> | null;
   openAfterLaunch?: Array<{ attemptId?: string; launchStatus?: string }>;
@@ -203,6 +204,7 @@ describe("co-agent runner protocol", () => {
     const operations = [
       "store.beginCoAgentLaunch",
       "store.completeCoAgentLaunch",
+      "store.recordCoAgentSessionIdentity",
       "store.markCoAgentAdopted",
       "store.markCoAgentAmbiguous",
       "store.recordCoAgentReport",
@@ -250,11 +252,23 @@ describe("co-agent runner protocol", () => {
         launchStatus: "launching",
         reminderCount: 0,
       });
+      expect(results.begin).toMatchObject({
+        sessionId: "piw-co-agent-probe",
+        sessionDir: "/tmp/piw-co-agent-probe-sessions",
+      });
       expect(results.complete).toMatchObject({
         launchStatus: "launched",
         backendId: "backend-1",
         terminalName: `co-agent-${attemptId}`,
         inboxKey: `co-agent-${attemptId}`,
+      });
+      // The identity write travels the same allowlisted, claim-fenced protocol
+      // path as every other co-agent store call.
+      expect(results.sessionIdentity).toMatchObject({
+        attemptId,
+        sessionId: "piw-co-agent-probe",
+        sessionDir: "/tmp/piw-co-agent-probe-sessions",
+        sessionFile: "/tmp/piw-co-agent-probe-sessions/child.jsonl",
       });
       // Adoption goes through the protocol dispatch, keeps the worker identity, and rewrites the
       // launch status, so a wrong case mapping or a dropped request field fails here.
@@ -327,6 +341,7 @@ describe("co-agent runner protocol", () => {
       expect(stored.events).toEqual([
         { type: "co_agent_launch_requested", adopted: undefined },
         { type: "co_agent_launched", adopted: false },
+        { type: "co_agent_session", adopted: undefined },
         { type: "co_agent_launched", adopted: true },
         { type: "co_agent_report", adopted: undefined },
         { type: "co_agent_report_reminder", adopted: undefined },

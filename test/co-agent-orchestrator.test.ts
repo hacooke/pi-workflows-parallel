@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import type { InboxMessage } from "@hacooke/pi-co-agent";
 import { describe, expect, it } from "vitest";
 import type { JsonValue } from "../src/state/json.js";
@@ -16,6 +18,11 @@ import {
   type CoAgentSettledReason,
   type CoAgentTerminalCommitRequest,
 } from "../src/workflows/co-agent/orchestrator.js";
+import {
+  coAgentSessionIdentity,
+  coAgentSessionIdentityBody,
+  type CoAgentSessionIdentityReport,
+} from "../src/workflows/co-agent/session.js";
 import { ClaimLostError } from "../src/workflows/errors.js";
 import type { CoAgentReportRecord, CoAgentReportResult } from "../src/workflows/store.js";
 import { CO_AGENT_REPORT_SCHEMA } from "../src/workflows/types.js";
@@ -57,6 +64,17 @@ function inboxMessage(fields: Partial<InboxMessage> & { id: string; body: string
   };
 }
 
+/** Identity this run's worker would report, with the exact file it writes. */
+function sessionIdentity(): CoAgentSessionIdentityReport {
+  const identity = coAgentSessionIdentity({
+    runId: RUN_ID,
+    nodeId: "review",
+    attemptId: "attempt-1",
+    root: path.join(os.tmpdir(), "piw-orchestrator-sessions"),
+  });
+  return { ...identity, sessionFile: path.join(identity.sessionDir, "child.jsonl") };
+}
+
 function reportRecord(attemptId: string, message: string): CoAgentReportRecord {
   return { attemptId, reportId: "report-1", state: "completed", message, recordedAt: 0 };
 }
@@ -88,6 +106,7 @@ function stubClient(overrides: Partial<CoAgentClient>): CoAgentClient {
 type Recorder = {
   progress: CoAgentProgressUpdate[];
   terminals: CoAgentTerminalCommitRequest[];
+  identities: CoAgentSessionIdentityReport[];
   acked: string[][];
 };
 
@@ -99,6 +118,7 @@ function recordingChild(
     commitProgress?: (update: CoAgentProgressUpdate) => void | Promise<void>;
     commitTerminal?: (request: CoAgentTerminalCommitRequest) => CoAgentReportResult;
     prepareTerminal?: (data: JsonValue | undefined) => unknown | Promise<unknown>;
+    commitIdentity?: (identity: CoAgentSessionIdentityReport) => void | Promise<void>;
     settledReason?: () =>
       | CoAgentSettledReason
       | undefined
@@ -110,6 +130,11 @@ function recordingChild(
     attemptId: `attempt-${key}`,
     ...(options.prepareTerminal === undefined ? {} : { prepareTerminal: options.prepareTerminal }),
     settledReason: options.settledReason ?? (() => undefined),
+    commitIdentity:
+      options.commitIdentity ??
+      ((identity) => {
+        recorder.identities.push(identity);
+      }),
     commitProgress:
       options.commitProgress ??
       ((update) => {
@@ -132,7 +157,7 @@ function recordingChild(
 }
 
 function newRecorder(): Recorder {
-  return { progress: [], terminals: [], acked: [] };
+  return { progress: [], terminals: [], identities: [], acked: [] };
 }
 
 describe("CoAgentOrchestrator", () => {
@@ -306,6 +331,147 @@ describe("CoAgentOrchestrator", () => {
     expect(second.stale).toEqual([]);
     expect(second.progress).toEqual(["m-2"]);
     expect(recorder.progress.map((update) => update.idempotencyKey)).toEqual(["m-2"]);
+  });
+
+  it("commits a session identity a registered worker reports once", async () => {
+    const recorder = newRecorder();
+    const identity = sessionIdentity();
+    const batch = [
+      inboxMessage({
+        id: "identity-1",
+        type: "control",
+        body: coAgentSessionIdentityBody(identity),
+        taskId: "co-agent-a",
+      }),
+      // A redelivery of the same report is a second message id; the store is
+      // idempotent, and both are acknowledged.
+      inboxMessage({
+        id: "identity-2",
+        type: "control",
+        body: coAgentSessionIdentityBody(identity),
+        taskId: "co-agent-a",
+      }),
+    ];
+    const orchestrator = new CoAgentOrchestrator({
+      client: stubClient({
+        receive: async () => resultOk(batch),
+        ack: async () => resultOk(undefined),
+      }),
+      runId: RUN_ID,
+    });
+    orchestrator.setSessionDir(identity.sessionDir);
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+
+    const result = await orchestrator.drain();
+
+    expect(result.identities).toEqual(["identity-1", "identity-2"]);
+    expect(result.stale).toEqual([]);
+    expect(recorder.identities).toEqual([identity, identity]);
+  });
+
+  it("holds an identity that arrives before its worker is registered", async () => {
+    const recorder = newRecorder();
+    const identity = sessionIdentity();
+    const orchestrator = new CoAgentOrchestrator({
+      client: stubClient({
+        receive: async () =>
+          resultOk([
+            inboxMessage({
+              id: "identity-1",
+              type: "control",
+              body: coAgentSessionIdentityBody(identity),
+              taskId: "co-agent-late",
+            }),
+          ]),
+        ack: async () => resultOk(undefined),
+      }),
+      runId: RUN_ID,
+    });
+    orchestrator.setSessionDir(identity.sessionDir);
+
+    const first = await orchestrator.drain();
+
+    // Acknowledged so the inbox cannot grow, held so registration can still
+    // record it, and never recorded as a lost message.
+    expect(first.acked).toEqual(["identity-1"]);
+    expect(first.stale).toEqual([]);
+    expect(first.identities).toEqual([]);
+    // Nothing to settle while the child is unregistered: the entry is kept.
+    await orchestrator.settlePendingIdentities();
+    expect(recorder.identities).toEqual([]);
+
+    orchestrator.registerChild(recordingChild("co-agent-late", recorder));
+    await orchestrator.settlePendingIdentities();
+    expect(recorder.identities).toEqual([identity]);
+    // Settling twice writes nothing.
+    await orchestrator.settlePendingIdentities();
+    expect(recorder.identities).toEqual([identity]);
+  });
+
+  it("does not hold an identity for another directory and reports it stale", async () => {
+    const identity = sessionIdentity();
+    const orchestrator = new CoAgentOrchestrator({
+      client: stubClient({
+        receive: async () =>
+          resultOk([
+            inboxMessage({
+              id: "identity-1",
+              type: "control",
+              body: coAgentSessionIdentityBody(identity),
+              taskId: "co-agent-stranger",
+            }),
+          ]),
+        ack: async () => resultOk(undefined),
+      }),
+      runId: RUN_ID,
+    });
+    // The run records session identities under a different directory.
+    orchestrator.setSessionDir(path.join(identity.sessionDir, "elsewhere"));
+
+    const result = await orchestrator.drain();
+
+    expect(result.stale).toEqual([
+      expect.objectContaining({ messageId: "identity-1", reason: "unknown-child" }),
+    ]);
+    expect(result.identities).toEqual([]);
+    const recorder = newRecorder();
+    orchestrator.registerChild(recordingChild("co-agent-stranger", recorder));
+    await orchestrator.settlePendingIdentities();
+    expect(recorder.identities).toEqual([]);
+  });
+
+  it("rejects a malformed identity body without committing it", async () => {
+    const recorder = newRecorder();
+    const identity = sessionIdentity();
+    const orchestrator = new CoAgentOrchestrator({
+      client: stubClient({
+        receive: async () =>
+          resultOk([
+            inboxMessage({
+              id: "identity-1",
+              type: "control",
+              body: JSON.stringify({
+                schema: "pi-workflows.co-agent-session-identity.v1",
+                sessionId: "bad id",
+                sessionDir: identity.sessionDir,
+              }),
+              taskId: "co-agent-a",
+            }),
+          ]),
+        ack: async () => resultOk(undefined),
+      }),
+      runId: RUN_ID,
+    });
+    orchestrator.setSessionDir(identity.sessionDir);
+    orchestrator.registerChild(recordingChild("co-agent-a", recorder));
+
+    const result = await orchestrator.drain();
+
+    expect(result.malformed).toEqual([
+      { messageId: "identity-1", reason: "invalid-session-identity" },
+    ]);
+    expect(result.identities).toEqual([]);
+    expect(recorder.identities).toEqual([]);
   });
 
   it("acks control receipts silently and never commits them", async () => {

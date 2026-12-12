@@ -28,6 +28,7 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import coAgentWorkflowBridge, {
   buildCoAgentReport,
+  reportCoAgentSessionIdentity,
   workflowStatusToolText,
   WORKFLOW_STATUS_TOOL_NAME,
 } from "../src/extension/co-agent-bridge.js";
@@ -36,6 +37,11 @@ import {
   CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE,
   CO_AGENT_REPORT_SCHEMA_ENV,
 } from "../src/workflows/co-agent/report-schema.js";
+import {
+  coAgentSessionIdentity,
+  CO_AGENT_SESSION_DIR_ENV,
+  parseCoAgentSessionIdentity,
+} from "../src/workflows/co-agent/session.js";
 import {
   CO_AGENT_COMMS_TOOLS,
   CO_AGENT_REPORT_DATA_MAX_BYTES,
@@ -139,6 +145,13 @@ type ToolSpec = {
   execute: ToolExecute;
 };
 
+type SessionStartHandler = (
+  event: { type: "session_start"; reason: string },
+  ctx: { sessionManager: { getSessionId(): string; getSessionFile(): string | undefined } },
+) => Promise<unknown> | unknown;
+
+let capturedSessionStart: SessionStartHandler | undefined;
+
 /** Register the bridge against a fake Pi API and return its tool spec. */
 function bridgeSpec(): ToolSpec {
   let captured: ToolSpec | undefined;
@@ -146,10 +159,22 @@ function bridgeSpec(): ToolSpec {
     registerTool(spec: ToolSpec) {
       captured = spec;
     },
+    on(event: string, handler: SessionStartHandler) {
+      if (event === "session_start") capturedSessionStart = handler;
+    },
   } as unknown as ExtensionAPI;
   coAgentWorkflowBridge(pi);
   if (!captured) throw new Error("the bridge did not register workflow_status");
   return captured;
+}
+
+/** Register the bridge and return the session_start handler it installed. */
+function bridgeSessionStart(): SessionStartHandler {
+  bridgeSpec();
+  if (capturedSessionStart === undefined) {
+    throw new Error("the bridge did not register a session_start handler");
+  }
+  return capturedSessionStart;
 }
 
 /** Register the bridge against a fake Pi API and return its tool executor. */
@@ -741,5 +766,104 @@ describe("workflow_status report schema enforcement", () => {
       expect(await drainParent()).toHaveLength(0);
       expect(fake.prompts).toHaveLength(0);
     });
+  });
+});
+
+describe("child session identity report", () => {
+  const sessionDir = path.join(os.tmpdir(), "piw-co-agent-bridge-sessions", "run-1");
+  const sessionFile = path.join(sessionDir, "2026-12-12T10-00-00-000Z_child.jsonl");
+  const sessionId = coAgentSessionIdentity({
+    runId: "run-1",
+    nodeId: "fixer",
+    attemptId: "attempt-1",
+    root: path.dirname(sessionDir),
+  }).sessionId;
+
+  function context(): {
+    sessionManager: { getSessionId(): string; getSessionFile(): string | undefined };
+  } {
+    return {
+      sessionManager: { getSessionId: () => sessionId, getSessionFile: () => sessionFile },
+    };
+  }
+
+  it("reports the worker's Pi session over the durable inbox on session start", async () => {
+    const outcome = await reportCoAgentSessionIdentity(context(), {
+      [CO_AGENT_SESSION_DIR_ENV]: sessionDir,
+    });
+    expect(outcome).toEqual({
+      status: "reported",
+      parentKey: ORCHESTRATOR_KEY,
+      sessionId,
+    });
+
+    const messages = await drainParent();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      type: "control",
+      taskId: CHILD_KEY,
+      fromKey: CHILD_KEY,
+    });
+    // A control message: the runner records identity and never treats it as a
+    // report, so it cannot complete the node.
+    expect(parseCoAgentSessionIdentity(messages[0]?.body ?? "")).toEqual({
+      kind: "identity",
+      identity: { sessionId, sessionDir, sessionFile },
+    });
+  });
+
+  it("installs a deferred session_start handler that never throws into the worker", async () => {
+    const handler = bridgeSessionStart();
+    // The handler defers the report so `pi-co-agent`'s own session_start
+    // handler can initialise the transport API first.
+    expect(handler({ type: "session_start", reason: "startup" }, context())).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Without the workflow session directory nothing is sent, and a second
+    // start is harmless.
+    expect(handler({ type: "session_start", reason: "startup" }, context())).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(await drainParent()).toHaveLength(0);
+  });
+
+  it("skips a worker the workflow did not spawn into a session directory", async () => {
+    expect(await reportCoAgentSessionIdentity(context(), {})).toEqual({
+      status: "skipped",
+      reason: expect.stringContaining(CO_AGENT_SESSION_DIR_ENV),
+    });
+    expect(await drainParent()).toHaveLength(0);
+  });
+
+  it("skips a worker with no spawn record and never guesses a parent", async () => {
+    fake.selfAddress = undefined;
+    expect(
+      await reportCoAgentSessionIdentity(context(), { [CO_AGENT_SESSION_DIR_ENV]: sessionDir }),
+    ).toEqual({ status: "skipped", reason: expect.stringContaining("spawn record") });
+    expect(await drainParent()).toHaveLength(0);
+  });
+
+  it("reports a parent without a participant inbox as skipped", async () => {
+    await writeSpawnRecord({ parent: TERMINAL_PARENT_ADDRESS });
+    expect(
+      await reportCoAgentSessionIdentity(context(), { [CO_AGENT_SESSION_DIR_ENV]: sessionDir }),
+    ).toEqual({ status: "skipped", reason: expect.stringContaining("parent inbox") });
+    expect(await drainParent()).toHaveLength(0);
+  });
+
+  it("refuses to report a session file outside the workflow session directory", async () => {
+    const outcome = await reportCoAgentSessionIdentity(
+      {
+        sessionManager: {
+          getSessionId: () => sessionId,
+          getSessionFile: () => path.join(os.tmpdir(), "user-session.jsonl"),
+        },
+      },
+      { [CO_AGENT_SESSION_DIR_ENV]: sessionDir },
+    );
+    expect(outcome).toEqual({
+      status: "failed",
+      retryable: false,
+      reason: expect.stringContaining("outside"),
+    });
+    expect(await drainParent()).toHaveLength(0);
   });
 });

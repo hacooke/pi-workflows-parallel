@@ -475,9 +475,11 @@ the rest of the durable workflow runtime.
 
 The orchestrator routes by `taskId` first and then by the sender key. Messages
 from a closed, released, or superseded attempt are acknowledged and ignored
-after a diagnostic record; they cannot grow the inbox forever. Read receipts
-(`control` messages) are acknowledged silently and never become workflow
-updates.
+after a diagnostic record; they cannot grow the inbox forever. A `control`
+message is transport noise (a read receipt) and is acknowledged silently unless
+its body declares `pi-workflows.co-agent-session-identity.v1`; that one body is a
+[child session identity](#child-pi-session-identity) report, which is committed
+to its attempt row before the ack and is still never a report.
 
 Malformed reports are acknowledged and ignored; they produce a durable drain
 diagnostic but never become a terminal result, so a worker that sends only
@@ -524,6 +526,59 @@ Launch, launch confirmation, adoption, ambiguity, report, reminder, and close
 writes record one run event and one run resource revision in the same
 transaction. The row never diverges from the run claim that authorised it. See
 [SQLITE_STATE.md](SQLITE_STATE.md) for the exact schema and transaction rules.
+
+## Child Pi session identity
+
+Every worker runs its own Pi session, stored inside a workflow-owned session
+root. The identity is deterministic from the durable attempt identity, so it is
+the same value before a spawn, after a crash, and on a later resume:
+
+- session id: `piw-co-agent-` plus the first 32 hex characters of the SHA-256 of
+  `runId + nodeId + attemptId`, validated against Pi's own session-id rule
+  before the launch row exists;
+- session directory: `<session root>/<runId>`, so one run's child sessions are
+  one removable directory and two runs can never share session files;
+- session file: whatever Pi reports to the child, recorded only when it stays
+  inside that directory.
+
+The session root is the runtime option `sessionDir`, then
+`PI_WORKFLOWS_CO_AGENT_SESSION_DIR`, then `<pi-co-agent state root>/co-agent-sessions`.
+It must be absolute and free of `..` segments, so a worker's session never lands
+in the user's real Pi session directory by accident.
+
+The identity reaches the child through the existing `pi-co-agent` spawn
+parameters only. `piArgs` carries `--session-dir <dir>` and
+`--session-id <id>`; `env` carries `PI_WORKFLOWS_CO_AGENT_SESSION_DIR` and
+`PI_WORKFLOWS_CO_AGENT_SESSION_SPOOL` (a `capture/` directory reserved for
+HCO-100). No `pi-co-agent` transport, backend, or spawn field changes.
+
+Retry and resume behaviour follows from determinism:
+
+- the same attempt always resolves to the same id and directory, so a retried
+  worker resumes the child conversation Pi already has for that id instead of
+  starting an unrelated one;
+- a fresh attempt, node, or run derives a different id, so attempts never
+  collide;
+- an adopted worker keeps the identity its row already recorded. Nothing
+  rebinds a session; the runtime never claims a session it did not spawn.
+
+The attempt row records the id and directory with the launch intent, before the
+backend is asked to spawn, so a crash after the spawn still names the exact
+child session. The child bridge reports the session file once the session
+exists, as a `control` message to the run's participant inbox. That message can
+beat the runner's registration of the worker: the report is then acknowledged,
+held against the run's session directory, and committed as soon as the worker
+registers, so a fast child still records its file. An identity naming another
+session directory is not this run's and is recorded as stale instead. The store accepts
+that report idempotently, refuses a different id or directory for the same
+attempt, refuses a file outside the recorded directory, and refuses a write to
+a closed attempt. A worker with no bridge, or a bridge that cannot deliver, is
+degraded, never failed: the row keeps the id and directory and the file stays
+unknown. `pi-workflows co-agent list` prints the identity, and states a missing
+file instead of implying one.
+
+This is identity only. Capturing conversation events, projecting child sessions
+in `piw`, and resuming a reviewed child session belong to HCO-100 and later.
 
 ## Recovery, adoption, and ambiguity
 

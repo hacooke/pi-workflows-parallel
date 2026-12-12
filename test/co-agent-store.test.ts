@@ -5,6 +5,7 @@ import { canonicalJson } from "../src/state/json.js";
 import { coAgentInboxKeyOf, type CoAgentClient } from "../src/workflows/co-agent/client.js";
 import { coAgentOrchestratorKey, coAgentSpawnHash } from "../src/workflows/co-agent/naming.js";
 import { runCoAgentNode } from "../src/workflows/co-agent/runtime.js";
+import { coAgentSessionIdentity } from "../src/workflows/co-agent/session.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
 import { agent, coAgent, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
@@ -168,6 +169,121 @@ function startLaunch(fixture: ParkedAttempt, attemptId = fixture.attemptId): voi
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
 
 describe("co-agent attempt store", () => {
+  it("records the deterministic child session identity with the launch row", async () => {
+    const fixture = await parkedAttempt("co-agent-session-identity");
+    const { store, runId, attemptId, nodeId } = fixture;
+    const root = await makeTempDir("co-agent-child-sessions");
+    const identity = coAgentSessionIdentity({ runId, nodeId, attemptId, root });
+
+    const started = store.beginCoAgentLaunch(runId, {
+      attemptId,
+      nodeId,
+      terminalName: "co-agent-session",
+      orchestratorKey: `pi-workflows-run-${runId}`,
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+    expect(started).toMatchObject({
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+    expect(started.sessionFile).toBeUndefined();
+    expect(coAgentEventTypes(store, runId)).toContain("co_agent_launch_requested");
+
+    const reported = store.recordCoAgentSessionIdentity(runId, {
+      attemptId,
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+      sessionFile: path.join(identity.sessionDir, "2026-12-12T10-00-00-000Z_child.jsonl"),
+    });
+    expect(reported.sessionFile).toBe(
+      path.join(identity.sessionDir, "2026-12-12T10-00-00-000Z_child.jsonl"),
+    );
+    expect(coAgentEventTypes(store, runId)).toContain("co_agent_session");
+    // A resume reads the same identity the launch recorded.
+    expect(store.findCoAgentAttempt(runId, nodeId)).toMatchObject({
+      attemptId,
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+      sessionFile: reported.sessionFile,
+    });
+  });
+
+  it("keeps one child session per attempt and refuses a rebind", async () => {
+    const fixture = await parkedAttempt("co-agent-session-rebind");
+    const { store, runId, attemptId, nodeId } = fixture;
+    const root = await makeTempDir("co-agent-session-rebind-root");
+    const identity = coAgentSessionIdentity({ runId, nodeId, attemptId, root });
+    const other = coAgentSessionIdentity({
+      runId,
+      nodeId,
+      attemptId: "another-attempt",
+      root,
+    });
+    store.beginCoAgentLaunch(runId, {
+      attemptId,
+      nodeId,
+      terminalName: "co-agent-session",
+      orchestratorKey: `pi-workflows-run-${runId}`,
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+
+    const before = fixture.revision();
+    // Repeating the same report (a redelivered identity message) writes nothing.
+    store.recordCoAgentSessionIdentity(runId, { attemptId, ...identity });
+    expect(fixture.revision()).toBe(before);
+
+    expect(() => store.recordCoAgentSessionIdentity(runId, { attemptId, ...other })).toThrow(
+      /already records child session/,
+    );
+    expect(() =>
+      store.recordCoAgentSessionIdentity(runId, {
+        attemptId,
+        sessionId: identity.sessionId,
+        sessionDir: path.join(root, "elsewhere"),
+      }),
+    ).toThrow(/already records child session directory/);
+    // A file outside the recorded directory is never stored.
+    expect(() =>
+      store.recordCoAgentSessionIdentity(runId, {
+        attemptId,
+        sessionId: identity.sessionId,
+        sessionDir: identity.sessionDir,
+        sessionFile: path.join(root, "someone-else", "session.jsonl"),
+      }),
+    ).toThrow(/outside session dir/);
+  });
+
+  it("refuses a session identity for an unsafe directory and a closed attempt", async () => {
+    const fixture = await parkedAttempt("co-agent-session-closed");
+    const { store, runId, attemptId, nodeId } = fixture;
+    const root = await makeTempDir("co-agent-session-closed-root");
+    const identity = coAgentSessionIdentity({ runId, nodeId, attemptId, root });
+    store.beginCoAgentLaunch(runId, {
+      attemptId,
+      nodeId,
+      terminalName: "co-agent-session",
+      orchestratorKey: `pi-workflows-run-${runId}`,
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+
+    // A relative or escaping directory is refused before any write.
+    expect(() =>
+      store.recordCoAgentSessionIdentity(runId, {
+        attemptId,
+        sessionId: identity.sessionId,
+        sessionDir: "relative/dir",
+      }),
+    ).toThrow(/absolute path/);
+
+    store.closeCoAgentAttempt(runId, { attemptId });
+    expect(() => store.recordCoAgentSessionIdentity(runId, { attemptId, ...identity })).toThrow(
+      /is closed/,
+    );
+  });
+
   it("rejects a partially set report column set", async () => {
     const fixture = await parkedAttempt("co-agent-report-check");
     startLaunch(fixture);

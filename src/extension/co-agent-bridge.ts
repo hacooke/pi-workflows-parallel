@@ -20,7 +20,11 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getSelfSpawnRecordWithRetry, messageCoAgentParent } from "@hacooke/pi-co-agent";
+import {
+  getSelfSpawnRecordWithRetry,
+  messageCoAgentParent,
+  sendCoAgentMessage,
+} from "@hacooke/pi-co-agent";
 import { Type } from "typebox";
 import { canonicalJson } from "../state/json.js";
 import {
@@ -33,6 +37,10 @@ import {
   coAgentReportDataIssues,
   readCoAgentReportSchemaEnv,
 } from "../workflows/co-agent/report-schema.js";
+import {
+  CO_AGENT_SESSION_DIR_ENV,
+  coAgentSessionIdentityBody,
+} from "../workflows/co-agent/session.js";
 import {
   CO_AGENT_COMMS_TOOLS,
   CO_AGENT_REPORT_DATA_MAX_BYTES,
@@ -125,6 +133,30 @@ export function buildCoAgentReport(input: unknown): CoAgentReportValidation {
   return { ok: true, report, messageType: "steer" };
 }
 
+/** Bounded retry attempts for one identity report. */
+const CO_AGENT_SESSION_IDENTITY_ATTEMPTS = 3;
+
+/** Delay between attempts, long enough for a sibling extension to initialise. */
+const CO_AGENT_SESSION_IDENTITY_RETRY_MS = 100;
+
+/**
+ * Report the session identity, retrying only the failures another attempt can
+ * fix. A worker sends at most this many identity messages, and every duplicate
+ * is idempotent at the attempt row.
+ */
+export async function reportCoAgentSessionIdentityWithRetry(
+  ctx: CoAgentSessionIdentitySource,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<CoAgentSessionIdentityOutcome> {
+  let outcome = await reportCoAgentSessionIdentity(ctx, env);
+  for (let attempt = 1; attempt < CO_AGENT_SESSION_IDENTITY_ATTEMPTS; attempt += 1) {
+    if (outcome.status !== "failed" || !outcome.retryable) return outcome;
+    await new Promise((resolve) => setTimeout(resolve, CO_AGENT_SESSION_IDENTITY_RETRY_MS));
+    outcome = await reportCoAgentSessionIdentity(ctx, env);
+  }
+  return outcome;
+}
+
 /**
  * Model-facing text of the registered tool, derived from the step's report
  * contract. A message-only or undeclared step rejects `data` in every state, so
@@ -175,11 +207,132 @@ export function workflowStatusToolText(
 }
 
 /**
+ * Session facts a worker reports once its Pi session exists (HCO-99).
+ *
+ * Only the fields the bridge reads are named, so a test can supply a minimal
+ * session manager and the runtime never depends on Pi types here.
+ */
+export type CoAgentSessionIdentitySource = {
+  sessionManager: {
+    getSessionId(): string;
+    getSessionFile(): string | undefined;
+    getSessionDir?(): string;
+  };
+};
+
+/** One identity report attempt, as the worker observed it. */
+export type CoAgentSessionIdentityOutcome =
+  | { status: "skipped"; reason: string }
+  | {
+      status: "failed";
+      reason: string;
+      /** Another attempt may succeed, e.g. while the transport API initialises. */
+      retryable: boolean;
+    }
+  | { status: "reported"; parentKey: string; sessionId: string };
+
+/**
+ * Report this worker's Pi session id, directory, and file to the workflow
+ * runner over the durable inbox.
+ *
+ * The report is a `control` message carrying `pi-workflows.co-agent-session-identity.v1`,
+ * so it is not a report and cannot complete the node. The spawn's `parentKey` is
+ * the run's participant inbox; a worker spawned by a plain terminal has none,
+ * and a node spawned outside this runtime sends no session directory. Both cases
+ * skip the report instead of failing the turn: identity capture is additive, and
+ * the launch row already holds the deterministic session id and directory.
+ *
+ * It never throws. A transport or spawn-record failure is returned as `failed`
+ * so a caller can log it, because a missing identity report must not break the
+ * worker's real work.
+ */
+export async function reportCoAgentSessionIdentity(
+  ctx: CoAgentSessionIdentitySource,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<CoAgentSessionIdentityOutcome> {
+  const configuredDir = env[CO_AGENT_SESSION_DIR_ENV]?.trim();
+  if (configuredDir === undefined || configuredDir.length === 0) {
+    return {
+      status: "skipped",
+      reason: `this worker was not spawned with ${CO_AGENT_SESSION_DIR_ENV}, so the workflow did not claim its Pi session`,
+    };
+  }
+  let spawned: Awaited<ReturnType<typeof getSelfSpawnRecordWithRetry>>;
+  try {
+    spawned = await getSelfSpawnRecordWithRetry();
+  } catch (error) {
+    return {
+      status: "failed",
+      // The one bounded retry the caller makes covers the load-order race with
+      // the transport extension's own initialisation.
+      retryable: true,
+      reason: `the co-agent spawn record could not be read: ${describeError(error)}`,
+    };
+  }
+  if (spawned === undefined) {
+    return {
+      status: "skipped",
+      reason:
+        "this terminal has no co-agent spawn record, so no workflow runner is waiting for its identity",
+    };
+  }
+  const parentKey = spawned.meta.parentKey;
+  if (parentKey === undefined || parentKey.length === 0) {
+    return {
+      status: "skipped",
+      reason: "the co-agent spawn record names no participant parent inbox",
+    };
+  }
+  const sessionId = ctx.sessionManager.getSessionId();
+  const sessionDir = ctx.sessionManager.getSessionDir?.() ?? configuredDir;
+  const sessionFile = ctx.sessionManager.getSessionFile();
+  let body: string;
+  try {
+    body = coAgentSessionIdentityBody({
+      sessionId,
+      sessionDir,
+      ...(sessionFile === undefined ? {} : { sessionFile }),
+    });
+  } catch (error) {
+    return { status: "failed", retryable: false, reason: describeError(error) };
+  }
+  try {
+    const sent = await sendCoAgentMessage({
+      toKey: parentKey,
+      from: spawned.key,
+      fromKey: spawned.key,
+      type: "control",
+      body,
+      taskId: spawned.key,
+    });
+    if (!sent.ok) return { status: "failed", retryable: false, reason: sent.error };
+  } catch (error) {
+    return {
+      status: "failed",
+      retryable: false,
+      reason: `the co-agent transport threw: ${describeError(error)}`,
+    };
+  }
+  return { status: "reported", parentKey, sessionId };
+}
+
+/**
  * Register the `workflow_status` tool. Pi calls a default-exported extension
  * function once per session.
  */
 export default function coAgentWorkflowBridge(pi: ExtensionAPI): void {
   const text = workflowStatusToolText();
+  // Identity first: this runs on every session start, including a resumed
+  // child session, so the runner learns the exact file the worker writes.
+  pi.on("session_start", (_event, ctx) => {
+    // Deferred one task: `pi-co-agent` initialises its API from its own
+    // session_start handler, and extension load order is not ours to assume.
+    // Identity capture is additive, so a failure is never surfaced to the
+    // worker; `reportCoAgentSessionIdentity` returns the outcome instead.
+    setTimeout(() => {
+      void reportCoAgentSessionIdentityWithRetry(ctx);
+    }, 0);
+  });
   pi.registerTool({
     name: WORKFLOW_STATUS_TOOL_NAME,
     label: "Workflow Status",

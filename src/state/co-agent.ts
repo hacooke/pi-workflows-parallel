@@ -309,6 +309,12 @@ export type CoAgentAttemptSummary = {
   orchestratorKey: string;
   backendId: string | null;
   reportState: CoAgentAttemptReportState | null;
+  /** Deterministic Pi session id of this attempt's child worker, when recorded. */
+  sessionId: string | null;
+  /** Absolute Pi session directory of this attempt's child worker. */
+  sessionDir: string | null;
+  /** Absolute Pi session file, once the child reported it. */
+  sessionFile: string | null;
   reminderCount: number;
   lastReminderAt: string | null;
   error: string | null;
@@ -341,6 +347,10 @@ export type CoAgentAttemptRowInput = {
   orchestratorKey: string;
   backendId?: string | undefined;
   reportState?: CoAgentAttemptReportState | undefined;
+  /** Child Pi session identity recorded on the row (HCO-99). */
+  sessionId?: string | undefined;
+  sessionDir?: string | undefined;
+  sessionFile?: string | undefined;
   reminderCount: number;
   lastReminderAt?: number | undefined;
   error?: string | undefined;
@@ -725,6 +735,9 @@ export function coAgentAttemptSummary(input: CoAgentAttemptSummaryInput): CoAgen
     orchestratorKey: input.orchestratorKey,
     backendId,
     reportState: input.reportState ?? null,
+    sessionId: input.sessionId ?? null,
+    sessionDir: input.sessionDir ?? null,
+    sessionFile: input.sessionFile ?? null,
     reminderCount: input.reminderCount,
     lastReminderAt: instant(input.lastReminderAt),
     error: input.error ?? null,
@@ -946,6 +959,9 @@ function isCoAgentAttemptSummary(value: unknown): value is CoAgentAttemptSummary
     value.orchestratorKey.length > 0 &&
     (value.backendId === null || typeof value.backendId === "string") &&
     (value.reportState === null || isCoAgentAttemptReportState(value.reportState)) &&
+    (value.sessionId === null || typeof value.sessionId === "string") &&
+    (value.sessionDir === null || typeof value.sessionDir === "string") &&
+    (value.sessionFile === null || typeof value.sessionFile === "string") &&
     isNonNegativeInteger(value.reminderCount) &&
     (value.lastReminderAt === null || typeof value.lastReminderAt === "string") &&
     (value.error === null || typeof value.error === "string") &&

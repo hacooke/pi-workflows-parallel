@@ -45,6 +45,7 @@ type ProbeResults = {
   attemptId?: string;
   begin?: unknown;
   complete?: unknown;
+  sessionIdentity?: unknown;
   adopted?: unknown;
   foundAfterLaunch?: unknown;
   openAfterLaunch?: unknown;
@@ -86,6 +87,8 @@ class ProbeExecutor implements AgentStepExecutor {
       nodeId,
       terminalName: `co-agent-${attemptId}`,
       orchestratorKey: `pi-workflows-run-${runId}`,
+      sessionId: "piw-co-agent-probe",
+      sessionDir: "/tmp/piw-co-agent-probe-sessions",
     });
     this.results.stage = "begun";
     this.flush();
@@ -135,6 +138,17 @@ class ProbeExecutor implements AgentStepExecutor {
       inboxKey: `co-agent-${attemptId}`,
     });
     this.results.stage = "launched";
+    this.flush();
+
+    // Session identity is the HCO-99 write: the child's exact Pi session file
+    // reaches the row through the same fenced protocol call.
+    this.results.sessionIdentity = await this.store.recordCoAgentSessionIdentity(runId, {
+      attemptId,
+      sessionId: "piw-co-agent-probe",
+      sessionDir: "/tmp/piw-co-agent-probe-sessions",
+      sessionFile: "/tmp/piw-co-agent-probe-sessions/child.jsonl",
+    });
+    this.results.stage = "identified";
     this.flush();
 
     // Adoption is the resume path: an existing worker replaces a second spawn.

@@ -26,6 +26,7 @@ const DIST_LOADER = path.join(REPO_ROOT, "dist", "workflows", "loader.js");
 const DIST_GRAPH = path.join(REPO_ROOT, "dist", "workflows", "graph.js");
 const DIST_AGENT_GROUP = path.join(REPO_ROOT, "dist", "builtins", "pi-agent-group.js");
 const DIST_RPC_EXECUTOR = path.join(REPO_ROOT, "dist", "server", "rpc-executor.js");
+const DIST_CO_AGENT_SESSION = path.join(REPO_ROOT, "dist", "workflows", "co-agent", "session.js");
 
 /**
  * Loader registration must resolve host packages exactly as an installed package
@@ -99,6 +100,11 @@ const hasDist = await fs
   .then(() => true)
   .catch(() => false);
 
+const hasCoAgentSessionDist = await fs
+  .stat(DIST_CO_AGENT_SESSION)
+  .then(() => true)
+  .catch(() => false);
+
 // `npm run check` builds before it runs the unit suite, so this covers the
 // published module graph rather than the dev dependency tree.
 describe.skipIf(!hasDist)("builtin catalog without Pi host packages", () => {
@@ -151,5 +157,36 @@ describe.skipIf(!hasDist)("builtin catalog without Pi host packages", () => {
     expect(result.stderr).toBe("");
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("loaded");
+  });
+});
+
+/**
+ * The child session identity module is loaded by the runner and by the child
+ * bridge through a managed install, where Pi supplies host packages only to the
+ * extension. It must therefore stay free of Pi, TypeBox, and transport imports.
+ */
+describe.skipIf(!hasCoAgentSessionDist)("co-agent session identity without host packages", () => {
+  it("derives a child session identity with no Pi host package present", async () => {
+    const script = [
+      `const { coAgentSessionIdentity, coAgentSessionPiArgs } = await import(${JSON.stringify(pathToFileURL(DIST_CO_AGENT_SESSION).href)});`,
+      'const identity = coAgentSessionIdentity({ runId: "run-1", nodeId: "review", attemptId: "attempt-1", root: "/tmp/piw-managed-sessions" });',
+      "process.stdout.write(JSON.stringify({ identity, args: coAgentSessionPiArgs(identity) }));",
+      "",
+    ].join("\n");
+    const result = await runIsolated(script);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    const output = JSON.parse(result.stdout) as {
+      identity: { sessionId: string; sessionDir: string };
+      args: string[];
+    };
+    expect(output.identity.sessionId).toMatch(/^piw-co-agent-[0-9a-f]{32}$/);
+    expect(output.identity.sessionDir).toBe("/tmp/piw-managed-sessions/run-1");
+    expect(output.args).toEqual([
+      "--session-dir",
+      output.identity.sessionDir,
+      "--session-id",
+      output.identity.sessionId,
+    ]);
   });
 });

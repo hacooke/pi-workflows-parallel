@@ -59,6 +59,13 @@ import {
   coAgentReportDataIssues,
   coAgentReportSchemaEnvValue,
 } from "./report-schema.js";
+import {
+  coAgentSessionEnv,
+  coAgentSessionIdentity,
+  coAgentSessionPiArgs,
+  coAgentSessionRoot,
+  type CoAgentSessionIdentityReport,
+} from "./session.js";
 import { resolveCoAgentSkills } from "./skills.js";
 
 /**
@@ -146,6 +153,16 @@ export type CoAgentRuntimeStore = CoAgentRecoveryStore & {
     runId: string,
     request: { attemptId: string; backendId: string; terminalName: string; inboxKey?: string },
   ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Records the child Pi session identity the worker reported (HCO-99). */
+  recordCoAgentSessionIdentity(
+    runId: string,
+    request: {
+      attemptId: string;
+      sessionId: string;
+      sessionDir: string;
+      sessionFile?: string;
+    },
+  ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
   recordCoAgentReport(
     runId: string,
     request: CoAgentReportRequest,
@@ -186,6 +203,17 @@ export type CoAgentRuntimeOptions = {
   waitSliceMs?: number;
   /** Bridge path resolver override; defaults to `workflowStatusBridgePath`. */
   bridgePath?: () => string;
+  /**
+   * Root directory for child Pi sessions (HCO-99). Defaults to
+   * `PI_WORKFLOWS_CO_AGENT_SESSION_DIR`, then `<state root>/co-agent-sessions`,
+   * so sessions never land in the user's real Pi session directory.
+   */
+  sessionDir?: string;
+  /**
+   * Environment read for `PI_WORKFLOWS_CO_AGENT_SESSION_DIR`. Defaults to
+   * `process.env`; tests inject one instead of mutating the real environment.
+   */
+  sessionEnv?: Readonly<Record<string, string | undefined>>;
 };
 
 /** Durable worker identity the node owns once the spawn returned. */
@@ -328,6 +356,7 @@ export async function runCoAgentNode(
         nodeId,
         attemptId,
         orchestratorKey,
+        orchestrator,
         publishUpdate,
         signal,
         relaunch,
@@ -352,10 +381,18 @@ export async function runCoAgentNode(
           // never stored as accepted; the orchestrator acks it and the node
           // fails.
           prepareTerminal: (data) => validatedData(node, data, context, nodeId),
+          commitIdentity: async (identity) => {
+            await commitSessionIdentity(store, runId, boundAttemptId, identity);
+          },
           settledReason: () => durableSettledReason(store, runId, nodeId, boundAttemptId),
         }),
       );
     }
+
+    // A child can report its session identity before this runner registered
+    // it. The orchestrator held that message; commit it now that the row owns
+    // it. Nothing to settle is the normal case and costs no store call.
+    await orchestrator.settlePendingIdentities();
 
     // An accepted report from a previous run of this exact attempt is the
     // answer: reuse it instead of waiting for a worker that already reported.
@@ -416,6 +453,8 @@ type LaunchOptions = {
   node: CoAgentNodeDefinition;
   context: WorkflowNodeContext;
   options: CoAgentRuntimeOptions;
+  /** This run's orchestrator, so a held identity can be recognised. */
+  orchestrator: CoAgentOrchestrator;
   client: CoAgentClient;
   store: CoAgentRuntimeStore;
   runId: string;
@@ -468,13 +507,31 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   const bridgePath = (init.options.bridgePath ?? workflowStatusBridgePath)();
   const stateRoot = await client.resolveStateRoot();
   const backend = client.resolveBackend();
+  // The child session identity is deterministic, so it is derived before the
+  // launch row exists and recorded with it: a crash after the backend started
+  // the worker still names the exact session that worker owns.
+  const session = coAgentSessionIdentity({
+    runId,
+    nodeId,
+    attemptId,
+    root: coAgentSessionRoot({
+      configured: init.options.sessionDir,
+      stateRoot,
+      ...(init.options.sessionEnv === undefined ? {} : { env: init.options.sessionEnv }),
+    }),
+  });
 
+  // Before the row and the spawn: an identity message that beats the
+  // registration can only be recognised once the run's directory is known.
+  init.orchestrator.setSessionDir(session.sessionDir);
   if (!init.relaunch) {
     await store.beginCoAgentLaunch(runId, {
       attemptId,
       nodeId,
       terminalName: name,
       orchestratorKey: init.orchestratorKey,
+      sessionId: session.sessionId,
+      sessionDir: session.sessionDir,
     });
   }
 
@@ -492,6 +549,7 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
         bridgePath,
         stateRoot,
         backend,
+        session,
         piBinary: init.options.piBinary ?? "pi",
       }),
     );
@@ -1161,6 +1219,8 @@ type SpawnParamsOptions = {
   stateRoot: string;
   /** Backend kind the client actually drives. */
   backend: string;
+  /** Deterministic child Pi session identity of this attempt. */
+  session: { sessionId: string; sessionDir: string };
   piBinary: string;
 };
 
@@ -1181,6 +1241,7 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     bridgePath,
     stateRoot,
     backend,
+    session,
     piBinary,
   } = init;
   return {
@@ -1194,9 +1255,16 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     reportToolNames: ["workflow_status"],
     parentKey: orchestratorKey,
     piBinary,
+    // Pi CLI flags only, through the existing spawn parameter: pi-co-agent
+    // still owns every backend command and the child's harness argv.
+    piArgs: coAgentSessionPiArgs(session),
     env: {
       PI_CO_AGENT_STATE_DIR: stateRoot,
       PI_CO_AGENT_BACKEND: backend,
+      // The child re-reads its own session directory from the environment, so
+      // a bridge never has to parse argv, and the capture spool path is ready
+      // for HCO-100 without another spawn parameter.
+      ...coAgentSessionEnv(session),
       // A message-only node sends the sentinel; an undeclared node sends
       // nothing and the bridge fails closed, because definition validation
       // rejects that node before any launch.
@@ -1206,6 +1274,24 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     ...(node.thinking === undefined ? {} : { thinking: node.thinking }),
     ...(node.backendOptions === undefined ? {} : { backendOptions: node.backendOptions }),
   };
+}
+
+/**
+ * Record one child session identity. Single write path for the drain commit and
+ * the pre-registration flush, so both validate through the same store call.
+ */
+async function commitSessionIdentity(
+  store: CoAgentRuntimeStore,
+  runId: string,
+  attemptId: string,
+  identity: CoAgentSessionIdentityReport,
+): Promise<void> {
+  await store.recordCoAgentSessionIdentity(runId, {
+    attemptId,
+    sessionId: identity.sessionId,
+    sessionDir: identity.sessionDir,
+    ...(identity.sessionFile === undefined ? {} : { sessionFile: identity.sessionFile }),
+  });
 }
 
 /**

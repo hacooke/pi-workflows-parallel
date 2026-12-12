@@ -13,6 +13,7 @@ import {
   type CoAgentAttemptRowInput,
 } from "../src/state/co-agent.js";
 import { canonicalJson } from "../src/state/json.js";
+import { coAgentSessionIdentity } from "../src/workflows/co-agent/session.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
 import { agent, compute, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
@@ -203,6 +204,68 @@ describe("co-agent operator store surface", () => {
       closable: true,
     });
     expect(isCoAgentAttemptList(receipt, runId)).toBe(true);
+  });
+
+  it("exposes the child Pi session identity through the operator list", async () => {
+    const { store, runId } = await terminalRun("co-agent-operator-session");
+    insertNodeAttempt(store, runId, "attempt-1", "fixer", 1);
+    launchAttempt(store, runId, "attempt-1", "fixer", "backend-1");
+    insertNodeAttempt(store, runId, "attempt-2", "fixer", 2);
+    store.beginCoAgentLaunch(runId, {
+      attemptId: "attempt-2",
+      nodeId: "fixer",
+      terminalName: "co-agent-attempt-2",
+      orchestratorKey: `pi-workflows-run-${runId}`,
+    });
+    store.markCoAgentAmbiguous(runId, { attemptId: "attempt-2", error: "two matching terminals" });
+
+    // Before any identity is recorded, the receipt states the absence instead
+    // of guessing a session.
+    const empty = coAgentAttemptList({
+      runId,
+      runStatus: "completed",
+      attempts: summaryInputs(store, runId),
+    });
+    expect(empty.attempts[0]).toMatchObject({
+      sessionId: null,
+      sessionDir: null,
+      sessionFile: null,
+    });
+    expect(isCoAgentAttemptList(empty, runId)).toBe(true);
+
+    const root = await makeTempDir("co-agent-operator-sessions");
+    const identity = coAgentSessionIdentity({
+      runId,
+      nodeId: "fixer",
+      attemptId: "attempt-1",
+      root,
+    });
+    const sessionFile = path.join(identity.sessionDir, "2026-12-12T10-00-00-000Z_child.jsonl");
+    store.recordCoAgentSessionIdentity(runId, {
+      attemptId: "attempt-1",
+      ...identity,
+      sessionFile,
+    });
+
+    const receipt = coAgentAttemptList({
+      runId,
+      runStatus: "completed",
+      attempts: summaryInputs(store, runId),
+    });
+    expect(receipt.attempts[1]).toMatchObject({
+      attemptId: "attempt-1",
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+      sessionFile,
+    });
+    expect(isCoAgentAttemptList(receipt, runId)).toBe(true);
+    // The client refuses a receipt whose session field is not the stored shape.
+    expect(
+      isCoAgentAttemptList({
+        ...receipt,
+        attempts: [{ ...receipt.attempts[0], sessionId: 7 }],
+      }),
+    ).toBe(false);
   });
 
   it("closes a retained attempt and unblocks the open-attempt query", async () => {

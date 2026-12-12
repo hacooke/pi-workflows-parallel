@@ -32,6 +32,7 @@ import {
 } from "../state/viewer.js";
 import { WorkflowMessageStore, workflowMessageIdFor } from "../state/workflow-messages.js";
 import { coAgentReportContract } from "./co-agent/report-contract.js";
+import { normalizeSessionIdentity } from "./co-agent/session.js";
 import { compileWorkflowDefinition, compositionMetadata } from "./composition.js";
 import { ClaimLostError } from "./errors.js";
 import { HumanDecisionStore } from "./human-decision.js";
@@ -135,6 +136,7 @@ const CO_AGENT_ATTEMPT_SELECT = `
   SELECT ca.attempt_id AS attemptId, ca.run_id AS runId, ca.node_id AS nodeId,
          ca.backend_id AS backendId, ca.terminal_name AS terminalName, ca.inbox_key AS inboxKey,
          ca.orchestrator_key AS orchestratorKey, ca.launch_status AS launchStatus,
+         ca.session_id AS sessionId, ca.session_dir AS sessionDir, ca.session_file AS sessionFile,
          ca.error, ca.report_id AS reportId, ca.report_state AS reportState,
          ca.report_payload_hash AS reportPayloadHash, ca.reported_at AS reportedAt,
          ca.reminder_count AS reminderCount, ca.last_reminder_at AS lastReminderAt,
@@ -177,6 +179,12 @@ export type CoAgentAttemptRecord = {
   inboxKey?: string;
   orchestratorKey: string;
   launchStatus: CoAgentLaunchStatus;
+  /** Deterministic child Pi session id of this attempt (HCO-99). */
+  sessionId?: string;
+  /** Absolute child Pi session directory of this attempt. */
+  sessionDir?: string;
+  /** Absolute child Pi session file, once the worker reported it. */
+  sessionFile?: string;
   error?: string;
   /** The first accepted terminal report, when one arrived. */
   report?: CoAgentReportRecord;
@@ -215,6 +223,24 @@ export type CoAgentBeginLaunchRequest = {
   nodeId: string;
   terminalName: string;
   orchestratorKey: string;
+  /**
+   * Deterministic child Pi session identity (HCO-99). Recorded before the spawn
+   * so a crash after the backend started the worker still names the exact
+   * session it owns; omitted only by a caller that spawns outside this runtime.
+   */
+  sessionId?: string;
+  sessionDir?: string;
+};
+
+/**
+ * Session identity a worker reports once its Pi session exists (HCO-99). The
+ * child knows its exact session file, which the runtime cannot derive.
+ */
+export type CoAgentSessionIdentityRequest = {
+  attemptId: string;
+  sessionId: string;
+  sessionDir: string;
+  sessionFile?: string;
 };
 
 /** Backend identity returned by a successful co-agent spawn. */
@@ -301,6 +327,9 @@ export function coAgentAttemptRowInput(record: CoAgentAttemptRecord): CoAgentAtt
     orchestratorKey: record.orchestratorKey,
     ...(record.backendId === undefined ? {} : { backendId: record.backendId }),
     ...(record.report === undefined ? {} : { reportState: record.report.state }),
+    ...(record.sessionId === undefined ? {} : { sessionId: record.sessionId }),
+    ...(record.sessionDir === undefined ? {} : { sessionDir: record.sessionDir }),
+    ...(record.sessionFile === undefined ? {} : { sessionFile: record.sessionFile }),
     reminderCount: record.reminderCount,
     ...(record.lastReminderAt === undefined ? {} : { lastReminderAt: record.lastReminderAt }),
     ...(record.error === undefined ? {} : { error: record.error }),
@@ -416,6 +445,11 @@ export interface WorkflowExecutionStore {
     runId: string,
     request: CoAgentCompleteLaunchRequest,
   ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Records the child Pi session identity a worker reported (HCO-99). */
+  recordCoAgentSessionIdentity(
+    runId: string,
+    request: CoAgentSessionIdentityRequest,
+  ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
   /** Records that an existing co-agent worker was adopted instead of spawned. */
   markCoAgentAdopted(
     runId: string,
@@ -502,6 +536,9 @@ type CoAgentAttemptRow = {
   inboxKey: string | null;
   orchestratorKey: string;
   launchStatus: CoAgentLaunchStatus;
+  sessionId: string | null;
+  sessionDir: string | null;
+  sessionFile: string | null;
   error: string | null;
   reportId: string | null;
   reportState: string | null;
@@ -1103,6 +1140,7 @@ export class WorkflowRunStore {
     assertCoAgentText(request.nodeId, "co-agent node id");
     assertCoAgentText(request.terminalName, "co-agent terminal name");
     assertCoAgentText(request.orchestratorKey, "co-agent orchestrator key");
+    const session = this.coAgentSessionColumns(request);
     return this.state.transaction(() => {
       const attempt = this.requireNodeAttemptIdentity(request.attemptId);
       if (attempt.runId !== runId || attempt.nodeId !== request.nodeId) {
@@ -1121,14 +1159,17 @@ export class WorkflowRunStore {
         payload: {
           terminalName: request.terminalName,
           orchestratorKey: request.orchestratorKey,
+          sessionId: session.sessionId,
+          sessionDir: session.sessionDir,
         },
         apply: (now) => {
           this.state.connection
             .prepare(
               `INSERT INTO co_agent_attempts(
                  attempt_id, run_id, node_id, backend_id, terminal_name, inbox_key,
-                 orchestrator_key, launch_status, error, spawned_at, updated_at
-               ) VALUES (?, ?, ?, NULL, ?, NULL, ?, 'launching', NULL, NULL, ?)`,
+                 orchestrator_key, session_id, session_dir, session_file, launch_status,
+                 error, spawned_at, updated_at
+               ) VALUES (?, ?, ?, NULL, ?, NULL, ?, ?, ?, NULL, 'launching', NULL, NULL, ?)`,
             )
             .run(
               request.attemptId,
@@ -1136,6 +1177,8 @@ export class WorkflowRunStore {
               request.nodeId,
               request.terminalName,
               request.orchestratorKey,
+              session.sessionId,
+              session.sessionDir,
               now,
             );
         },
@@ -1198,6 +1241,76 @@ export class WorkflowRunStore {
               request.terminalName,
               request.inboxKey ?? null,
               now,
+              now,
+              request.attemptId,
+            );
+        },
+      });
+      return this.requireCoAgentAttempt(request.attemptId);
+    });
+  }
+
+  /**
+   * Records the child Pi session identity a worker reported (HCO-99).
+   *
+   * One attempt owns one child session id and one session directory: a report
+   * that names a different id or directory is refused, because rebinding them
+   * would point a later resume at another attempt's conversation. Repeating the
+   * same report writes nothing. The reported session file must stay inside the
+   * recorded directory, so only sessions this workflow owns are ever stored.
+   * A report that omits the file keeps the one already recorded.
+   */
+  recordCoAgentSessionIdentity(
+    runId: string,
+    request: CoAgentSessionIdentityRequest,
+  ): CoAgentAttemptRecord {
+    const parsed = normalizeSessionIdentity(request);
+    if (!parsed.ok) throw new Error(parsed.error);
+    const identity = parsed.value;
+    return this.state.transaction(() => {
+      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
+      if (current.launchStatus === "closed") {
+        throw new Error(`Co-agent attempt is closed: ${request.attemptId}`);
+      }
+      if (current.sessionId !== undefined && current.sessionId !== identity.sessionId) {
+        throw new Error(
+          `Co-agent attempt ${request.attemptId} already records child session ${current.sessionId}; one attempt owns one session id, so ${identity.sessionId} was not recorded`,
+        );
+      }
+      if (current.sessionDir !== undefined && current.sessionDir !== identity.sessionDir) {
+        throw new Error(
+          `Co-agent attempt ${request.attemptId} already records child session directory ${current.sessionDir}; one attempt owns one session directory, so ${identity.sessionDir} was not recorded`,
+        );
+      }
+      const sessionFile = identity.sessionFile ?? current.sessionFile;
+      if (
+        current.sessionId === identity.sessionId &&
+        current.sessionDir === identity.sessionDir &&
+        current.sessionFile === sessionFile
+      ) {
+        return current;
+      }
+      this.commitCoAgentTransition({
+        runId: current.runId,
+        nodeId: current.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_session",
+        payload: {
+          sessionId: identity.sessionId,
+          sessionDir: identity.sessionDir,
+          sessionFile: sessionFile ?? null,
+        },
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `UPDATE co_agent_attempts
+               SET session_id = ?, session_dir = ?, session_file = ?, updated_at = ?
+               WHERE attempt_id = ? AND launch_status <> 'closed'`,
+            )
+            .run(
+              identity.sessionId,
+              identity.sessionDir,
+              sessionFile ?? null,
               now,
               request.attemptId,
             );
@@ -1667,6 +1780,25 @@ export class WorkflowRunStore {
     return rows.filter(isCoAgentAttemptRow).map((row) => this.coAgentAttemptRecord(row));
   }
 
+  /**
+   * Session columns of a launch row: both null when the caller spawns outside
+   * this runtime, otherwise the validated deterministic identity.
+   */
+  private coAgentSessionColumns(request: CoAgentBeginLaunchRequest): {
+    sessionId: string | null;
+    sessionDir: string | null;
+  } {
+    if (request.sessionId === undefined && request.sessionDir === undefined) {
+      return { sessionId: null, sessionDir: null };
+    }
+    const parsed = normalizeSessionIdentity({
+      sessionId: request.sessionId ?? "",
+      sessionDir: request.sessionDir ?? "",
+    });
+    if (!parsed.ok) throw new Error(parsed.error);
+    return { sessionId: parsed.value.sessionId, sessionDir: parsed.value.sessionDir };
+  }
+
   private requireNodeAttemptIdentity(attemptId: string): NodeAttemptIdentityRow {
     const row = this.state.connection
       .prepare("SELECT run_id AS runId, node_id AS nodeId FROM node_attempts WHERE attempt_id = ?")
@@ -1709,6 +1841,9 @@ export class WorkflowRunStore {
       ...(row.inboxKey === null ? {} : { inboxKey: row.inboxKey }),
       orchestratorKey: row.orchestratorKey,
       launchStatus: row.launchStatus,
+      ...(row.sessionId === null ? {} : { sessionId: row.sessionId }),
+      ...(row.sessionDir === null ? {} : { sessionDir: row.sessionDir }),
+      ...(row.sessionFile === null ? {} : { sessionFile: row.sessionFile }),
       ...(row.error === null ? {} : { error: row.error }),
       ...(row.reportId === null || row.reportedAt === null
         ? {}

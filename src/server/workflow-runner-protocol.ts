@@ -46,6 +46,7 @@ export const WORKFLOW_RUNNER_STORE_OPERATIONS = [
   "store.settleEffect",
   "store.beginCoAgentLaunch",
   "store.completeCoAgentLaunch",
+  "store.recordCoAgentSessionIdentity",
   "store.markCoAgentAdopted",
   "store.markCoAgentAmbiguous",
   "store.recordCoAgentReport",

@@ -40,6 +40,14 @@ import {
   type CoAgentRuntimeOptions,
   type CoAgentRuntimeStore,
 } from "../src/workflows/co-agent/runtime.js";
+import {
+  coAgentSessionEnv,
+  coAgentSessionIdentity,
+  coAgentSessionIdentityBody,
+  coAgentSessionRoot,
+  CO_AGENT_SESSION_DIR_ENV,
+  CO_AGENT_SESSION_SPOOL_ENV,
+} from "../src/workflows/co-agent/session.js";
 import { coAgent } from "../src/workflows/definition.js";
 import { CancelledError, ClaimLostError, TimeoutError } from "../src/workflows/errors.js";
 import type {
@@ -53,6 +61,7 @@ import type {
   CoAgentReportReminderRequest,
   CoAgentReportRequest,
   CoAgentReportResult,
+  CoAgentSessionIdentityRequest,
 } from "../src/workflows/store.js";
 import {
   CO_AGENT_COMMS_TOOLS,
@@ -89,6 +98,19 @@ const RUN_KEY = coAgentOrchestratorKey(RUN_ID);
 /** Logical spawn name, and the prefixed terminal/inbox key the fake returns. */
 const SPAWN_NAME = coAgentSpawnName({ runId: RUN_ID, nodeId: NODE_ID, attemptId: ATTEMPT_ID });
 const CHILD_KEY = `co-agent-${SPAWN_NAME}`.slice(0, 32);
+
+/**
+ * Deterministic child session identity the runtime must derive from the durable
+ * attempt identity under the injected transport state root (HCO-99).
+ */
+function expectedSession(stateRoot: string, attemptId = ATTEMPT_ID) {
+  return coAgentSessionIdentity({
+    runId: RUN_ID,
+    nodeId: NODE_ID,
+    attemptId,
+    root: coAgentSessionRoot({ stateRoot, env: {} }),
+  });
+}
 
 /** Minimal node context: the runtime only reads `validate` inputs from it. */
 function nodeContext(signal: AbortSignal): WorkflowNodeContext {
@@ -142,6 +164,7 @@ function attemptRecord(
 type StoreCalls = {
   begin: CoAgentBeginLaunchRequest[];
   complete: CoAgentCompleteLaunchRequest[];
+  identities: CoAgentSessionIdentityRequest[];
   reports: CoAgentReportRequest[];
   reminders: CoAgentReportReminderRequest[];
   closes: CoAgentCloseRequest[];
@@ -166,11 +189,14 @@ function createFakeStore(
     ambiguousThrow?: Error;
     /** Rows `findOpenCoAgentAttempts` reports for the terminal-run cleanup. */
     open?: CoAgentAttemptRecord[];
+    /** Refuse the session identity write, as the durable store does on a rebind. */
+    identityThrow?: Error;
   } = {},
 ) {
   const calls: StoreCalls = {
     begin: [],
     complete: [],
+    identities: [],
     reports: [],
     reminders: [],
     closes: [],
@@ -186,7 +212,10 @@ function createFakeStore(
       if (row?.attemptId === request.attemptId) {
         throw new Error(`Co-agent attempt already recorded a launch: ${request.attemptId}`);
       }
-      row = attemptRecord(request);
+      row = attemptRecord(request, {
+        ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
+        ...(request.sessionDir === undefined ? {} : { sessionDir: request.sessionDir }),
+      });
       return row;
     },
     completeCoAgentLaunch: (_runId, request) => {
@@ -197,6 +226,17 @@ function createFakeStore(
         backendId: request.backendId,
         ...(request.inboxKey === undefined ? {} : { inboxKey: request.inboxKey }),
       });
+      return row;
+    },
+    recordCoAgentSessionIdentity: (_runId, request) => {
+      calls.identities.push(request);
+      if (options.identityThrow !== undefined) throw options.identityThrow;
+      row = {
+        ...(row ?? attemptRecord({ attemptId: request.attemptId, terminalName: CHILD_KEY })),
+        sessionId: request.sessionId,
+        sessionDir: request.sessionDir,
+        ...(request.sessionFile === undefined ? {} : { sessionFile: request.sessionFile }),
+      };
       return row;
     },
     recordCoAgentReport: (_runId, request): CoAgentReportResult => {
@@ -431,7 +471,7 @@ function reportBody(state: string, message: string, data?: unknown): string {
 async function deliver(
   inbox: InboxStore,
   body: string,
-  options: { type?: "report" | "steer"; taskId?: string } = {},
+  options: { type?: "report" | "steer" | "control"; taskId?: string } = {},
 ) {
   const taskId = options.taskId ?? CHILD_KEY;
   await inbox.send(RUN_KEY, {
@@ -467,6 +507,7 @@ async function scenario(
     adoptThrow?: Error;
     ambiguousThrow?: Error;
     open?: CoAgentAttemptRecord[];
+    identityThrow?: Error;
   } = {},
 ): Promise<Scenario> {
   const scripted = await createScriptedClient(options.scripted);
@@ -477,6 +518,7 @@ async function scenario(
     ...(options.adoptThrow === undefined ? {} : { adoptThrow: options.adoptThrow }),
     ...(options.ambiguousThrow === undefined ? {} : { ambiguousThrow: options.ambiguousThrow }),
     ...(options.open === undefined ? {} : { open: options.open }),
+    ...(options.identityThrow === undefined ? {} : { identityThrow: options.identityThrow }),
   });
   return {
     inbox: scripted.inbox,
@@ -539,12 +581,17 @@ describe("runCoAgentNode spawn", () => {
 
     const result = await run(state);
 
+    const session = expectedSession(state.inbox.rootDir);
+    // The session identity is deterministic and recorded with the launch row,
+    // so a crash after the spawn still names the exact child session.
     expect(state.storeCalls.begin).toEqual([
       {
         attemptId: ATTEMPT_ID,
         nodeId: NODE_ID,
         terminalName: SPAWN_NAME,
         orchestratorKey: RUN_KEY,
+        sessionId: session.sessionId,
+        sessionDir: session.sessionDir,
       },
     ]);
     expect(state.storeCalls.complete).toEqual([
@@ -570,6 +617,18 @@ describe("runCoAgentNode spawn", () => {
       thinking: "low",
       backendOptions: { space: "sp1" },
     });
+    // Only existing spawn parameters: piArgs plus env, no pi-co-agent change.
+    expect(spawn?.piArgs).toEqual([
+      "--session-dir",
+      session.sessionDir,
+      "--session-id",
+      session.sessionId,
+    ]);
+    expect(spawn?.env).toMatchObject({
+      [CO_AGENT_SESSION_DIR_ENV]: session.sessionDir,
+      [CO_AGENT_SESSION_SPOOL_ENV]: coAgentSessionEnv(session)[CO_AGENT_SESSION_SPOOL_ENV],
+    });
+    expect(session.sessionDir.startsWith(state.inbox.rootDir)).toBe(true);
     expect(spawn?.prompt).toContain("Review the change");
     expect(spawn?.prompt).toContain("message-only");
     // `role` is a display label only: it never enters the worker prompt.
@@ -751,12 +810,15 @@ describe("runCoAgentNode spawn", () => {
       { attemptId: ATTEMPT_ID },
     ]);
     // The current attempt spawns its own worker; the dead attempt is not relaunched.
+    const session = expectedSession(state.inbox.rootDir);
     expect(state.storeCalls.begin).toEqual([
       {
         attemptId: ATTEMPT_ID,
         nodeId: NODE_ID,
         terminalName: SPAWN_NAME,
         orchestratorKey: RUN_KEY,
+        sessionId: session.sessionId,
+        sessionDir: session.sessionDir,
       },
     ]);
     expect(state.storeCalls.complete).toEqual([
@@ -831,6 +893,179 @@ describe("runCoAgentNode spawn", () => {
       },
     ]);
     expect(state.storeCalls.complete).toEqual([]);
+  });
+});
+
+describe("runCoAgentNode child session identity", () => {
+  it("records the session identity a worker reports before its terminal report", async () => {
+    const state = await scenario();
+    const identity = expectedSession(state.inbox.rootDir);
+    const sessionFile = path.join(identity.sessionDir, "2026-12-12T10-00-00-000Z_child.jsonl");
+    await deliver(state.inbox, coAgentSessionIdentityBody({ ...identity, sessionFile }), {
+      type: "control",
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.identities).toEqual([
+      {
+        attemptId: ATTEMPT_ID,
+        sessionId: identity.sessionId,
+        sessionDir: identity.sessionDir,
+        sessionFile,
+      },
+    ]);
+  });
+
+  it("still records the deterministic identity when no bridge report arrives", async () => {
+    const state = await scenario();
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    const result = await run(state);
+
+    // Missing bridge: only the session file stays unknown. Id and directory
+    // were recorded with the launch row, so a resume still knows the session.
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.identities).toEqual([]);
+    expect(state.storeCalls.begin[0]).toMatchObject({
+      sessionId: expectedSession(state.inbox.rootDir).sessionId,
+      sessionDir: expectedSession(state.inbox.rootDir).sessionDir,
+    });
+  });
+
+  it("records a broken identity report as a diagnostic instead of a drop", async () => {
+    const state = await scenario();
+    await deliver(
+      state.inbox,
+      JSON.stringify({ schema: "pi-workflows.co-agent-session-identity.v1", sessionId: "bad id" }),
+      { type: "control" },
+    );
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.identities).toEqual([]);
+    const diagnostic = state.updates.find(
+      (entry) => entry.update.type === CO_AGENT_DRAIN_UPDATE_TYPE,
+    );
+    expect(diagnostic?.update.data).toMatchObject({
+      malformed: [expect.objectContaining({ reason: "invalid-session-identity" })],
+    });
+  });
+
+  it("treats a read receipt as transport noise, never as an identity", async () => {
+    const state = await scenario();
+    await deliver(state.inbox, "acked", { type: "control" });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.identities).toEqual([]);
+    expect(
+      state.updates.filter((entry) => entry.update.type === CO_AGENT_DRAIN_UPDATE_TYPE),
+    ).toEqual([]);
+  });
+
+  it("acknowledges an identity report from another run's worker as stale", async () => {
+    const state = await scenario();
+    const stranger = coAgentSessionIdentity({
+      runId: RUN_ID,
+      nodeId: NODE_ID,
+      attemptId: "attempt-9",
+      root: state.inbox.rootDir,
+    });
+    await deliver(state.inbox, coAgentSessionIdentityBody(stranger), {
+      type: "control",
+      taskId: "co-agent-stranger",
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.identities).toEqual([]);
+    const diagnostic = state.updates.find(
+      (entry) => entry.update.type === CO_AGENT_DRAIN_UPDATE_TYPE,
+    );
+    expect(diagnostic?.update.data).toMatchObject({
+      stale: [expect.objectContaining({ reason: "unknown-child", taskId: "co-agent-stranger" })],
+    });
+  });
+
+  it("uses an explicit session root instead of the transport state root", async () => {
+    const root = await makeTempDir("co-agent-session-root");
+    const state = await scenario();
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state, { sessionDir: root });
+
+    const expected = coAgentSessionIdentity({
+      runId: RUN_ID,
+      nodeId: NODE_ID,
+      attemptId: ATTEMPT_ID,
+      root,
+    });
+    expect(state.calls.spawns[0]?.piArgs).toEqual([
+      "--session-dir",
+      expected.sessionDir,
+      "--session-id",
+      expected.sessionId,
+    ]);
+    expect(state.storeCalls.begin[0]).toMatchObject({
+      sessionId: expected.sessionId,
+      sessionDir: expected.sessionDir,
+    });
+  });
+
+  it("reads the session root from the injected environment", async () => {
+    const root = await makeTempDir("co-agent-session-env-root");
+    const state = await scenario();
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state, { sessionEnv: { [CO_AGENT_SESSION_DIR_ENV]: root } });
+
+    expect(state.storeCalls.begin[0]).toMatchObject({
+      sessionDir: path.join(root, RUN_ID),
+    });
+  });
+
+  it("fails the node when the durable store refuses the reported identity", async () => {
+    const state = await scenario({
+      identityThrow: new Error("already records child session piw-co-agent-other"),
+    });
+    await deliver(state.inbox, coAgentSessionIdentityBody(expectedSession(state.inbox.rootDir)), {
+      type: "control",
+    });
+
+    const error = await rejection(run(state));
+
+    // A refused identity is a hard anomaly: the workflow would otherwise claim
+    // a session the worker is not running.
+    expect(error.message).toContain("already records child session");
+    expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
+  });
+
+  it("does not rebind identity after the attempt accepted its report", async () => {
+    const state = await scenario();
+    await deliver(state.inbox, reportBody("completed", "done"));
+    await deliver(state.inbox, coAgentSessionIdentityBody(expectedSession(state.inbox.rootDir)), {
+      type: "control",
+    });
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.identities).toEqual([]);
+    const diagnostic = state.updates.find(
+      (entry) => entry.update.type === CO_AGENT_DRAIN_UPDATE_TYPE,
+    );
+    expect(diagnostic?.update.data).toMatchObject({
+      stale: [expect.objectContaining({ reason: "already-reported" })],
+    });
   });
 });
 
@@ -2435,6 +2670,7 @@ describe("runCoAgentNode drain diagnostics", () => {
         malformed: [],
         progress: [],
         terminals: [],
+        identities: [],
         rejected: [],
         duplicates: [],
       }),
@@ -2488,6 +2724,7 @@ describe("runCoAgentNode drain diagnostics", () => {
       malformed: [],
       progress: [],
       terminals: [],
+      identities: [],
       rejected: [],
       duplicates: [],
       ackError: "x".repeat(200_000),
@@ -2510,6 +2747,7 @@ describe("runCoAgentNode drain diagnostics", () => {
       malformed: [],
       progress: [],
       terminals: [],
+      identities: [],
       rejected: [],
       duplicates: [],
       ackError: "ack failed",

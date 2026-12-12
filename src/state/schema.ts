@@ -402,6 +402,9 @@ CREATE TABLE co_agent_attempts (
   terminal_name TEXT NOT NULL,
   inbox_key TEXT,
   orchestrator_key TEXT NOT NULL,
+  session_id TEXT,
+  session_dir TEXT,
+  session_file TEXT,
   launch_status TEXT NOT NULL CHECK (launch_status IN (
     'launching', 'launched', 'adopted', 'closed', 'ambiguous'
   )),
@@ -422,6 +425,11 @@ CREATE TABLE co_agent_attempts (
     OR
     (report_id IS NOT NULL AND report_state IS NOT NULL
       AND report_payload_hash IS NOT NULL AND reported_at IS NOT NULL)
+  ),
+  CHECK (
+    (session_id IS NULL AND session_dir IS NULL AND session_file IS NULL)
+    OR
+    (session_id IS NOT NULL AND session_dir IS NOT NULL)
   )
 ) STRICT;
 

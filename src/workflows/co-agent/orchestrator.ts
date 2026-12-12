@@ -14,6 +14,7 @@ import {
   type ParsedCoAgentProgressReport,
   type ParsedCoAgentTerminalReport,
 } from "./report.js";
+import { parseCoAgentSessionIdentity, type CoAgentSessionIdentityReport } from "./session.js";
 
 /**
  * Per-run orchestrator inbox: the durable report channel between a workflow
@@ -108,6 +109,8 @@ export type CoAgentDrainResult = {
   progress: string[];
   /** Terminal reports accepted in this batch, one per child. */
   terminals: CoAgentAcceptedReport[];
+  /** Session identity message ids committed to their attempt rows (HCO-99). */
+  identities: string[];
   /**
    * Terminal reports whose data the child's validator rejected. Nothing was
    * committed; the message is acked so it cannot redeliver, and the runner
@@ -143,6 +146,12 @@ export type CoAgentChildBinding = {
   commitTerminal: (
     request: CoAgentTerminalCommitRequest,
   ) => CoAgentReportResult | Promise<CoAgentReportResult>;
+  /**
+   * Commit the child Pi session identity this worker reported once its session
+   * existed (HCO-99). Omitted by a binding that records no session identity, in
+   * which case the report is acknowledged and ignored.
+   */
+  commitIdentity?: (identity: CoAgentSessionIdentityReport) => void | Promise<void>;
   /**
    * Validate and transform a `completed` report's data **before** the terminal
    * commit and ack. This is the ordering the workflow contract requires: a
@@ -189,6 +198,7 @@ export function coAgentChildBinding(options: {
   store: CoAgentReportStore;
   commitProgress: (update: CoAgentProgressUpdate) => void | Promise<void>;
   prepareTerminal?: (data: JsonValue | undefined) => unknown | Promise<unknown>;
+  commitIdentity?: (identity: CoAgentSessionIdentityReport) => void | Promise<void>;
   settledReason: () => CoAgentSettledReason | undefined | Promise<CoAgentSettledReason | undefined>;
 }): CoAgentChildBinding {
   return {
@@ -197,6 +207,7 @@ export function coAgentChildBinding(options: {
     commitProgress: options.commitProgress,
     commitTerminal: (request) => options.store.recordCoAgentReport(request),
     ...(options.prepareTerminal === undefined ? {} : { prepareTerminal: options.prepareTerminal }),
+    ...(options.commitIdentity === undefined ? {} : { commitIdentity: options.commitIdentity }),
     settledReason: options.settledReason,
   };
 }
@@ -218,6 +229,14 @@ export class CoAgentOrchestrator {
    * message id, so a redelivery after a lost ack is a no-op either way.
    */
   private readonly handledProgress = new Set<string>();
+  /**
+   * Session identities that arrived before their child was registered, keyed by
+   * the child's inbox key. Bounded by the run's worker count: one entry per
+   * child, cleared as soon as the runtime registers it.
+   */
+  private readonly pendingIdentities = new Map<string, CoAgentSessionIdentityReport>();
+  /** Session directory of this run's children; `undefined` disables buffering. */
+  private sessionDir: string | undefined;
   private keyValue: string;
 
   constructor(options: CoAgentOrchestratorOptions) {
@@ -240,6 +259,31 @@ export class CoAgentOrchestrator {
     this.settled.delete(binding.key);
     this.released.delete(binding.key);
     this.children.set(binding.key, binding);
+  }
+
+  /**
+   * Declare the session directory every child of this run reports under
+   * (HCO-99). Set before the first spawn, so an identity that arrives before its
+   * worker is registered can be recognised as this run's and held.
+   */
+  setSessionDir(dir: string): void {
+    this.sessionDir = dir;
+  }
+
+  /**
+   * Commit identities that arrived before their child was registered. The
+   * runtime calls this once after registration; a binding that records no
+   * identity drops its held entry instead of keeping it forever.
+   */
+  async settlePendingIdentities(): Promise<void> {
+    if (this.pendingIdentities.size === 0) return;
+    // Deleting the current entry while iterating a Map is defined, so no copy.
+    for (const [key, identity] of this.pendingIdentities) {
+      const binding = this.children.get(key);
+      if (binding === undefined) continue;
+      this.pendingIdentities.delete(key);
+      await binding.commitIdentity?.(identity);
+    }
   }
 
   /** Stop consuming a worker's reports; its mail becomes stale and is acked. */
@@ -287,6 +331,7 @@ export class CoAgentOrchestrator {
       malformed: [],
       progress: [],
       terminals: [],
+      identities: [],
       rejected: [],
       duplicates: [],
     };
@@ -295,7 +340,50 @@ export class CoAgentOrchestrator {
     const checked = new Set<string>();
     for (const message of received) {
       if (message.type === "control") {
-        // Read receipts are transport noise: ack silently, never a report.
+        // A control body is a read receipt or a session identity report. Only a
+        // body that declares the identity schema is inspected; everything else
+        // stays transport noise and is acked silently, never a report.
+        const identity = parseCoAgentSessionIdentity(message.body);
+        if (identity.kind === "other") {
+          ackIds.push(message.id);
+          continue;
+        }
+        if (identity.kind === "invalid") {
+          result.malformed.push({ messageId: message.id, reason: "invalid-session-identity" });
+          ackIds.push(message.id);
+          continue;
+        }
+        const identityRoute = this.route(message);
+        if (!("binding" in identityRoute)) {
+          const candidate = message.taskId ?? message.fromKey;
+          // A child can report its session before the runtime finishes
+          // registering it. That identity names this run's session directory, so
+          // hold it for the registration instead of recording it as lost; the
+          // message is acknowledged either way so the inbox cannot grow.
+          if (
+            identityRoute.reason === "unknown-child" &&
+            candidate !== undefined &&
+            this.sessionDir !== undefined &&
+            identity.identity.sessionDir === this.sessionDir
+          ) {
+            this.pendingIdentities.set(candidate, identity.identity);
+          } else {
+            result.stale.push(staleMessage(message, identityRoute.reason));
+          }
+          ackIds.push(message.id);
+          continue;
+        }
+        const identityBinding = identityRoute.binding;
+        const identitySettled = await this.settledReason(identityBinding, checked);
+        if (identitySettled !== undefined) {
+          result.stale.push(staleMessage(message, identitySettled, identityBinding.key));
+          ackIds.push(message.id);
+          continue;
+        }
+        // Commit before the ack, exactly like a report: a failed write leaves
+        // the message leased so the next drain records it.
+        await identityBinding.commitIdentity?.(identity.identity);
+        result.identities.push(message.id);
         ackIds.push(message.id);
         continue;
       }

@@ -35,7 +35,9 @@ export type CoAgentReportRejectReason =
   | "message-too-large"
   | "invalid-data"
   | "data-too-large"
-  | "unsupported-text";
+  | "unsupported-text"
+  /** A control message declared the session identity schema but was invalid. */
+  | "invalid-session-identity";
 
 /** A progress report whose `data` is known-valid JSON. */
 export type ParsedCoAgentProgressReport = Omit<CoAgentProgressReport, "data"> & {

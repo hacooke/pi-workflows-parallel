@@ -44,6 +44,15 @@ export function renderCoAgentAttemptList(receipt: CoAgentAttemptList): string {
     if (attempt.lastReminderAt !== null) {
       lines.push(`  lastReminder=${attempt.lastReminderAt}`);
     }
+    if (attempt.sessionId !== null) {
+      // The child Pi session the workflow owns: id, directory, and the exact
+      // file once the worker reported it. A missing file is stated, never
+      // implied, because it means the bridge did not report (HCO-99).
+      lines.push(
+        `  session=${attempt.sessionId} dir=${attempt.sessionDir ?? "unknown"} ` +
+          `file=${attempt.sessionFile ?? "not reported"}`,
+      );
+    }
     if (attempt.error !== null) lines.push(`  error=${oneLine(attempt.error)}`);
     if (attempt.closeRefusal !== null) lines.push(`  blocked=${oneLine(attempt.closeRefusal)}`);
   }
