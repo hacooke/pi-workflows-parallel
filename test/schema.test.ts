@@ -431,7 +431,17 @@ describe("node constructors", () => {
       } as never);
     expect(() => node({ model: "" })).toThrow(/model must be a non-empty/);
     expect(() => node({ model: 5 })).toThrow(/model must be a non-empty/);
+    // Exactly one separator, no whitespace, both sides non-empty: the same rule
+    // the runtime applies to a resolved value.
+    for (const model of ["nonsense", " a/b", "a/b ", "a/", "/b", "a/b/c", "a b/c"]) {
+      expect(() => node({ model }), model).toThrow(
+        /model must be a non-empty identity of the form/u,
+      );
+    }
     expect(node({ model: "deepseek/deepseek-v4-flash" }).model).toBe("deepseek/deepseek-v4-flash");
+    // A resolver is checked when it runs, so definition validation accepts it.
+    const resolveModel = () => "openai/gpt-5";
+    expect(node({ model: resolveModel }).model).toBe(resolveModel);
     expect(node({ timeoutMs: null }).timeoutMs).toBeNull();
     expect(node({ timeoutMs: 1500 }).timeoutMs).toBe(1500);
     expect(node({ timeoutMs: () => 1500 }).timeoutMs).toBeTypeOf("function");

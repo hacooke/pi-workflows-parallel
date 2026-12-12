@@ -1347,6 +1347,113 @@ describe("runCoAgentNode projectCwd resolution", () => {
   });
 });
 
+describe("runCoAgentNode model resolution", () => {
+  it("spawns on the static model unchanged", async () => {
+    const state = await scenario();
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    expect(state.calls.spawns[0]?.model).toBe("provider/model");
+    expect(state.storeCalls.begin).toHaveLength(1);
+  });
+
+  it("passes no model when the node authors none", async () => {
+    const state = await scenario({
+      node: coAgent({
+        role: "reviewer",
+        prompt: () => "Review the change",
+        projectCwd: projectDir,
+        reportData: "none",
+      }),
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    // Absent, not empty: the spawn parameter is the only way a worker learns a
+    // model, so no value means the worker keeps its own default.
+    expect(state.calls.spawns[0]).not.toHaveProperty("model");
+  });
+
+  it("resolves the model from the run input once per attempt", async () => {
+    const seen: Partial<WorkflowNodeContext> = {};
+    let calls = 0;
+    const state = await scenario({
+      context: { input: { model: "deepseek/deepseek-v4-flash" } },
+      node: {
+        model: (context) => {
+          calls += 1;
+          seen.input = context.input;
+          seen.state = context.state;
+          return (context.input as { model: string }).model;
+        },
+      },
+    });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    await run(state);
+
+    expect(calls).toBe(1);
+    expect(state.calls.spawns[0]?.model).toBe("deepseek/deepseek-v4-flash");
+    expect(seen.input).toEqual({ model: "deepseek/deepseek-v4-flash" });
+    expect(seen.state).toBeDefined();
+  });
+
+  it("passes no model when the resolver returns undefined", async () => {
+    const state = await scenario({ node: { model: () => undefined } });
+    await deliver(state.inbox, reportBody("completed", "done"));
+
+    const result = await run(state);
+
+    expect(state.calls.spawns[0]).not.toHaveProperty("model");
+    // Omission is a valid answer, not a failure: the worker still runs.
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.begin).toHaveLength(1);
+  });
+
+  it("rejects every unusable resolved model before the launch intent", async () => {
+    const cases: Array<[unknown, RegExp]> = [
+      ["", /model must be a non-empty identity/u],
+      ["   ", /model must be a non-empty identity/u],
+      ["gemini-3.6-flash", /model must be a non-empty identity/u],
+      ["google/gemini 3.6", /model must be a non-empty identity/u],
+      ["google//gemini-3.6-flash", /model must be a non-empty identity/u],
+      [42, /model must be a non-empty identity/u],
+    ];
+
+    for (const [value, pattern] of cases) {
+      const state = await scenario({ node: { model: () => value as string } });
+      const error = await rejection(run(state));
+
+      // The error names the node and quotes exactly what the resolver returned.
+      expect(error.message).toMatch(/^Co-agent node review model /u);
+      expect(error.message).toMatch(pattern);
+      expect(error.message).toContain(String(value));
+      // Nothing was recorded or spawned: no orphan `launching` row exists, and
+      // no worker started on a model the run did not choose.
+      expect(state.storeCalls.begin).toEqual([]);
+      expect(state.storeCalls.complete).toEqual([]);
+      expect(state.calls.spawns).toEqual([]);
+      expect(state.calls.messages).toEqual([]);
+    }
+  });
+
+  it("records no launch intent when the resolver throws", async () => {
+    const state = await scenario({
+      node: {
+        model: () => {
+          throw new Error("no model profile chosen yet");
+        },
+      },
+    });
+
+    await expect(run(state)).rejects.toThrow(/no model profile chosen yet/u);
+    expect(state.storeCalls.begin).toEqual([]);
+    expect(state.calls.spawns).toEqual([]);
+  });
+});
+
 describe("runCoAgentNode terminal reports", () => {
   it("validates report data and returns the durable node result", async () => {
     const state = await scenario({ node: { validate: (data) => ({ wrapped: data }) } });

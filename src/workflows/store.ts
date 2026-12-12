@@ -6362,7 +6362,14 @@ function snapshotNode(
     // are spawn-time inputs and stay out of the durable snapshot.
     if (node.extensions !== undefined) common.extensions = [...node.extensions];
     if (node.allowedTools !== undefined) common.allowedTools = [...node.allowedTools];
-    if (node.model !== undefined) common.model = node.model;
+    if (typeof node.model === "string") {
+      common.model = node.model;
+    } else if (typeof node.model === "function") {
+      // Same contract as `projectCwdDynamic`: a resolver value is only known per
+      // attempt, so the snapshot records the dynamic flag instead of a model a
+      // run input chose, which would make the same definition digest different.
+      common.modelDynamic = true;
+    }
     if (node.thinking !== undefined) common.thinking = node.thinking;
     if (node.workerRetention !== undefined) common.workerRetention = node.workerRetention;
     if (node.recovery !== undefined) common.recovery = node.recovery;

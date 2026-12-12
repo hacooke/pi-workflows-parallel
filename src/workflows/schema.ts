@@ -1,6 +1,7 @@
 import path from "node:path";
 import { authoringError, type WorkflowAuthoringProblem } from "./authoring-error.js";
 import { coAgentExtensionShapeIssues } from "./co-agent/extensions.js";
+import { coAgentModelViolation } from "./co-agent/model.js";
 import { coAgentReportContract, coAgentReportOptOutIssues } from "./co-agent/report-contract.js";
 import {
   coAgentReportDataIssues,
@@ -463,11 +464,14 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId?: str
     }
   }
   assertAllowedTools(node.allowedTools, nodeId, label);
-  if (
-    node.model !== undefined &&
-    (typeof node.model !== "string" || node.model.trim().length === 0)
-  ) {
-    failNode(nodeId, "model", `node ${label} model must be a non-empty provider/model identity`);
+  // A resolver is checked when it runs: only the runtime knows the run input and
+  // the earlier node outputs it reads. The static string gets the same rule the
+  // runtime applies to a resolved value.
+  if (typeof node.model !== "function") {
+    const modelViolation = coAgentModelViolation(node.model);
+    if (modelViolation !== undefined) {
+      failNode(nodeId, "model", `node ${label} model ${modelViolation}`);
+    }
   }
   if (node.thinking !== undefined && !THINKING_LEVELS.has(node.thinking)) {
     failNode(

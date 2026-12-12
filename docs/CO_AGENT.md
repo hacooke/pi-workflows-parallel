@@ -90,7 +90,7 @@ const worker = coAgent({
 | `skills`             | no       | none                            | Skill **filesystem paths**, never names. Each entry is absolute or relative to the resolved `projectCwd`, must be unique and non-empty, and must be a directory containing `SKILL.md` or a Markdown skill file. Traversal and missing paths are rejected before launch. See [Skills](#skills).                                                                                                                                                                                                                        |
 | `extensions`         | no       | none                            | Extra Pi **extension paths** for the worker, loaded after the bridge and the environment allowlist. Each entry is absolute or relative to the resolved `projectCwd`, names a file, a directory with an extension entry point, must exist, may not contain `..`, and may not duplicate another entry (physical paths are compared, so a symlink to an already-listed extension collapses). An entry is at most 4096 bytes, the same bound the environment allowlist uses. See [Worker extensions](#worker-extensions). |
 | `allowedTools`       | no       | `read`, `write`, `edit`, `bash` | Exact worker tool allowlist. The runtime always adds `workflow_status`, `message_co_agent_parent`, and `drain_inbox`; listing or removing them is not possible.                                                                                                                                                                                                                                                                                                                                                       |
-| `model`              | no       | Pi default                      | Exact provider/model identity for the worker.                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `model`              | no       | Pi default                      | Exact `provider/model` identity for the worker, a resolver that returns one (or `undefined`) per attempt, or absent so the worker keeps its own default. A malformed value fails before any launch. See [Worker model](#worker-model-model).                                                                                                                                                                                                                                                                          |
 | `thinking`           | no       | Pi default                      | One of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `validate`           | no       | none                            | Validator for a `completed` report's `data`, before it becomes node output. Runs after `reportSchema`, only on data that already satisfies it. May be async and must return JSON when it returns a value.                                                                                                                                                                                                                                                                                                             |
 | `reportSchema`       | yes\*    | —                               | Serialisable JSON Schema subset for the report's `data`, or the explicit message-only opt-out `null`. Enforced by the child `workflow_status` tool and re-checked by the engine. See [Report data contract](#report-data-contract-reportschema).                                                                                                                                                                                                                                                                      |
@@ -290,6 +290,43 @@ Resolution order and failure rules:
 
 There is no templating language and no separate node field: the union on
 `projectCwd` is the whole contract.
+
+## Worker model (`model`)
+
+`model` pins the worker to one exact provider/model identity. It is either a
+static `"<provider>/<model-id>"` string, a resolver with the same shape as
+`prompt`, or absent:
+
+```typescript
+work: coAgent({
+  prompt: () => "Review the change",
+  projectCwd: "/absolute/path/to/the-worktree",
+  // One run input pins every worker of the run the same way.
+  model: ({ input }) => (input as { model?: string }).model,
+  reportData: "none",
+}),
+```
+
+Resolution order and failure rules:
+
+- A resolver runs once per attempt, before the launch intent is recorded, next
+  to `projectCwd` and `skills`. A throw, a rejection, or an abort there fails the
+  attempt without a `launching` row and without a spawn.
+- `undefined` means the node passes no model at all, so the worker keeps its own
+  default. That includes a resolver that decides per attempt to pass none.
+- Any other resolved value is re-validated against the same rule as a static
+  string: exactly one `<provider>/<model-id>` pair, both sides non-empty and free
+  of whitespace. A near miss is never trimmed, split, or coerced, because the
+  worker would then start on a model the run did not choose. The error names the
+  node, the rule, and the exact value.
+- A static string is validated when the definition loads and its exact value is
+  recorded in the definition snapshot. A resolver cannot be resolved then, so
+  the snapshot omits the value and records `modelDynamic: true`, exactly like
+  `projectCwdDynamic`. A model derived from a run input is therefore never
+  pinned durably or folded into the snapshot digest.
+
+The model is not a fallback: when the node passes one, the child uses it and
+fails on a provider it cannot serve instead of picking a different model.
 
 ## Report schema
 

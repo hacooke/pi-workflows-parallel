@@ -165,6 +165,103 @@ describe("co-agent node composition", () => {
     expect(canonicalJson(snapshot)).not.toContain('"projectCwd":');
   });
 
+  it("marks a dynamic model in the snapshot and omits the value", () => {
+    const resolveModel = () => "openai/gpt-5";
+    const workflow = defineWorkflow({
+      name: "co-agent-dynamic-model",
+      startAt: "review",
+      nodes: {
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "review",
+          projectCwd: "/repo",
+          model: resolveModel,
+          reportData: "none",
+        }),
+      },
+      edges: [],
+    });
+    const snapshot = createDefinitionSnapshot(workflow);
+    expect(snapshot.nodes.review).toEqual({
+      nodeType: "co-agent",
+      role: "reviewer",
+      projectCwd: "/repo",
+      modelDynamic: true,
+      reportSchema: null,
+    });
+    // A model derived from a run input is never pinned durably: the snapshot
+    // stays JSON-stable and the same definition digests the same.
+    expect(canonicalJson(snapshot)).not.toContain('"model":');
+  });
+
+  it("projects a model resolver through the include scope", async () => {
+    const child = defineWorkflow({
+      name: "co-agent-dynamic-model-child",
+      startAt: "review",
+      exits: { done: { from: "review", validate: (value: unknown) => value } },
+      nodes: {
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "Review",
+          projectCwd: "/repo",
+          model: (context) => (context.input as { model: string }).model,
+          reportData: "none",
+        }),
+      },
+      edges: [],
+    });
+    const parent = defineWorkflow({
+      name: "co-agent-dynamic-model-parent",
+      startAt: "start",
+      nodes: { start: compute({ run: () => ({ model: "deepseek/deepseek-v4-flash" }) }) },
+      includes: { child: includeWorkflow(child) },
+      edges: [{ from: "start", to: "child" }],
+    });
+    const compiled = compileWorkflowDefinition(parent);
+    const mounted = compiled.nodes["child/review"] as CoAgentNodeDefinition;
+    expect(typeof mounted.model).toBe("function");
+    const resolve = mounted.model as (
+      context: WorkflowNodeContext,
+    ) => string | undefined | Promise<string | undefined>;
+    const state = {
+      schema: RUN_STATE_SCHEMA,
+      traceSeq: 1,
+      runId: "run-dynamic-model",
+      workflowName: parent.name,
+      startedAt: "2026-12-07T00:00:00.000Z",
+      updatedAt: "2026-12-07T00:00:00.000Z",
+      status: "running",
+      input: {},
+      outputs: {},
+      results: {},
+      steps: [
+        {
+          attemptId: "attempt-entry",
+          nodeId: "child",
+          nodeType: "compute",
+          outcome: "ok",
+          startedAt: "2026-12-07T00:00:00.000Z",
+          finishedAt: "2026-12-07T00:00:00.000Z",
+          prompt: null,
+          output: {
+            schema: "pi-workflows.include-entry.v1",
+            input: { model: "deepseek/deepseek-v4-flash" },
+          },
+        },
+      ],
+    } as unknown as WorkflowRunState;
+    const context: WorkflowNodeContext = {
+      input: { model: "openai/gpt-5.6-luna" },
+      outputs: {},
+      results: {},
+      state,
+      signal: new AbortController().signal,
+    };
+    // The mounted resolver reads the included workflow's own input, never the
+    // parent's, exactly like `projectCwd` and `prompt`.
+    expect(await resolve(context)).toBe("deepseek/deepseek-v4-flash");
+  });
+
   it("projects a projectCwd resolver through the include scope", async () => {
     const child = defineWorkflow({
       name: "co-agent-dynamic-child",
