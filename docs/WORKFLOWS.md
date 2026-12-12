@@ -110,6 +110,103 @@ limit keeps every node identity inside one bounded client frame, because the run
 view carries the identity in full and never cuts it. A longer ID fails the
 definition with a message that names the limit.
 
+## Validating a workflow
+
+A workflow can be checked without starting a run. The `workflow` tool action
+`validate` and the `pi-workflows workflow validate` command use the same module,
+so both report the same list:
+
+```bash
+pi-workflows workflow validate ./mine.workflow.ts
+pi-workflows workflow validate monitor --input-json '{"task":"check"}'
+pi-workflows workflow validate ./mine.workflow.ts --input-json @input.json --json
+```
+
+```json
+{ "action": "validate", "workflow": "./mine.workflow.ts", "input": { "task": "check" } }
+```
+
+Validation resolves the ref through the ordinary loader, compiles the graph
+through the ordinary composition pass, checks it with the ordinary graph
+validator, and runs the workflow's own `input` parser on the supplied input. It
+does not create a run, a queue row, an attempt, a session reservation, a
+co-agent, a model turn, a recipe, or a settings write, and it does not open the
+state database. Running it twice produces identical output.
+
+`--input-json` takes inline JSON or `@path`; the two forms stay explicit so a
+typo is a usage error instead of a confusing workflow input error. The CLI exits
+`0` for a clean result, `1` when any error diagnostic is present, and `2` for a
+caller mistake: an unknown or unreadable workflow ref, or an input file that
+cannot be read or parsed. An invalid workflow is a tool error on the `validate`
+action, never a failed run. Warnings never change the exit code and never block
+a later `start`.
+
+### Diagnostics
+
+One result carries every diagnostic, in reporting order and without
+truncation. Each diagnostic has a `severity` (`error` or `warning`), a stable
+`code`, the `message` the validator already produced, the workflow `ref`, the
+resolved `workflow` name when the module loaded far enough to declare one, a
+`nodeId` when the fault is node-scoped, and a `field` path when it is
+field-scoped. The tool result and `--json` output are
+`pi-workflows.workflow-validation.v1`:
+
+```json
+{
+  "schema": "pi-workflows.workflow-validation.v1",
+  "ok": false,
+  "ref": "./mine.workflow.ts",
+  "workflow": {
+    "name": "mine",
+    "startAt": "ask",
+    "nodes": 3,
+    "edges": 2,
+    "mounts": 0,
+    "sourceKind": "path"
+  },
+  "input": "notProvided",
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "unreachableNode",
+      "message": "Workflow has unreachable nodes: orphan",
+      "ref": "./mine.workflow.ts",
+      "nodeId": "orphan"
+    }
+  ]
+}
+```
+
+Codes, in reporting order:
+
+| Code                              | Meaning                                                                    |
+| --------------------------------- | -------------------------------------------------------------------------- |
+| `workflowRefUnknown`              | The ref names no workflow; only this code makes the CLI exit `2`.          |
+| `workflowLoadFailed`              | The module could not be imported.                                          |
+| `workflowDefaultExportMissing`    | The module does not default-export `defineWorkflow(...)`.                  |
+| `workflowValidationFailed`        | A fault the validators do not classify; the message is reported unchanged. |
+| `workflowIncludeUnresolvable`     | An include ref names no workflow or file.                                  |
+| `workflowIncludeCycle`            | Included sources form a cycle.                                             |
+| `workflowIncludeContractMismatch` | An include contract disagrees on input, exits, or settings.                |
+| `workflowWithoutExits`            | An included workflow declares no exits.                                    |
+| `invalidWorkflowDefinition`       | The definition shape is wrong: name, `startAt`, node ids, edges, or exits. |
+| `invalidNodeField`                | A node field has a value its type cannot accept.                           |
+| `unknownNodeType`                 | A node declares a `nodeType` the engine does not run.                      |
+| `removedAuthoringField`           | A field the contract replaced; the message names its replacement.          |
+| `duplicateNodeId`                 | An include mount name collides with a node id.                             |
+| `missingStartNode`                | `startAt` names no node.                                                   |
+| `unknownNodeReference`            | An edge or exit names a node or include exit that does not exist.          |
+| `multipleOutgoingEdges`           | One node declares more than one outgoing edge.                             |
+| `unreachableNode`                 | A node that no path from `startAt` reaches; one diagnostic per node.       |
+| `missingTerminalExit`             | An included workflow has terminal nodes without named exits.               |
+| `invalidExit`                     | An exit names a non-terminal node, or one terminal node has two exits.     |
+| `invalidInput`                    | The workflow's own `input` parser rejected the supplied input.             |
+| `inputUnvalidated`                | Warning: input was supplied but the workflow declares no `input` parser.   |
+
+Node constructors validate eagerly, before the authored node id exists. A fault
+they raise therefore reports the field and names the node type in its message
+instead of carrying a `nodeId`. Every later check runs against the authored id.
+
 ## Node context
 
 Every node callback receives the same context object:
@@ -681,6 +778,9 @@ The run records every mounted source and a digest of the resolved graph. Resume 
 The model sees one `workflow` tool. Its `action` field supports:
 
 - `list` for discovered workflow names and sources;
+- `validate` with a workflow name or path and optional structured input, which
+  loads and compiles the workflow and reports every authoring fault without
+  creating a run (see [Validating a workflow](#validating-a-workflow));
 - `start` with a workflow name or path and structured input;
 - `status` for every run of the session or a supplied run ID;
 - `pause` and `resume` for the selected or current run, or a supplied run ID;

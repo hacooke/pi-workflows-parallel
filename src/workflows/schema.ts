@@ -1,4 +1,5 @@
 import path from "node:path";
+import { authoringError, type WorkflowAuthoringProblem } from "./authoring-error.js";
 import { coAgentReportContract, coAgentReportOptOutIssues } from "./co-agent/report-contract.js";
 import { coAgentReportDataIssues, coAgentReportSchemaIssues } from "./co-agent/report-schema.js";
 import { coAgentSkillShapeIssues } from "./co-agent/skills.js";
@@ -28,21 +29,46 @@ const NODE_ID_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 export const NODE_ID_MAX_BYTES = 4 * 1024;
 
 function fail(message: string): never {
-  throw new Error(`Invalid workflow definition: ${message}`);
+  throw invalid(message);
+}
+
+/** Throw one authoring fault with the stable code the reporting surfaces use. */
+function invalid(message: string, problem?: WorkflowAuthoringProblem): never {
+  throw authoringError(
+    `Invalid workflow definition: ${message}`,
+    problem ?? { code: "invalidWorkflowDefinition" },
+  );
+}
+
+/**
+ * One node-scoped field fault. A node constructor validates before the authored
+ * node id exists, so the id may be absent; the message then names the node type.
+ */
+function failNode(nodeId: string | undefined, field: string, message: string): never {
+  invalid(message, nodeProblem(nodeId, field));
+}
+
+function nodeProblem(nodeId: string | undefined, field: string): WorkflowAuthoringProblem {
+  return { code: "invalidNodeField", ...(nodeId === undefined ? {} : { nodeId }), field };
 }
 
 function assertRecord(
   value: unknown,
   description: string,
+  problem?: WorkflowAuthoringProblem,
 ): asserts value is Record<string, unknown> {
   if (value == null || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${description} must be an object`);
+    invalid(`${description} must be an object`, problem);
   }
 }
 
-function assertOptionalFunction(value: unknown, description: string): void {
+function assertOptionalFunction(
+  value: unknown,
+  description: string,
+  problem?: WorkflowAuthoringProblem,
+): void {
   if (value !== undefined && typeof value !== "function") {
-    fail(`${description} must be a function when provided`);
+    invalid(`${description} must be a function when provided`, problem);
   }
 }
 
@@ -60,16 +86,20 @@ function isJsonPrimitive(value: unknown): boolean {
  * with `structuredClone`, so a function, a non-plain object, or a cycle must
  * fail here as a workflow validation error instead of a late clone error.
  */
-function assertJsonClonable(value: unknown, description: string): void {
+function assertJsonClonable(
+  value: unknown,
+  description: string,
+  problem?: WorkflowAuthoringProblem,
+): void {
   const ancestors = new Set<object>();
   const visit = (current: unknown, at: string): void => {
     if (isJsonPrimitive(current)) return;
     if (typeof current !== "object" || current === null) {
-      fail(`${at} must be a JSON value`);
+      invalid(`${at} must be a JSON value`, problem);
     }
-    if (ancestors.has(current)) fail(`${at} must not contain cycles`);
+    if (ancestors.has(current)) invalid(`${at} must not contain cycles`, problem);
     if (!Array.isArray(current) && Object.getPrototypeOf(current) !== Object.prototype) {
-      fail(`${at} must be a plain JSON value`);
+      invalid(`${at} must be a plain JSON value`, problem);
     }
     ancestors.add(current);
     for (const [key, nested] of Object.entries(current)) {
@@ -84,7 +114,11 @@ function assertJsonClonable(value: unknown, description: string): void {
  * Shared exact tool allowlist check. Untrusted tool names are rejected here so
  * the runtime never has to widen or repair an allowlist at launch time.
  */
-function assertAllowedTools(allowedTools: unknown, nodeId: string): void {
+function assertAllowedTools(
+  allowedTools: unknown,
+  nodeId: string | undefined,
+  label: string,
+): void {
   if (
     allowedTools !== undefined &&
     (!Array.isArray(allowedTools) ||
@@ -96,37 +130,58 @@ function assertAllowedTools(allowedTools: unknown, nodeId: string): void {
       ) ||
       new Set(allowedTools).size !== allowedTools.length)
   ) {
-    fail(`node ${nodeId} allowedTools must contain unique exact tool names other than workflow`);
+    failNode(
+      nodeId,
+      "allowedTools",
+      `node ${label} allowedTools must contain unique exact tool names other than workflow`,
+    );
   }
 }
 
-function assertCommonNodeFields(node: WorkflowNodeDefinition, nodeId: string): void {
+function assertCommonNodeFields(
+  node: WorkflowNodeDefinition,
+  nodeId: string | undefined,
+  label: string,
+): void {
   if (
     node.timeoutMs !== undefined &&
     node.timeoutMs !== null &&
     typeof node.timeoutMs !== "function" &&
     (typeof node.timeoutMs !== "number" || !Number.isFinite(node.timeoutMs) || node.timeoutMs <= 0)
   ) {
-    fail(`node ${nodeId} timeoutMs must be null, a finite positive number, or a function`);
+    failNode(
+      nodeId,
+      "timeoutMs",
+      `node ${label} timeoutMs must be null, a finite positive number, or a function`,
+    );
   }
   if (node.statusDetail !== undefined && typeof node.statusDetail !== "string") {
-    fail(`node ${nodeId} statusDetail must be a string`);
+    failNode(nodeId, "statusDetail", `node ${label} statusDetail must be a string`);
   }
 }
 
-export function assertValidAgentNode(node: AgentNodeDefinition, nodeId = "agent"): void {
+export function assertValidAgentNode(node: AgentNodeDefinition, nodeId?: string): void {
+  const label = nodeId ?? "agent";
   if (typeof node.prompt !== "function") {
-    fail(`node ${nodeId} requires a prompt function`);
+    failNode(nodeId, "prompt", `node ${label} requires a prompt function`);
   }
-  assertAllowedTools(node.allowedTools, nodeId);
+  assertAllowedTools(node.allowedTools, nodeId, label);
   if (node.expectedOutput !== undefined && typeof node.expectedOutput !== "string") {
     const output = node.expectedOutput as { kind?: unknown; maxChars?: unknown };
     if (output === null || typeof output !== "object" || output.kind !== "assistant-message") {
-      fail(`node ${nodeId} expectedOutput must be a string or assistantMessage()`);
+      failNode(
+        nodeId,
+        "expectedOutput",
+        `node ${label} expectedOutput must be a string or assistantMessage()`,
+      );
     }
     const unknown = Object.keys(output).filter((key) => key !== "kind" && key !== "maxChars");
     if (unknown.length > 0) {
-      fail(`node ${nodeId} assistantMessage has unknown field ${JSON.stringify(unknown[0])}`);
+      failNode(
+        nodeId,
+        "expectedOutput",
+        `node ${label} assistantMessage has unknown field ${JSON.stringify(unknown[0])}`,
+      );
     }
     if (
       output.maxChars !== undefined &&
@@ -134,84 +189,106 @@ export function assertValidAgentNode(node: AgentNodeDefinition, nodeId = "agent"
         !Number.isInteger(output.maxChars) ||
         output.maxChars <= 0)
     ) {
-      fail(`node ${nodeId} assistantMessage maxChars must be a positive integer`);
+      failNode(
+        nodeId,
+        "expectedOutput.maxChars",
+        `node ${label} assistantMessage maxChars must be a positive integer`,
+      );
     }
     if (node.validate !== undefined) {
-      fail(`node ${nodeId} cannot use validate with assistantMessage()`);
+      failNode(nodeId, "validate", `node ${label} cannot use validate with assistantMessage()`);
     }
   }
-  assertOptionalFunction(node.validate, `node ${nodeId} validate`);
-  assertCommonNodeFields(node, nodeId);
+  assertOptionalFunction(node.validate, `node ${label} validate`, nodeProblem(nodeId, "validate"));
+  assertCommonNodeFields(node, nodeId, label);
 }
 
-export function assertValidComputeNode(node: ComputeNodeDefinition, nodeId = "compute"): void {
+export function assertValidComputeNode(node: ComputeNodeDefinition, nodeId?: string): void {
+  const label = nodeId ?? "compute";
   if (typeof node.run !== "function") {
-    fail(`node ${nodeId} requires a run function`);
+    failNode(nodeId, "run", `node ${label} requires a run function`);
   }
   if (node.settingsRoute !== undefined && node.settingsRoute !== true) {
-    fail(`node ${nodeId} settingsRoute must be true when provided`);
+    failNode(nodeId, "settingsRoute", `node ${label} settingsRoute must be true when provided`);
   }
-  assertCommonNodeFields(node, nodeId);
+  assertCommonNodeFields(node, nodeId, label);
 }
 
-export function assertValidNotifyNode(node: NotifyNodeDefinition, nodeId = "notify"): void {
+export function assertValidNotifyNode(node: NotifyNodeDefinition, nodeId?: string): void {
+  const label = nodeId ?? "notify";
   if (typeof node.message !== "function") {
-    fail(`node ${nodeId} requires a message function`);
+    failNode(nodeId, "message", `node ${label} requires a message function`);
   }
   if (node.kind !== undefined && node.kind !== "progress" && node.kind !== "final") {
-    fail(`node ${nodeId} kind must be progress or final`);
+    failNode(nodeId, "kind", `node ${label} kind must be progress or final`);
   }
-  assertCommonNodeFields(node, nodeId);
+  assertCommonNodeFields(node, nodeId, label);
 }
 
-export function assertValidActionNode(node: ActionNodeDefinition, nodeId = "action"): void {
+export function assertValidActionNode(
+  node: ActionNodeDefinition,
+  nodeId?: string,
+  defaultLabel = "action",
+): void {
+  const label = nodeId ?? defaultLabel;
   // Dispatch discriminates with `"exec" in node`, so validation must use the
   // same property semantics: a present-but-invalid `exec` is an error even
   // when a `run` function exists.
   const hasExec = "exec" in node;
   const hasRun = "run" in node;
   if (hasExec === hasRun) {
-    fail(`node ${nodeId} requires exactly one of run or exec`);
+    failNode(nodeId, "run", `node ${label} requires exactly one of run or exec`);
   }
   if (node.effect === undefined || node.effect === null || typeof node.effect !== "object") {
-    fail(`node ${nodeId} requires a managed effect`);
+    failNode(nodeId, "effect", `node ${label} requires a managed effect`);
   }
   if (typeof node.effect.type !== "string" || node.effect.type.trim().length === 0) {
-    fail(`node ${nodeId} effect type must be nonempty text`);
+    failNode(nodeId, "effect.type", `node ${label} effect type must be nonempty text`);
   }
   if (node.effect.recovery !== "idempotent" && node.effect.recovery !== "manual") {
-    fail(`node ${nodeId} effect recovery must be idempotent or manual`);
+    failNode(
+      nodeId,
+      "effect.recovery",
+      `node ${label} effect recovery must be idempotent or manual`,
+    );
   }
   if (!("request" in node.effect)) {
-    fail(`node ${nodeId} effect requires request data or a request function`);
+    failNode(
+      nodeId,
+      "effect.request",
+      `node ${label} effect requires request data or a request function`,
+    );
   }
   if (hasExec) {
     if (typeof node.exec !== "function") {
-      fail(`node ${nodeId} exec must be a function`);
+      failNode(nodeId, "exec", `node ${label} exec must be a function`);
     }
     const shell = node as ShellActionNodeDefinition;
-    assertOptionalFunction(shell.parse, `node ${nodeId} parse`);
-    assertShellUpdates(shell, nodeId);
+    assertOptionalFunction(shell.parse, `node ${label} parse`);
+    assertShellUpdates(shell, nodeId, label);
   } else if (typeof (node as FunctionActionNodeDefinition).run !== "function") {
-    fail(`node ${nodeId} run must be a function`);
+    failNode(nodeId, "run", `node ${label} run must be a function`);
   }
-  assertCommonNodeFields(node, nodeId);
+  assertCommonNodeFields(node, nodeId, label);
 }
 
-export function assertValidShellActionNode(
+export function assertValidShellActionNode(node: ShellActionNodeDefinition, nodeId?: string): void {
+  // A shell action is an action: the shell constructor and `action()` share one
+  // contract, and only the message label of the default id differs.
+  assertValidActionNode(node, nodeId, "shell");
+}
+
+function assertShellUpdates(
   node: ShellActionNodeDefinition,
-  nodeId = "shell",
+  nodeId: string | undefined,
+  label: string,
 ): void {
-  assertValidActionNode(node, nodeId);
-}
-
-function assertShellUpdates(node: ShellActionNodeDefinition, nodeId: string): void {
   if (node.updates === undefined) return;
   if (node.updates === null || typeof node.updates !== "object") {
-    fail(`node ${nodeId} updates must be an object`);
+    failNode(nodeId, "updates", `node ${label} updates must be an object`);
   }
   if (typeof node.updates.parseLine !== "function") {
-    fail(`node ${nodeId} updates.parseLine must be a function`);
+    failNode(nodeId, "updates.parseLine", `node ${label} updates.parseLine must be a function`);
   }
   if (node.updates.streams !== undefined) {
     if (
@@ -219,54 +296,72 @@ function assertShellUpdates(node: ShellActionNodeDefinition, nodeId: string): vo
       node.updates.streams.length === 0 ||
       node.updates.streams.some((stream) => stream !== "stdout" && stream !== "stderr")
     ) {
-      fail(`node ${nodeId} updates.streams must contain stdout or stderr`);
+      failNode(
+        nodeId,
+        "updates.streams",
+        `node ${label} updates.streams must contain stdout or stderr`,
+      );
     }
   }
 }
 
-export function assertValidCheckpointNode(
-  node: CheckpointNodeDefinition,
-  nodeId = "checkpoint",
-): void {
+export function assertValidCheckpointNode(node: CheckpointNodeDefinition, nodeId?: string): void {
+  const label = nodeId ?? "checkpoint";
   if (node.summary !== undefined && typeof node.summary !== "string") {
-    fail(`node ${nodeId} summary must be a string`);
+    failNode(nodeId, "summary", `node ${label} summary must be a string`);
   }
-  assertOptionalFunction(node.run, `node ${nodeId} run`);
+  assertOptionalFunction(node.run, `node ${label} run`);
   if (node.humanDecision !== undefined) {
-    assertRecord(node.humanDecision, `node ${nodeId} humanDecision`);
+    assertRecord(node.humanDecision, `node ${label} humanDecision`);
     if (
       (typeof node.humanDecision.audience !== "string" ||
         node.humanDecision.audience.length === 0) &&
       typeof node.humanDecision.audience !== "function"
     ) {
-      fail(`node ${nodeId} humanDecision audience must be a non-empty string or function`);
+      failNode(
+        nodeId,
+        "humanDecision.audience",
+        `node ${label} humanDecision audience must be a non-empty string or function`,
+      );
     }
-    assertRecord(node.humanDecision.choices, `node ${nodeId} humanDecision choices`);
+    assertRecord(node.humanDecision.choices, `node ${label} humanDecision choices`);
     if (Object.keys(node.humanDecision.choices).length === 0) {
-      fail(`node ${nodeId} humanDecision choices must not be empty`);
+      failNode(
+        nodeId,
+        "humanDecision.choices",
+        `node ${label} humanDecision choices must not be empty`,
+      );
     }
     if (typeof node.humanDecision.request !== "function") {
-      fail(`node ${nodeId} humanDecision request must be a function`);
+      failNode(
+        nodeId,
+        "humanDecision.request",
+        `node ${label} humanDecision request must be a function`,
+      );
     }
     if (
       node.humanDecision.onTimeout !== undefined &&
       typeof node.humanDecision.onTimeout !== "function"
     ) {
-      assertRecord(node.humanDecision.onTimeout, `node ${nodeId} humanDecision onTimeout`);
+      assertRecord(node.humanDecision.onTimeout, `node ${label} humanDecision onTimeout`);
       if (
         typeof node.humanDecision.onTimeout.afterMs !== "number" ||
         !Number.isFinite(node.humanDecision.onTimeout.afterMs) ||
         node.humanDecision.onTimeout.afterMs <= 0
       ) {
-        fail(`node ${nodeId} humanDecision onTimeout afterMs must be a finite positive number`);
+        failNode(
+          nodeId,
+          "humanDecision.onTimeout.afterMs",
+          `node ${label} humanDecision onTimeout afterMs must be a finite positive number`,
+        );
       }
       assertRecord(
         node.humanDecision.onTimeout.response,
-        `node ${nodeId} humanDecision onTimeout response`,
+        `node ${label} humanDecision onTimeout response`,
       );
     }
   }
-  assertCommonNodeFields(node, nodeId);
+  assertCommonNodeFields(node, nodeId, label);
 }
 
 /**
@@ -308,55 +403,72 @@ const REMOVED_CO_AGENT_FIELDS: ReadonlyArray<readonly [field: string, replacemen
  * Validates the co-agent node contract only. Spawn, transport, reporting, and
  * retention are runtime concerns and are not enforced here.
  */
-export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId = "co-agent"): void {
+export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId?: string): void {
+  const label = nodeId ?? "co-agent";
   for (const [field, replacement] of REMOVED_CO_AGENT_FIELDS) {
     if (field in node) {
-      fail(`node ${nodeId} ${field} is not supported anymore; ${replacement}`);
+      invalid(`node ${label} ${field} is not supported anymore; ${replacement}`, {
+        code: "removedAuthoringField",
+        ...(nodeId === undefined ? {} : { nodeId }),
+        field,
+      });
     }
   }
   if (node.role !== undefined && (typeof node.role !== "string" || node.role.trim().length === 0)) {
-    fail(`node ${nodeId} role must be a non-empty display label when provided`);
+    failNode(nodeId, "role", `node ${label} role must be a non-empty display label when provided`);
   }
   const skillIssues = coAgentSkillShapeIssues(node.skills);
   if (skillIssues.length > 0) {
-    fail(`node ${nodeId} ${skillIssues[0]}`);
+    failNode(nodeId, "skills", `node ${label} ${skillIssues[0]}`);
   }
   if (typeof node.prompt !== "function") {
-    fail(`node ${nodeId} requires a prompt function`);
+    failNode(nodeId, "prompt", `node ${label} requires a prompt function`);
   }
   // A resolver is checked when it runs: only the runtime knows the run input,
   // the earlier node outputs, and whether the derived directory exists.
   if (typeof node.projectCwd !== "function") {
     if (typeof node.projectCwd !== "string" || node.projectCwd.trim().length === 0) {
-      fail(`node ${nodeId} requires a non-empty projectCwd string or resolver`);
+      failNode(
+        nodeId,
+        "projectCwd",
+        `node ${label} requires a non-empty projectCwd string or resolver`,
+      );
     }
     if (!path.isAbsolute(node.projectCwd)) {
-      fail(`node ${nodeId} projectCwd must be an absolute path`);
+      failNode(nodeId, "projectCwd", `node ${label} projectCwd must be an absolute path`);
     }
     if (
       node.projectCwd.split(path.sep).includes("..") ||
       node.projectCwd.split("/").includes("..")
     ) {
-      fail(`node ${nodeId} projectCwd must not contain a '..' segment`);
+      failNode(nodeId, "projectCwd", `node ${label} projectCwd must not contain a '..' segment`);
     }
   }
-  assertAllowedTools(node.allowedTools, nodeId);
+  assertAllowedTools(node.allowedTools, nodeId, label);
   if (
     node.model !== undefined &&
     (typeof node.model !== "string" || node.model.trim().length === 0)
   ) {
-    fail(`node ${nodeId} model must be a non-empty provider/model identity`);
+    failNode(nodeId, "model", `node ${label} model must be a non-empty provider/model identity`);
   }
   if (node.thinking !== undefined && !THINKING_LEVELS.has(node.thinking)) {
-    fail(`node ${nodeId} thinking must be one of ${[...THINKING_LEVELS].join(", ")}`);
+    failNode(
+      nodeId,
+      "thinking",
+      `node ${label} thinking must be one of ${[...THINKING_LEVELS].join(", ")}`,
+    );
   }
-  assertOptionalFunction(node.validate, `node ${nodeId} validate`);
-  assertCoAgentReportContract(node, nodeId);
+  assertOptionalFunction(node.validate, `node ${label} validate`, nodeProblem(nodeId, "validate"));
+  assertCoAgentReportContract(node, nodeId, label);
   if (node.onMissingReport !== undefined && !CO_AGENT_MISSING_REPORT.has(node.onMissingReport)) {
-    fail(`node ${nodeId} onMissingReport must be remind or fail`);
+    failNode(nodeId, "onMissingReport", `node ${label} onMissingReport must be remind or fail`);
   }
   if (node.maxReportReminders !== undefined && node.onMissingReport === "fail") {
-    fail(`node ${nodeId} maxReportReminders cannot be set when onMissingReport is fail`);
+    failNode(
+      nodeId,
+      "maxReportReminders",
+      `node ${label} maxReportReminders cannot be set when onMissingReport is fail`,
+    );
   }
   if (node.maxReportReminders !== undefined) {
     if (
@@ -365,28 +477,40 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId = "co
       node.maxReportReminders < 0 ||
       node.maxReportReminders > MAX_CO_AGENT_REPORT_REMINDERS
     ) {
-      fail(
-        `node ${nodeId} maxReportReminders must be an integer between 0 and ${MAX_CO_AGENT_REPORT_REMINDERS}`,
+      failNode(
+        nodeId,
+        "maxReportReminders",
+        `node ${label} maxReportReminders must be an integer between 0 and ${MAX_CO_AGENT_REPORT_REMINDERS}`,
       );
     }
   }
   if (node.workerRetention !== undefined && !CO_AGENT_WORKER_RETENTION.has(node.workerRetention)) {
-    fail(
-      `node ${nodeId} workerRetention must be one of ${[...CO_AGENT_WORKER_RETENTION].join(", ")}`,
+    failNode(
+      nodeId,
+      "workerRetention",
+      `node ${label} workerRetention must be one of ${[...CO_AGENT_WORKER_RETENTION].join(", ")}`,
     );
   }
   if (node.recovery !== undefined && !CO_AGENT_RECOVERY.has(node.recovery)) {
-    fail(`node ${nodeId} recovery must be manual or idempotent`);
+    failNode(nodeId, "recovery", `node ${label} recovery must be manual or idempotent`);
   }
   if (node.backendOptions !== undefined) {
-    assertRecord(node.backendOptions, `node ${nodeId} backendOptions`);
+    assertRecord(
+      node.backendOptions,
+      `node ${label} backendOptions`,
+      nodeProblem(nodeId, "backendOptions"),
+    );
     const blank = Object.keys(node.backendOptions).find((key) => key.trim().length === 0);
     if (blank !== undefined) {
-      fail(`node ${nodeId} backendOptions keys must be non-empty`);
+      failNode(nodeId, "backendOptions", `node ${label} backendOptions keys must be non-empty`);
     }
-    assertJsonClonable(node.backendOptions, `node ${nodeId} backendOptions`);
+    assertJsonClonable(
+      node.backendOptions,
+      `node ${label} backendOptions`,
+      nodeProblem(nodeId, "backendOptions"),
+    );
   }
-  assertCommonNodeFields(node, nodeId);
+  assertCommonNodeFields(node, nodeId, label);
 }
 
 /**
@@ -398,43 +522,62 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId = "co
  * wrong example teaches the model the wrong shape, so it must satisfy the
  * schema it is shown with.
  */
-function assertCoAgentReportContract(node: CoAgentNodeDefinition, nodeId: string): void {
+function assertCoAgentReportContract(
+  node: CoAgentNodeDefinition,
+  nodeId: string | undefined,
+  label = nodeId ?? "co-agent",
+): void {
   const optOutIssues = coAgentReportOptOutIssues(node);
   if (optOutIssues.length > 0) {
-    fail(`node ${nodeId} ${optOutIssues[0]}`);
+    failNode(nodeId, "reportSchema", `node ${label} ${optOutIssues[0]}`);
   }
   const contract = coAgentReportContract(node);
   if (contract.mode === "undeclared") {
-    fail(
-      `node ${nodeId} requires reportSchema: declare a JSON Schema, or opt out explicitly with reportSchema: null (authoring spelling reportData: "none") for a message-only report`,
+    failNode(
+      nodeId,
+      "reportSchema",
+      `node ${label} requires reportSchema: declare a JSON Schema, or opt out explicitly with reportSchema: null (authoring spelling reportData: "none") for a message-only report`,
     );
   }
   if (contract.mode === "message-only") {
     if (node.reportExample !== undefined) {
-      fail(
-        `node ${nodeId} reportExample needs a non-null reportSchema; a message-only node accepts no data`,
+      failNode(
+        nodeId,
+        "reportExample",
+        `node ${label} reportExample needs a non-null reportSchema; a message-only node accepts no data`,
       );
     }
     if (node.validate !== undefined) {
-      fail(
-        `node ${nodeId} validate needs a non-null reportSchema; remove validate for a message-only node (reportSchema: null or reportData: "none"), or declare a reportSchema`,
+      failNode(
+        nodeId,
+        "validate",
+        `node ${label} validate needs a non-null reportSchema; remove validate for a message-only node (reportSchema: null or reportData: "none"), or declare a reportSchema`,
       );
     }
     return;
   }
   const schemaIssues = coAgentReportSchemaIssues(contract.schema);
   if (schemaIssues.length > 0) {
-    fail(`node ${nodeId} reportSchema ${schemaIssues.join("; ")}`);
+    failNode(nodeId, "reportSchema", `node ${label} reportSchema ${schemaIssues.join("; ")}`);
   }
   if (node.reportExample === undefined) return;
-  assertJsonClonable(node.reportExample, `node ${nodeId} reportExample`);
+  assertJsonClonable(
+    node.reportExample,
+    `node ${label} reportExample`,
+    nodeProblem(nodeId, "reportExample"),
+  );
   const exampleIssues = coAgentReportDataIssues(contract.schema, node.reportExample);
   if (exampleIssues.length > 0) {
-    fail(`node ${nodeId} reportExample does not satisfy reportSchema: ${exampleIssues.join("; ")}`);
+    failNode(
+      nodeId,
+      "reportExample",
+      `node ${label} reportExample does not satisfy reportSchema: ${exampleIssues.join("; ")}`,
+    );
   }
 }
 
 function assertValidNode(node: WorkflowNodeDefinition, nodeId: string): void {
+  const label = nodeId;
   switch (node.nodeType) {
     case "agent":
       assertValidAgentNode(node, nodeId);
@@ -455,8 +598,9 @@ function assertValidNode(node: WorkflowNodeDefinition, nodeId: string): void {
       assertValidCoAgentNode(node, nodeId);
       return;
     default:
-      fail(
-        `node ${nodeId} has unknown nodeType ${String((node as { nodeType?: unknown }).nodeType)}`,
+      invalid(
+        `node ${label} has unknown nodeType ${String((node as { nodeType?: unknown }).nodeType)}`,
+        { code: "unknownNodeType", nodeId, field: "nodeType" },
       );
   }
 }
@@ -582,17 +726,26 @@ export function assertValidWorkflowDefinitionShape(
       ) ||
       (!options.compiled && segments.length !== 1)
     ) {
-      fail(`node id ${JSON.stringify(nodeId)} must match ${NODE_ID_PATTERN.source}`);
+      invalid(`node id ${JSON.stringify(nodeId)} must match ${NODE_ID_PATTERN.source}`, {
+        code: "invalidNodeField",
+        nodeId,
+        field: "id",
+      });
     }
     if (Buffer.byteLength(nodeId, "utf8") > NODE_ID_MAX_BYTES) {
-      fail(
+      invalid(
         `node id ${JSON.stringify(nodeId.slice(0, 64))} must be at most ${NODE_ID_MAX_BYTES} bytes`,
+        { code: "invalidNodeField", nodeId, field: "id" },
       );
     }
     // Ids like __proto__ or toString would collide with Object prototype
     // members in the plain-object maps used for outputs and results.
     if (nodeId in Object.prototype) {
-      fail(`node id ${JSON.stringify(nodeId)} shadows an Object prototype member`);
+      invalid(`node id ${JSON.stringify(nodeId)} shadows an Object prototype member`, {
+        code: "invalidNodeField",
+        nodeId,
+        field: "id",
+      });
     }
     assertRecord(node, `node ${nodeId}`);
     assertValidNode(node, nodeId);
@@ -601,10 +754,18 @@ export function assertValidWorkflowDefinitionShape(
     assertRecord(definition.includes, "workflow includes");
     for (const [mountName, include] of Object.entries(definition.includes)) {
       if (!NODE_ID_PATTERN.test(mountName) || mountName.startsWith("__piw_")) {
-        fail(`include name ${JSON.stringify(mountName)} must match ${NODE_ID_PATTERN.source}`);
+        invalid(`include name ${JSON.stringify(mountName)} must match ${NODE_ID_PATTERN.source}`, {
+          code: "invalidWorkflowDefinition",
+          nodeId: mountName,
+          field: "includes",
+        });
       }
       if (Object.hasOwn(definition.nodes, mountName)) {
-        fail(`include name ${JSON.stringify(mountName)} collides with a node id`);
+        invalid(`include name ${JSON.stringify(mountName)} collides with a node id`, {
+          code: "duplicateNodeId",
+          nodeId: mountName,
+          field: "includes",
+        });
       }
       assertRecord(include, `include ${mountName}`);
       if (

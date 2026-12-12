@@ -15,6 +15,7 @@ The `workflow` tool schema is the authority for call shapes. A workflow step mes
 Use the smallest applicable action:
 
 - `list` discovers available workflows. Use its offset for later pages.
+- `validate` checks a discovered workflow name or workflow file path, and optional structured input, without creating a run, a durable row, or a model turn. Use it after authoring or editing a `.workflow.ts` file and before `start`. Report every diagnostic; an invalid workflow is a tool error, so fix the file instead of starting a run.
 - `start` starts a discovered workflow name or workflow file path with structured input.
 - `status` lists every run in the session, reads the current run, or reads the exact run named by `runId`.
 - `pause`, `resume`, and `cancel` control the current run, or the exact run named by `runId`.

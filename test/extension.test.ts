@@ -176,6 +176,23 @@ function makePi(options: {
   };
 }
 
+/** Durable run rows the workflow server holds, or none when it never started. */
+function workflowRunCount(): number {
+  try {
+    const store = new WorkflowRunQueueStore(workflowStatePath(), {
+      readOnly: true,
+      global: true,
+    });
+    try {
+      return store.listWorkflowRuns().length;
+    } finally {
+      store.close();
+    }
+  } catch {
+    return 0;
+  }
+}
+
 async function setupProject(): Promise<{ cwd: string; workflowPath: string }> {
   testHome = await makeTempDir("pw-ext-home");
   vi.stubEnv("HOME", testHome);
@@ -1445,6 +1462,49 @@ export default defineWorkflow({
         store.close();
       }
     }, 30_000);
+    await fake.emit("session_shutdown");
+  }, 60_000);
+
+  it("validates a workflow from the tool without creating a run", async () => {
+    const { cwd, workflowPath } = await setupProject();
+    const fake = makePi({ cwd });
+    await fake.emit("session_start");
+    const result = (await fake.runTool("validate-ok", {
+      action: "validate",
+      workflow: workflowPath,
+    })) as { content: Array<{ text?: string }>; details: Record<string, unknown> };
+    expect(result.content[0]?.text).toContain('Workflow "server-interactive" is valid.');
+    expect(result.details).toMatchObject({
+      schema: "pi-workflows.workflow-validation.v1",
+      ok: true,
+      diagnostics: [],
+    });
+    // Validation is a dry run: it creates no run row for the session to show.
+    expect(workflowRunCount()).toBe(0);
+    await fake.emit("session_shutdown");
+  }, 60_000);
+
+  it("reports an invalid workflow as a tool error instead of a run failure", async () => {
+    const { cwd } = await setupProject();
+    const orphanPath = path.join(cwd, "orphan.workflow.ts");
+    await fs.writeFile(
+      orphanPath,
+      `import { compute, defineWorkflow } from ${JSON.stringify(
+        path.resolve("src/workflows/index.ts"),
+      )};
+export default defineWorkflow({
+  name: "orphan-graph",
+  startAt: "one",
+  nodes: { one: compute({ run: () => 1 }), orphan: compute({ run: () => 2 }) },
+  edges: [],
+});\n`,
+    );
+    const fake = makePi({ cwd });
+    await fake.emit("session_start");
+    await expect(
+      fake.runTool("validate-bad", { action: "validate", workflow: orphanPath }),
+    ).rejects.toThrow(/error \[unreachableNode\] at node "orphan"/);
+    expect(workflowRunCount()).toBe(0);
     await fake.emit("session_shutdown");
   }, 60_000);
 

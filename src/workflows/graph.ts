@@ -1,3 +1,4 @@
+import { authoringError } from "./authoring-error.js";
 import { assertStaticCoAgentSkills } from "./co-agent/skills.js";
 import { compileWorkflowDefinition, isCompiledWorkflow } from "./composition.js";
 import { assertValidWorkflowDefinitionShape } from "./schema.js";
@@ -15,7 +16,10 @@ export function validateWorkflowDefinition(workflow: WorkflowDefinition): void {
   // A dynamic projectCwd is checked by the runtime before its launch intent.
   assertStaticCoAgentSkills(executable);
   if (!Object.hasOwn(executable.nodes, executable.startAt)) {
-    throw new Error(`Workflow start node is missing: ${executable.startAt}`);
+    throw authoringError(`Workflow start node is missing: ${executable.startAt}`, {
+      code: "missingStartNode",
+      field: "startAt",
+    });
   }
 
   const outgoingEdges = new Set<string>();
@@ -47,7 +51,10 @@ function assertAllNodesReachable(workflow: WorkflowDefinition): void {
   }
   const unreachable = Object.keys(workflow.nodes).filter((nodeId) => !reachable.has(nodeId));
   if (unreachable.length > 0) {
-    throw new Error(`Workflow has unreachable nodes: ${unreachable.join(", ")}`);
+    throw authoringError(`Workflow has unreachable nodes: ${unreachable.join(", ")}`, {
+      code: "unreachableNode",
+      nodes: unreachable,
+    });
   }
 }
 
@@ -55,7 +62,11 @@ function assertKnownNode(workflow: WorkflowDefinition, nodeId: string, descripti
   // Own-property check so ids like "toString" cannot resolve through the
   // Object prototype and later dispatch an inherited function as a node.
   if (!Object.hasOwn(workflow.nodes, nodeId)) {
-    throw new Error(`${description}: ${nodeId}`);
+    throw authoringError(`${description}: ${nodeId}`, {
+      code: "unknownNodeReference",
+      nodeId,
+      field: "edges",
+    });
   }
 }
 
@@ -66,7 +77,11 @@ function validateWorkflowEdge(
 ): void {
   assertKnownNode(workflow, edge.from, "Workflow edge references unknown from-node");
   if (outgoingEdges.has(edge.from)) {
-    throw new Error(`Workflow node must not declare multiple outgoing edges: ${edge.from}`);
+    throw authoringError(`Workflow node must not declare multiple outgoing edges: ${edge.from}`, {
+      code: "multipleOutgoingEdges",
+      nodeId: edge.from,
+      field: "edges",
+    });
   }
   outgoingEdges.add(edge.from);
 

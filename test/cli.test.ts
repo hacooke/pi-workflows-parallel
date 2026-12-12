@@ -107,6 +107,193 @@ describe("pi-workflows CLI", () => {
   });
 });
 
+describe("pi-workflows workflow validate", () => {
+  const INDEX = JSON.stringify(path.resolve("src/workflows/index.ts"));
+
+  async function validateProject(): Promise<{ cwd: string; valid: string; invalid: string }> {
+    const cwd = await makeTempDir("pw-cli-validate");
+    const valid = path.join(cwd, "valid.workflow.ts");
+    await fs.promises.writeFile(
+      valid,
+      `import { compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "cli-valid",
+  startAt: "one",
+  input: (value) => {
+    if (typeof value !== "object" || value === null || typeof value.task !== "string") {
+      throw new Error("input.task must be a string");
+    }
+    return value;
+  },
+  nodes: { one: compute({ run: () => 1 }) },
+  edges: [],
+});
+`,
+    );
+    const invalid = path.join(cwd, "invalid.workflow.ts");
+    await fs.promises.writeFile(
+      invalid,
+      `import { compute, defineWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "cli-invalid",
+  startAt: "one",
+  nodes: { one: compute({ run: () => 1 }), orphan: compute({ run: () => 2 }) },
+  edges: [],
+});
+`,
+    );
+    return { cwd, valid, invalid };
+  }
+
+  async function run(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const out = vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
+      stdout.push(String(chunk));
+      return true;
+    });
+    const err = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
+      stderr.push(String(chunk));
+      return true;
+    });
+    try {
+      const code = await main(argv);
+      return { code, stdout: stdout.join(""), stderr: stderr.join("") };
+    } finally {
+      out.mockRestore();
+      err.mockRestore();
+    }
+  }
+
+  it("parses the validate command", () => {
+    expect(parseCliArgs(["workflow", "validate", "./mine.workflow.ts"])).toEqual({
+      command: "workflow",
+      workflowAction: "validate",
+      workflowRef: "./mine.workflow.ts",
+      once: false,
+      json: false,
+    });
+    expect(
+      parseCliArgs(["workflow", "validate", "monitor", "--input-json", '{"task":"x"}', "--json"]),
+    ).toMatchObject({ workflowRef: "monitor", inputJson: '{"task":"x"}', json: true });
+    expect(() => parseCliArgs(["workflow"])).toThrow(/validate/);
+    expect(() => parseCliArgs(["workflow", "start", "monitor"])).toThrow(/validate/);
+    expect(() => parseCliArgs(["workflow", "validate"])).toThrow(/one path or workflow ref/);
+    expect(() => parseCliArgs(["runs", "--input-json", "{}"])).toThrow(/workflow validate/);
+    expect(() => parseCliArgs(["runs", "--json"])).toThrow(/--json is available only/);
+  });
+
+  it("prints the complete human report and exits 0 for a valid workflow", async () => {
+    const project = await validateProject();
+    const first = await run(["workflow", "validate", project.valid]);
+    expect(first.code).toBe(0);
+    expect(first.stderr).toBe("");
+    expect(first.stdout).toBe(
+      [
+        'Workflow "cli-valid" is valid.',
+        `ref: ${project.valid}`,
+        "workflow: cli-valid (1 node, 0 edges, 0 mounted workflows)",
+        "startAt: one",
+        `path: ${project.valid}`,
+        "input: not provided",
+        "",
+      ].join("\n"),
+    );
+    // A second run is byte-identical: validation has no state to change.
+    expect((await run(["workflow", "validate", project.valid])).stdout).toBe(first.stdout);
+  });
+
+  it("prints one JSON result and exits 1 for an invalid workflow", async () => {
+    const project = await validateProject();
+    const result = await run(["workflow", "validate", project.invalid, "--json"]);
+    expect(result.code).toBe(1);
+    const parsed = JSON.parse(result.stdout) as {
+      schema: string;
+      ok: boolean;
+      diagnostics: Array<{ code: string; nodeId?: string }>;
+    };
+    expect(parsed.schema).toBe("pi-workflows.workflow-validation.v1");
+    expect(parsed.ok).toBe(false);
+    expect(parsed.diagnostics).toEqual([
+      expect.objectContaining({ code: "unreachableNode", nodeId: "orphan" }),
+    ]);
+    const human = await run(["workflow", "validate", project.invalid]);
+    expect(human.code).toBe(1);
+    expect(human.stdout).toContain('error [unreachableNode] at node "orphan"');
+  });
+
+  it("validates --input-json inline and from a file", async () => {
+    const project = await validateProject();
+    expect(
+      (await run(["workflow", "validate", project.valid, "--input-json", '{"task":"x"}'])).code,
+    ).toBe(0);
+    const rejected = await run([
+      "workflow",
+      "validate",
+      project.valid,
+      "--input-json",
+      '{"task":1}',
+    ]);
+    expect(rejected.code).toBe(1);
+    expect(rejected.stdout).toContain("input: rejected by the declared parser");
+
+    const inputPath = path.join(project.cwd, "input.json");
+    await fs.promises.writeFile(inputPath, '{"task":"from-file"}');
+    const fromFile = await run([
+      "workflow",
+      "validate",
+      project.valid,
+      "--input-json",
+      `@${inputPath}`,
+    ]);
+    expect(fromFile.code).toBe(0);
+    expect(fromFile.stdout).toContain("input: validated against the declared parser");
+  });
+
+  it("exits 2 for usage errors", async () => {
+    const project = await validateProject();
+    const unknownRef = await run([
+      "workflow",
+      "validate",
+      path.join(project.cwd, "absent.workflow.ts"),
+    ]);
+    expect(unknownRef.code).toBe(2);
+    expect(unknownRef.stdout).toContain("workflowRefUnknown");
+
+    const missingFile = await run([
+      "workflow",
+      "validate",
+      project.valid,
+      "--input-json",
+      "@/tmp/definitely-absent-workflow-input.json",
+    ]);
+    expect(missingFile.code).toBe(2);
+    expect(missingFile.stderr).toContain("Cannot read workflow input file");
+
+    const badJson = await run(["workflow", "validate", project.valid, "--input-json", "{oops"]);
+    expect(badJson.code).toBe(2);
+    expect(badJson.stderr).toContain("--input-json is not valid JSON");
+
+    // A broken include ref is an invalid workflow, not a caller mistake.
+    const includePath = path.join(project.cwd, "broken-include.workflow.ts");
+    await fs.promises.writeFile(
+      includePath,
+      `import { compute, defineWorkflow, includeWorkflow } from ${INDEX};
+export default defineWorkflow({
+  name: "broken-include",
+  startAt: "seed",
+  nodes: { seed: compute({ run: () => 1 }) },
+  includes: { child: includeWorkflow({ workflow: "./absent.workflow.ts" }) },
+  edges: [{ from: "seed", to: "child" }],
+});
+`,
+    );
+    const brokenInclude = await run(["workflow", "validate", includePath]);
+    expect(brokenInclude.code).toBe(1);
+    expect(brokenInclude.stdout).toContain("workflowIncludeUnresolvable");
+  });
+});
+
 /**
  * A server from another package version answers every request with its own version, so
  * no client request reaches it. These tests use a stub server that reports a different

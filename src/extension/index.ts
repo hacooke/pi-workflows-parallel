@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { builtinWorkflowCatalog } from "../builtins/catalog.js";
 import { BUILTIN_WORKFLOW_METADATA } from "../builtins/metadata.js";
 import { verifyTelegramTokenFile, writeDecisionChannelProfile } from "../channels/config.js";
 import { WorkflowClient } from "../client/client.js";
@@ -18,6 +19,7 @@ import { errorMessage } from "../workflows/errors.js";
 import { discoverWorkflows } from "../workflows/loader.js";
 import { createRunId } from "../workflows/store.js";
 import type { AgentStepContract, HumanDecisionResponse } from "../workflows/types.js";
+import { renderWorkflowValidationReport, validateWorkflowRef } from "../workflows/validate.js";
 import {
   HerdrWorkflowViewer,
   PIW_SHORTCUT,
@@ -550,7 +552,8 @@ export default function piWorkflows(pi: ExtensionAPI): void {
     name: "workflow",
     label: "Workflow",
     description: [
-      "List, start, restart, inspect, change settings, queue or remove follow-ups, pause, resume, cancel, answer ordinary checkpoints, update, or complete workflow runs.",
+      "List, validate, start, restart, inspect, change settings, queue or remove follow-ups, pause, resume, cancel, answer ordinary checkpoints, update, or complete workflow runs.",
+      "Validation loads and compiles a workflow without creating a run or a model turn; it reports every authoring fault as a structured diagnostic.",
       "A pending step starts a new model turn after your current turn ends. After you start a run, end your turn so the step can be delivered. Do not sleep, poll, or wait for a step inside your turn.",
       "Protected human decisions cannot be answered with this model-facing tool.",
       "When the user asks to continue or resume the active workflow, call workflow resume immediately.",
@@ -562,6 +565,19 @@ export default function piWorkflows(pi: ExtensionAPI): void {
       return await runToolInOrder(async () => {
         const toolCallId = durableToolCallKey(rawToolCallId);
         const params = parseWorkflowToolInput(rawParams);
+        if (params.action === "validate") {
+          // Load and compile only: no run, no session reservation, and no write.
+          const validation = await validateWorkflowRef(params.workflow, {
+            cwd: ctx.cwd,
+            catalog: builtinWorkflowCatalog,
+            ...(params.input === undefined ? {} : { input: params.input }),
+          });
+          const report = renderWorkflowValidationReport(validation);
+          // An invalid workflow is a tool error, so a caller can correct it
+          // instead of learning about it from a broken first step.
+          if (!validation.ok) throw new Error(report);
+          return toolResult(report, { ...validation });
+        }
         if (params.action === "update" || params.action === "submit") {
           let response: ClientResponse;
           try {
@@ -1539,6 +1555,8 @@ function toolInputToCommand(params: ReturnType<typeof parseWorkflowToolInput>): 
         requestId: params.requestId,
         input: params.input,
       };
+    case "validate":
+      throw new Error("Workflow validation does not target a run");
     case "update":
     case "submit":
       throw new Error("Step operations require a pending interaction");

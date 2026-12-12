@@ -198,10 +198,26 @@ trace, pause state, and cancellation state. See
 Use [`controlLoop()`](docs/CONTROL_LOOPS.md) when one controller must choose
 among several bounded branches that return to the same observation point.
 
+## Validate before a run
+
+A workflow can be checked without creating a run:
+
+```bash
+pi-workflows workflow validate ./mine.workflow.ts
+pi-workflows workflow validate monitor --input-json '{"task":"check"}' --json
+```
+
+The command loads and compiles the file, checks the graph, and validates the
+supplied input against the workflow's own parser. It opens no durable state,
+starts no run, and takes no model turn. The `workflow` tool has the same
+`validate` action, and reports an invalid workflow as a tool error. Exit codes
+are `0` for a clean result, `1` for an invalid workflow, and `2` for a caller
+mistake such as an unknown ref or an unreadable input file.
+
 ## Agent-managed workflows
 
-The model can use the `workflow` tool to list, start, inspect, pause, resume,
-cancel, and answer ordinary checkpoints. It cannot answer a protected human
+The model can use the `workflow` tool to validate, list, start, inspect, pause,
+resume, cancel, and answer ordinary checkpoints. It cannot answer a protected human
 decision. A person must answer that request through `/workflow answer` in the
 origin Pi session. The model uses `update` for durable progress from the current
 attempt and `submit` for structured step output. Assistant-message steps require

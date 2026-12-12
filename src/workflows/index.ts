@@ -139,6 +139,23 @@ export {
 } from "./settings.js";
 export { resolveNext, resolveNextForOutcome, validateWorkflowDefinition } from "./graph.js";
 export {
+  WORKFLOW_DIAGNOSTIC_CODES,
+  WorkflowAuthoringError,
+  isWorkflowAuthoringError,
+  type WorkflowAuthoringProblem,
+  type WorkflowDiagnosticCode,
+} from "./authoring-error.js";
+export {
+  WORKFLOW_VALIDATION_SCHEMA,
+  renderWorkflowValidationReport,
+  validateWorkflowRef,
+  type WorkflowDiagnostic,
+  type WorkflowDiagnosticSeverity,
+  type WorkflowValidationInputState,
+  type WorkflowValidationOptions,
+  type WorkflowValidationResult,
+} from "./validate.js";
+export {
   discoverWorkflows,
   loadWorkflowFile,
   resolveWorkflowRef,

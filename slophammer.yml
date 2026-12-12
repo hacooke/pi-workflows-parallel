@@ -70,11 +70,13 @@ typescript:
     - from: src/herdr
       allow: []
     # The viewer only reads run bundles and dispatches server commands; it
-    # must never import the extension.
+    # must never import the extension. It reads the built-in catalog so
+    # `workflow validate` checks the same discovery set the server would start.
     - from: src/viewer
       allow:
         - src/state
         - src/workflows
+        - src/builtins
         - src/resource-managers
         - src/render
         - src/client

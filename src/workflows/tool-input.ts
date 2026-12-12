@@ -10,7 +10,7 @@ const workflowSchema = Type.String({
 });
 const inputSchema = Type.Unknown({
   description:
-    "For start: the structured workflow input as a JSON object, not a quoted or JSON-encoded string; required fields come from the workflow's skill or input contract. For answer: the exact checkpoint response value, or plain answer text",
+    "For start: the structured workflow input as a JSON object, not a quoted or JSON-encoded string; required fields come from the workflow's skill or input contract. For validate: optional structured input checked against the workflow's declared input parser. For answer: the exact checkpoint response value, or plain answer text",
 });
 const runIdSchema = Type.String({
   description:
@@ -40,6 +40,14 @@ export const WorkflowActionSchemas = {
   start: Type.Object(
     {
       action: Type.Literal("start"),
+      workflow: workflowSchema,
+      input: Type.Optional(inputSchema),
+    },
+    noExtraProperties,
+  ),
+  validate: Type.Object(
+    {
+      action: Type.Literal("validate"),
       workflow: workflowSchema,
       input: Type.Optional(inputSchema),
     },
@@ -145,6 +153,7 @@ type ToolInputParser<Output> = (value: unknown) => Output;
 const workflowInputParsers = {
   list: (value) => parseToolInput(WorkflowActionSchemas.list, value, "workflow"),
   start: (value) => parseToolInput(WorkflowActionSchemas.start, value, "workflow"),
+  validate: (value) => parseToolInput(WorkflowActionSchemas.validate, value, "workflow"),
   restart: (value) => parseToolInput(WorkflowActionSchemas.restart, value, "workflow"),
   "change-settings": (value) =>
     parseToolInput(WorkflowActionSchemas["change-settings"], value, "workflow"),
@@ -232,6 +241,7 @@ function providerObjectSchema(variants: readonly TObject[]): TObject {
  */
 const structuredFieldsByAction: Readonly<Record<string, readonly string[]>> = {
   start: ["input"],
+  validate: ["input"],
   answer: ["input"],
   submit: ["output"],
   update: ["update"],

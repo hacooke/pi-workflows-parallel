@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { builtinWorkflowCatalog } from "../builtins/catalog.js";
 import { WorkflowClient, WorkflowClientVersionError } from "../client/client.js";
 import { materializeRunView } from "../client/materialize.js";
 import { syncHerdrPlugin } from "../herdr/setup.js";
@@ -19,7 +20,8 @@ import {
   type CoAgentInboxPurgeOutcome,
   type CoAgentRetryOutput,
 } from "../state/co-agent.js";
-import type { JsonValue } from "../state/json.js";
+import { parseJson, type JsonValue } from "../state/json.js";
+import { renderWorkflowValidationReport, validateWorkflowRef } from "../workflows/validate.js";
 import { verifyInactiveBackup } from "./backup.js";
 import {
   coAgentAdoptReceiptJson,
@@ -49,6 +51,7 @@ const USAGE = `pi-workflows — workflow runs and managed resources
 Usage:
   pi-workflows view [runId] [--once]
   pi-workflows runs
+  pi-workflows workflow validate <path-or-ref> [--input-json <json|@file>] [--json]
   pi-workflows resource-managers
   pi-workflows resource-manager <resource-manager> <key>
   pi-workflows co-agent list [runId] [--open] [--json]
@@ -72,6 +75,9 @@ Active state is available only through the package-owned workflow server.
 
 export type CliArgs = {
   command: string;
+  workflowAction?: "validate";
+  workflowRef?: string;
+  inputJson?: string;
   runId?: string;
   resourceManagerName?: string;
   resourceKey?: string;
@@ -107,6 +113,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
       "server",
       "herdr",
       "co-agent",
+      "workflow",
       "help",
     ].includes(command)
   ) {
@@ -123,6 +130,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let reason: string | undefined;
   let backendId: string | undefined;
   let confirmed = false;
+  let inputJson: string | undefined;
   const positionals: string[] = [];
   const piArgs: string[] = [];
 
@@ -137,6 +145,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     else if (arg === "--reason") reason = requiredValue(args, "--reason");
     else if (arg === "--backend") backendId = requiredValue(args, "--backend");
     else if (arg === "--yes" || arg === "-y") confirmed = true;
+    else if (arg === "--input-json") inputJson = requiredValue(args, "--input-json");
     else if (arg === "--once") once = true;
     else if (arg === "--json") json = true;
     else if (arg === "--help" || arg === "-h") return { command: "help", once, json };
@@ -151,8 +160,28 @@ export function parseCliArgs(argv: string[]): CliArgs {
   if (command !== "co-agent" && (backendId !== undefined || confirmed)) {
     throw new Error("--backend and --yes are available only for co-agent adopt and retry");
   }
-  if (command !== "herdr" && command !== "co-agent" && json) {
-    throw new Error("--json is available only for herdr sync and co-agent");
+  if (command !== "workflow" && inputJson !== undefined) {
+    throw new Error("--input-json is available only for workflow validate");
+  }
+  if (command !== "herdr" && command !== "co-agent" && command !== "workflow" && json) {
+    throw new Error("--json is available only for herdr sync, co-agent, and workflow validate");
+  }
+  if (command === "workflow") {
+    if (positionals[0] !== "validate") {
+      throw new Error("workflow requires the validate action");
+    }
+    const ref = positionals[1];
+    if (ref === undefined || positionals.length !== 2) {
+      throw new Error("workflow validate requires one path or workflow ref");
+    }
+    return {
+      command,
+      workflowAction: "validate",
+      workflowRef: ref,
+      ...(inputJson === undefined ? {} : { inputJson }),
+      once,
+      json,
+    };
   }
   if (command === "server") {
     if (project !== undefined) throw new Error("The global server does not accept --project");
@@ -330,6 +359,18 @@ function parseCoAgentArgs(
   };
 }
 
+/**
+ * A command-line misuse: bad arguments, an unreadable input file, or an
+ * unparsable `--input-json`. The shell contract separates this from a workflow
+ * that was read and found invalid.
+ */
+class CliUsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CliUsageError";
+  }
+}
+
 export async function main(argv = process.argv.slice(2)): Promise<number> {
   let args: CliArgs;
   try {
@@ -344,6 +385,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   }
 
   try {
+    if (args.command === "workflow") {
+      return await runWorkflowValidateCommand(args);
+    }
     if (args.command === "server") {
       return await runServer(args.serverAction as "start" | "status" | "stop" | "run", args.piArgs);
     }
@@ -428,7 +472,68 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return 2;
   } catch (error) {
     process.stderr.write(`${errorMessage(error)}\n`);
-    return 1;
+    return error instanceof CliUsageError ? 2 : 1;
+  }
+}
+
+/**
+ * `workflow validate` loads and compiles a workflow in this process. It never
+ * contacts the workflow server, opens durable state, or creates a run, so it
+ * works before any run exists and changes nothing when it reports a fault.
+ */
+export async function runWorkflowValidateCommand(args: CliArgs): Promise<number> {
+  const ref = args.workflowRef;
+  if (ref === undefined) {
+    throw new CliUsageError("workflow validate requires a path or workflow ref");
+  }
+  const inputText = args.inputJson;
+  const result = await validateWorkflowRef(ref, {
+    cwd: process.cwd(),
+    // The CLI validates the same discovery set the server would start.
+    catalog: builtinWorkflowCatalog,
+    ...(inputText === undefined ? {} : { input: readWorkflowInputArgument(inputText) }),
+  });
+  process.stdout.write(
+    args.json ? `${JSON.stringify(result)}\n` : `${renderWorkflowValidationReport(result)}\n`,
+  );
+  if (result.ok) return 0;
+  // An unknown ref or unreadable file is a usage error, not a workflow that was
+  // read and found invalid.
+  return result.diagnostics.some((diagnostic) => diagnostic.code === "workflowRefUnknown") ? 2 : 1;
+}
+
+/**
+ * The workflow input is either inline JSON or `@file`. The two forms stay
+ * explicit, because guessing between a path and a JSON literal turns a typo
+ * into a confusing workflow input error instead of a usage error.
+ */
+function readWorkflowInputArgument(value: string): unknown {
+  const text = value.trim();
+  if (text.startsWith("@")) {
+    const filePath = path.resolve(text.slice(1));
+    let content: string;
+    try {
+      content = readFileSync(filePath, "utf8");
+    } catch (error) {
+      throw new CliUsageError(
+        `Cannot read workflow input file ${filePath}: ${errorMessage(error)}`,
+      );
+    }
+    try {
+      return parseJson(content);
+    } catch (error) {
+      throw new CliUsageError(
+        `Workflow input file ${filePath} is not valid JSON: ${errorMessage(error)}`,
+      );
+    }
+  }
+  if (text.length === 0) {
+    throw new CliUsageError("--input-json requires a JSON value or @file");
+  }
+  try {
+    return parseJson(text);
+  } catch (error) {
+    throw new CliUsageError(`--input-json is not valid JSON: ${errorMessage(error)}`);
   }
 }
 

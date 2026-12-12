@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { authoringError } from "./authoring-error.js";
 import type {
   ActionNodeDefinition,
   CheckpointNodeDefinition,
@@ -114,7 +115,9 @@ export function compileWorkflowDefinition<TWorkflow extends WorkflowDefinition<a
     const cycleAt = activeDefinitions.indexOf(current);
     if (cycleAt >= 0) {
       const chain = [...activeDefinitions.slice(cycleAt).map((item) => item.name), current.name];
-      throw new Error(`Workflow include cycle: ${chain.join(" -> ")}`);
+      throw authoringError(`Workflow include cycle: ${chain.join(" -> ")}`, {
+        code: "workflowIncludeCycle",
+      });
     }
     activeDefinitions.push(current);
     validateAuthoredWorkflow(current, scopePath !== "");
@@ -156,19 +159,33 @@ export function compileWorkflowDefinition<TWorkflow extends WorkflowDefinition<a
     ][]) {
       const child = typeof include.workflow === "string" ? include.contract : include.workflow;
       if (child === undefined) {
-        throw new Error(
+        throw authoringError(
           `Workflow include ${qualify(scopePath, name)} is unresolved: ${include.workflow}`,
+          {
+            code: "workflowIncludeUnresolvable",
+            nodeId: qualify(scopePath, name),
+            field: "includes",
+          },
         );
       }
       if (include.settings !== undefined && child.settings === undefined) {
-        throw new Error(
+        throw authoringError(
           `Workflow include ${qualify(scopePath, name)} maps settings but child ${child.name} declares none`,
+          {
+            code: "workflowIncludeContractMismatch",
+            nodeId: qualify(scopePath, name),
+            field: "settings",
+          },
         );
       }
       const mountPath = qualify(scopePath, name);
       const childExits = child.exits ?? {};
       if (Object.keys(childExits).length === 0) {
-        throw new Error(`Included workflow ${child.name} must declare at least one exit`);
+        throw authoringError(`Included workflow ${child.name} must declare at least one exit`, {
+          code: "workflowWithoutExits",
+          nodeId: qualify(scopePath, name),
+          field: "exits",
+        });
       }
       const entryNode = mountPath;
       entries[entryNode] = {
@@ -298,14 +315,21 @@ function validateAuthoredWorkflow(
   included = false,
 ): void {
   if (!Object.hasOwn(workflow.nodes, workflow.startAt)) {
-    throw new Error(`Workflow start node is missing: ${workflow.startAt}`);
+    throw authoringError(`Workflow start node is missing: ${workflow.startAt}`, {
+      code: "missingStartNode",
+      field: "startAt",
+    });
   }
   const includes = workflow.includes ?? {};
   const exits = workflow.exits ?? {};
   const outgoing = new Set<string>();
   for (const edge of workflow.edges) {
     if (outgoing.has(edge.from)) {
-      throw new Error(`Workflow node must not declare multiple outgoing edges: ${edge.from}`);
+      throw authoringError(`Workflow node must not declare multiple outgoing edges: ${edge.from}`, {
+        code: "multipleOutgoingEdges",
+        nodeId: edge.from,
+        field: "edges",
+      });
     }
     outgoing.add(edge.from);
     assertAuthoredFrom(workflow, edge.from);
@@ -315,13 +339,24 @@ function validateAuthoredWorkflow(
   const exitNodes = new Set<string>();
   for (const [exitName, exit] of Object.entries(exits) as [string, WorkflowExitDefinition][]) {
     if (!Object.hasOwn(workflow.nodes, exit.from)) {
-      throw new Error(`Workflow exit ${exitName} references unknown node: ${exit.from}`);
+      throw authoringError(`Workflow exit ${exitName} references unknown node: ${exit.from}`, {
+        code: "unknownNodeReference",
+        nodeId: exit.from,
+        field: `exits.${exitName}.from`,
+      });
     }
     if (outgoing.has(exit.from)) {
-      throw new Error(`Workflow exit ${exitName} must reference a terminal node: ${exit.from}`);
+      throw authoringError(
+        `Workflow exit ${exitName} must reference a terminal node: ${exit.from}`,
+        { code: "invalidExit", nodeId: exit.from, field: `exits.${exitName}.from` },
+      );
     }
     if (exitNodes.has(exit.from)) {
-      throw new Error(`Workflow terminal node has more than one exit: ${exit.from}`);
+      throw authoringError(`Workflow terminal node has more than one exit: ${exit.from}`, {
+        code: "invalidExit",
+        nodeId: exit.from,
+        field: "exits",
+      });
     }
     exitNodes.add(exit.from);
   }
@@ -330,8 +365,9 @@ function validateAuthoredWorkflow(
       (nodeId) => !outgoing.has(nodeId) && !exitNodes.has(nodeId),
     );
     if (undeclared.length > 0) {
-      throw new Error(
+      throw authoringError(
         `Included workflow ${workflow.name} has terminal nodes without named exits: ${undeclared.join(", ")}`,
+        { code: "missingTerminalExit", nodes: undeclared, field: "exits" },
       );
     }
   }
@@ -358,7 +394,10 @@ function validateAuthoredWorkflow(
     (id) => !reachable.has(id),
   );
   if (unreachable.length > 0) {
-    throw new Error(`Workflow has unreachable nodes: ${unreachable.join(", ")}`);
+    throw authoringError(`Workflow has unreachable nodes: ${unreachable.join(", ")}`, {
+      code: "unreachableNode",
+      nodes: unreachable,
+    });
   }
 }
 
@@ -369,12 +408,20 @@ function assertAuthoredFrom(workflow: WorkflowDefinition<any, any, any>, from: s
   const child =
     include && typeof include.workflow !== "string" ? include.workflow : include?.contract;
   if (parsed && child?.exits && Object.hasOwn(child.exits, parsed.exit)) return;
-  throw new Error(`Workflow edge references unknown from-node or include exit: ${from}`);
+  throw authoringError(`Workflow edge references unknown from-node or include exit: ${from}`, {
+    code: "unknownNodeReference",
+    nodeId: from,
+    field: "edges",
+  });
 }
 
 function assertAuthoredTo(workflow: WorkflowDefinition<any, any, any>, to: string): void {
   if (Object.hasOwn(workflow.nodes, to) || Object.hasOwn(workflow.includes ?? {}, to)) return;
-  throw new Error(`Workflow edge references unknown to-node: ${to}`);
+  throw authoringError(`Workflow edge references unknown to-node: ${to}`, {
+    code: "unknownNodeReference",
+    nodeId: to,
+    field: "edges",
+  });
 }
 
 function resolveAuthoredFrom(
@@ -385,12 +432,24 @@ function resolveAuthoredFrom(
 ): string {
   if (Object.hasOwn(workflow.nodes, from)) return qualify(scopePath, from);
   const parsed = parseExitReference(from);
-  if (!parsed) throw new Error(`Invalid include exit reference: ${from}`);
+  if (!parsed) {
+    throw authoringError(`Invalid include exit reference: ${from}`, {
+      code: "unknownNodeReference",
+      nodeId: from,
+      field: "edges",
+    });
+  }
   const mountPath = qualify(scopePath, parsed.mount);
   const match = Object.values(exitMetadata).find(
     (exit) => exit.mountPath === mountPath && exit.exitName === parsed.exit,
   );
-  if (!match) throw new Error(`Unknown include exit reference: ${from}`);
+  if (!match) {
+    throw authoringError(`Unknown include exit reference: ${from}`, {
+      code: "unknownNodeReference",
+      nodeId: from,
+      field: "edges",
+    });
+  }
   return match.nodeId;
 }
 
@@ -402,7 +461,11 @@ function resolveAuthoredTo(
   if (Object.hasOwn(workflow.nodes, target) || Object.hasOwn(workflow.includes ?? {}, target)) {
     return qualify(scopePath, target);
   }
-  throw new Error(`Unknown workflow target: ${target}`);
+  throw authoringError(`Unknown workflow target: ${target}`, {
+    code: "unknownNodeReference",
+    nodeId: target,
+    field: "edges",
+  });
 }
 
 function parseExitReference(value: string): { mount: string; exit: string } | undefined {
@@ -437,7 +500,13 @@ function sourceFromDefinition(
   try {
     filePath = fileURLToPath(workflow.source);
   } catch {
-    throw new Error(`Workflow ${workflow.name} source must be a file URL: ${workflow.source}`);
+    throw authoringError(
+      `Workflow ${workflow.name} source must be a file URL: ${workflow.source}`,
+      {
+        code: "workflowLoadFailed",
+        field: "source",
+      },
+    );
   }
   const hash = createHash("sha256").update(readFileSync(filePath)).digest("hex");
   return { kind: "file", path: filePath, hash };
@@ -645,7 +714,10 @@ function cloneCoAgentBackendOptions(options: Record<string, unknown>): Record<st
   try {
     return structuredClone(options);
   } catch {
-    throw new Error("Cannot compose co-agent backendOptions: values must be plain JSON data");
+    throw authoringError("Cannot compose co-agent backendOptions: values must be plain JSON data", {
+      code: "invalidNodeField",
+      field: "backendOptions",
+    });
   }
 }
 
