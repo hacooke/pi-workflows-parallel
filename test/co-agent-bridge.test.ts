@@ -704,6 +704,15 @@ describe("workflow_status report schema enforcement", () => {
     expect(undeclared.description).not.toContain("pass structured results");
     expect(undeclared.description).toContain("declares no report data contract");
     expect(undeclared.dataDescription).toContain("Not accepted");
+
+    // A present but unreadable contract is not an absent one: the tool must say
+    // the schema needs fixing instead of claiming no contract was declared.
+    const unreadable = workflowStatusToolText({ [CO_AGENT_REPORT_SCHEMA_ENV]: "{not json" });
+    expect(unreadable.description).not.toContain("pass structured results");
+    expect(unreadable.description).not.toContain("declares no report data contract");
+    expect(unreadable.description).toContain("could not be read");
+    expect(unreadable.description).toContain("is not valid JSON");
+    expect(unreadable.dataDescription).toContain("could not be read");
   });
 
   it("registers the description that matches this process's report contract", async () => {

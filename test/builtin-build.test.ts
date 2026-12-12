@@ -162,7 +162,13 @@ function blockedReport(overrides: Partial<BuildBlocked> = {}): BuildBlocked {
     baseBranch: "main",
     scope: "Only the parser and its test",
     authority: parseBuildAuthority(undefined),
-    repairs: { limit: 2, verificationFailures: 3, reviewFailures: 0, humanChangeRounds: 0 },
+    repairs: {
+      limit: 2,
+      planReplans: 0,
+      verificationFailures: 3,
+      reviewFailures: 0,
+      humanChangeRounds: 0,
+    },
     blocker: "build repair limit is 2; 3 failed verification report(s) exhausted it.",
     rounds: { plan: 1, implement: 3, verify: 3, review: 0 },
     ...overrides,
@@ -517,7 +523,10 @@ describe("build worker report contracts", () => {
 
     expect(parseBuildBlocked(blockedReport())).toEqual(blockedReport());
     expect(() => parseBuildBlocked({ ...blockedReport(), reason: "review-stopped" })).toThrow(
-      /verification-blocked or review-blocked/u,
+      /plan-blocked, verification-blocked, review-blocked/u,
+    );
+    expect(parseBuildBlocked({ ...blockedReport(), reason: "plan-blocked" }).reason).toBe(
+      "plan-blocked",
     );
     expect(() => parseBuildBlocked({ ...blockedReport(), blocker: "  " })).toThrow(
       /blocker must be a non-empty string/u,
@@ -689,7 +698,13 @@ describe("build routing and worker prompts", () => {
     expect(blocked).toMatchObject({
       status: "blocked",
       reason: "verification-blocked",
-      repairs: { limit: 2, verificationFailures: 3, reviewFailures: 0, humanChangeRounds: 0 },
+      repairs: {
+        limit: 2,
+        planReplans: 0,
+        verificationFailures: 3,
+        reviewFailures: 0,
+        humanChangeRounds: 0,
+      },
     });
     expect(blocked.blocker).toContain("repair limit is 2");
     expect(blocked.blocker).toContain("one failing test");
@@ -701,6 +716,58 @@ describe("build routing and worker prompts", () => {
       ...blockedReport({ reason: "review-blocked" }),
     });
     expect(reviewBlocked.reason).toBe("review-blocked");
+  });
+
+  it("bounds person-requested replans instead of running to the step limit", () => {
+    function replanSteps(count: number): WorkflowStepRecord[] {
+      return Array.from({ length: count }, (_unused, index) =>
+        step("approvePlan", { choice: "replan", input: { instructions: `Change ${index + 1}` } }),
+      );
+    }
+
+    const withinBound = context({
+      input,
+      state: { steps: replanSteps(2) } as WorkflowRunState,
+    });
+    expect(routeNode("routeReplan").run(withinBound)).toEqual({ route: "plan" });
+
+    const overBound = context({
+      input,
+      state: { steps: replanSteps(3) } as WorkflowRunState,
+    });
+    expect(routeNode("routeReplan").run(overBound)).toEqual({ route: "blocked" });
+
+    const boundedPlan = parseBuildBlocked(
+      routeNode("blocked").run({
+        ...context({
+          input,
+          outputs: { plan: report(plan) },
+          state: {
+            steps: [
+              step("plan", report(plan)),
+              ...replanSteps(3),
+              step("routeReplan", { route: "blocked" }),
+            ],
+          } as WorkflowRunState,
+        }),
+      }) as BuildBlocked,
+    );
+    expect(boundedPlan).toMatchObject({
+      status: "blocked",
+      reason: "plan-blocked",
+      repairs: {
+        limit: 2,
+        planReplans: 3,
+        verificationFailures: 0,
+        reviewFailures: 0,
+        humanChangeRounds: 0,
+      },
+      rounds: { plan: 1, implement: 0, verify: 0, review: 0 },
+    });
+    expect(boundedPlan.blocker).toContain("repair limit is 2");
+    expect(boundedPlan.blocker).toContain("3 person-requested replan round(s)");
+    expect(boundedPlan.blocker).toContain("Replan request 3: Change 3");
+    expect(boundedPlan.plan).toEqual(plan);
   });
 
   it("tells every worker its directory, scope, authority, and no-publication rule", async () => {
@@ -860,6 +927,7 @@ describe("build human gates with a scripted co-agent transport", () => {
         "plan",
         "routePlan",
         "approvePlan",
+        "routeReplan",
         "plan",
         "routePlan",
       ]);
@@ -1043,6 +1111,7 @@ describe("build human gates with a scripted co-agent transport", () => {
       expect(output.reason).toBe("verification-blocked");
       expect(output.repairs).toEqual({
         limit: 0,
+        planReplans: 0,
         verificationFailures: 1,
         reviewFailures: 0,
         humanChangeRounds: 0,
@@ -1104,6 +1173,81 @@ describe("build human gates with a scripted co-agent transport", () => {
       expect(output.reason).toBe("review-blocked");
       expect(output.repairs).toMatchObject({ limit: 1, humanChangeRounds: 2 });
       expect(harness.calls.spawns).toHaveLength(7);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("completes a bounded replan loop with a plan-blocked report", async () => {
+    const workspace = await makeGitRepo("build-replan-bound");
+    const harness = await createScenarioClient({
+      workspace,
+      actions: [
+        { report: { state: "completed", message: "planned", data: plan } },
+        {
+          report: {
+            state: "completed",
+            message: "replanned",
+            data: { ...plan, steps: [...plan.steps, "Add a rollback step"] },
+          },
+        },
+      ],
+    });
+    const store = new WorkflowRunStore(await makeStateDatabasePath("build-replan-bound"));
+    const runId = "build-replan-bound-run";
+    try {
+      const first = await engine(store, harness.client).run(
+        buildWorkflow,
+        {
+          task: "Reject the empty value",
+          projectCwd: workspace,
+          baseBranch: "main",
+          scope: "Only the parser",
+          maxRepairRounds: 1,
+        },
+        { runId },
+      );
+      expect(first.state.currentNode).toBe("approvePlan");
+      await decide(store, first.state, {
+        choice: "replan",
+        input: { instructions: "Add a rollback step." },
+      });
+      const second = await engine(store, harness.client).resumeRun(buildWorkflow, runId);
+      expect(second.state.currentNode).toBe("approvePlan");
+      expect(second.state.steps.map((item) => item.nodeId)).toEqual([
+        "plan",
+        "routePlan",
+        "approvePlan",
+        "routeReplan",
+        "plan",
+        "routePlan",
+      ]);
+
+      await decide(store, second.state, {
+        choice: "replan",
+        input: { instructions: "Add a second rollback step." },
+      });
+      const third = await engine(store, harness.client).resumeRun(buildWorkflow, runId);
+      // The second replan exceeds the bound, so the run completes through its
+      // declared `blocked` exit instead of spending the step budget.
+      expect(third.state.status).toBe("completed");
+      expect(third.state.error).toBeUndefined();
+      const output = parseBuildBlocked(third.state.finalOutput);
+      expect(output.status).toBe("blocked");
+      expect(output.reason).toBe("plan-blocked");
+      expect(output.repairs).toEqual({
+        limit: 1,
+        planReplans: 2,
+        verificationFailures: 0,
+        reviewFailures: 0,
+        humanChangeRounds: 0,
+      });
+      expect(output.blocker).toContain("2 person-requested replan round(s)");
+      expect(output.blocker).toContain("Add a second rollback step.");
+      expect(output.plan?.steps).toContain("Add a rollback step");
+      expect(output.implementation).toBeUndefined();
+      expect(harness.calls.spawns).toHaveLength(2);
+      expect(git(workspace, ["log", "--oneline"])).not.toContain("Pi-Build-Run");
     } finally {
       store.close();
     }

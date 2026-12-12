@@ -149,9 +149,15 @@ export function workflowStatusToolText(
     lines.push(
       "Terminal states need a non-empty message. This step declares a message-only report, so any `data` field is rejected.",
     );
-  } else {
+  } else if (read.ok) {
     lines.push(
       "Terminal states need a non-empty message. This step declares no report data contract, so any `data` field is rejected.",
+    );
+  } else {
+    // A present but unreadable contract is not the same as no contract: nothing
+    // this tool sends is accepted until the node's schema is fixed.
+    lines.push(
+      `No report is accepted: this step's report contract could not be read (${read.error}), so the node's schema needs fixing before any report can be sent.`,
     );
   }
   lines.push(
@@ -162,7 +168,9 @@ export function workflowStatusToolText(
     dataDescription:
       read.ok && read.mode === "typed"
         ? `Structured result for the node validator (plain JSON, max ${CO_AGENT_REPORT_DATA_MAX_BYTES} bytes)`
-        : "Not accepted: this step declares no typed report data contract",
+        : read.ok
+          ? "Not accepted: this step declares no typed report data contract"
+          : "Not accepted: this step's report schema could not be read",
   };
 }
 

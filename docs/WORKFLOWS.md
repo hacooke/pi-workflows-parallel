@@ -1057,7 +1057,10 @@ and `baseBranch` must already resolve to a commit in it; both are checked at
 start, so a typo cannot silently weaken the review. The workflow never creates a
 worktree or branch, so a caller that wants isolation passes a worktree that
 already exists. `requirePlanApproval` defaults to `true`.
-`maxRepairRounds` is an integer from 0 through 5 and defaults to 2.
+`maxRepairRounds` is an integer from 0 through 5 and defaults to 2. It is one
+declared budget, shared by the plan gate's replan rounds and by each of the
+verification and review loops, so a gate that keeps asking for more work
+completes with a report instead of the step budget.
 `nodeTimeoutMinutes` is an integer from 1 through 480 and defaults to 30.
 Unknown input fields are rejected.
 
@@ -1073,8 +1076,11 @@ The graph:
    returns validated `summary`, `steps`, `files`, `tests`, and `risks` data.
 2. When `requirePlanApproval` is true, `approvePlan` parks on a protected human
    decision with `continue`, `replan` plus exact instructions, and `stop`.
-   `replan` returns to the planner; `stop` completes with a `plan-stopped`
-   report. The model-facing workflow tool cannot answer this gate.
+   `replan` returns to the planner within `maxRepairRounds` person-requested
+   replans and records the instructions it carried; a replan beyond that bound
+   completes with a `plan-blocked` report. `stop` completes with a
+   `plan-stopped` report. The model-facing workflow tool cannot answer this
+   gate.
 3. `baseline` records `HEAD` and the current branch before any worker runs, so a
    worker that commits or switches branches is visible instead of silently kept.
    `implement` then edits only inside `projectCwd` with the normal edit tools. Its
@@ -1123,10 +1129,13 @@ uses the same schema with `status: "stopped"`, `reason: "plan-stopped"` or
 `"review-stopped"`, the gate decision, the round counts, and whatever plan,
 implementation, verification, and review evidence already existed. Exhausting
 the repair bound completes through the `blocked` exit with `status: "blocked"`,
-`reason: "verification-blocked"` or `"review-blocked"`, a `repairs` object naming
-the declared `limit` and the real `verificationFailures`, `reviewFailures`, and
-`humanChangeRounds`, a `blocker` sentence, the same evidence, and uncommitted
-working-tree work.
+`reason: "plan-blocked"`, `"verification-blocked"`, or `"review-blocked"`, a
+`repairs` object naming the declared `limit` and the real `planReplans`,
+`verificationFailures`, `reviewFailures`, and `humanChangeRounds`, a `blocker`
+sentence that quotes the replan instructions, failing commands, or error findings
+that exhausted the bound, the same evidence, and uncommitted working-tree work.
+`plan-blocked` carries the plan it stopped at and no implementation, because no
+implementation starts from an unapproved plan.
 
 The workflow declares exactly one exit per terminal node — `accepted`,
 `stopped`, and `blocked` — so it can be included as a sub-workflow.

@@ -180,6 +180,13 @@ export function parseCliArgs(argv: string[]): CliArgs {
         `workflow validate resolves refs from the working directory and does not accept ${unsupported.join(", ")}`,
       );
     }
+    // `--once` belongs to the viewer: validate prints one report and exits, so
+    // a single-shot flag has nothing to change and must not be accepted.
+    if (once) {
+      throw new Error(
+        "workflow validate does not accept --once; it always prints one report and exits",
+      );
+    }
     if (positionals[0] !== "validate") {
       throw new Error("workflow requires the validate action");
     }

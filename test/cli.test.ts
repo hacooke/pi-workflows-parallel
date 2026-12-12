@@ -199,6 +199,18 @@ export default defineWorkflow({
     expect(() => parseCliArgs(["workflow", "validate", "monitor", "--dry-run"])).toThrow(
       /does not accept --dry-run/,
     );
+    // `--once` is a viewer flag. Validate already prints one report and exits,
+    // so accepting it would silently ignore an argument the caller passed.
+    expect(() => parseCliArgs(["workflow", "validate", "monitor", "--once"])).toThrow(
+      /workflow validate does not accept --once/,
+    );
+  });
+
+  it("rejects --once with exit 2 instead of ignoring it", async () => {
+    const rejected = await run(["workflow", "validate", "monitor", "--once"]);
+    expect(rejected.code).toBe(2);
+    expect(rejected.stdout).toBe("");
+    expect(rejected.stderr).toContain("workflow validate does not accept --once");
   });
 
   it("prints the complete human report and exits 0 for a valid workflow", async () => {

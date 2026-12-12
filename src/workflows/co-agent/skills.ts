@@ -66,8 +66,9 @@ export function coAgentSkillShapeIssues(skills: unknown): string[] {
  * never depends on the worker's own relative-path resolution.
  *
  * The thrown message is what a worker-facing failure shows, so it names the
- * node, the authored entry, the resolved path, and the one rule it broke.
- * Static callers wrap it into an {@link authoringError} with the node and field.
+ * node, the authored entry, the resolved path, and the one rule it broke. The
+ * error is already an {@link authoringError} carrying the node and the `skills`
+ * field, so a caller reports it as it is instead of re-wrapping it.
  */
 export function resolveCoAgentSkills(
   node: Pick<CoAgentNodeDefinition, "skills">,
@@ -108,23 +109,15 @@ export function resolveCoAgentSkills(
  * directory, and it applies the same check before the launch intent is
  * recorded.
  *
- * The runtime message is kept exactly, and wrapped as an authoring fault so a
- * `workflow validate` diagnostic carries the mounted node id and the `skills`
- * field instead of only a message string.
+ * {@link resolveCoAgentSkills} already throws a node- and field-scoped
+ * authoring fault, so a `workflow validate` diagnostic carries the mounted node
+ * id and the `skills` field without a second wrap.
  */
 export function assertStaticCoAgentSkills(workflow: WorkflowDefinition): void {
   for (const [nodeId, node] of Object.entries(workflow.nodes)) {
     if (node.nodeType !== "co-agent") continue;
     if (typeof node.projectCwd !== "string") continue;
-    try {
-      resolveCoAgentSkills(node, node.projectCwd, nodeId);
-    } catch (error) {
-      throw authoringError(errorMessage(error), {
-        code: "invalidNodeField",
-        nodeId,
-        field: "skills",
-      });
-    }
+    resolveCoAgentSkills(node, node.projectCwd, nodeId);
   }
 }
 

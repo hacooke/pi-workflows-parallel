@@ -374,14 +374,44 @@ function countHumanChangeRounds(context: WorkflowNodeContext): number {
 }
 
 /**
- * The declared bound and the failures that consumed it.
+ * Person replan requests, oldest first.
  *
- * Both loops share the bound, and a person-driven round is a review round, so
- * the count a blocker names is the count that stopped the run.
+ * The count is what bounds the plan gate; the instructions are what a
+ * `plan-blocked` report can quote, so the blocker names the plan changes that
+ * were actually asked for instead of restating a visit count.
+ */
+function planReplanRequests(context: WorkflowNodeContext): string[] {
+  const requests: string[] = [];
+  for (const step of context.state.steps) {
+    if (step.nodeId !== PLAN_GATE) continue;
+    const response = step.output as
+      | { choice?: unknown; input?: { instructions?: unknown } }
+      | null
+      | undefined;
+    if (response === null || typeof response !== "object" || response.choice !== "replan") {
+      continue;
+    }
+    const instructions = response.input?.instructions;
+    requests.push(
+      typeof instructions === "string" && instructions.trim().length > 0
+        ? instructions.trim()
+        : "no instructions were recorded for this replan request",
+    );
+  }
+  return requests;
+}
+
+/**
+ * The declared bound and the rounds that consumed it.
+ *
+ * Every loop shares the bound, and a person-driven round is either a review
+ * round or a plan round, so the count a blocker names is the count that stopped
+ * the run.
  */
 function repairCounts(context: WorkflowNodeContext): BuildRepairs {
   return {
     limit: buildInput(context).maxRepairRounds,
+    planReplans: planReplanRequests(context).length,
     verificationFailures: failureCount(
       context,
       VERIFY_NODE,
@@ -605,7 +635,7 @@ function planPresentation(context: WorkflowNodeContext): DecisionPresentation {
         items: [
           { label: "Project directory", value: input.projectCwd },
           { label: "Base branch", value: input.baseBranch },
-          { label: "Repair rounds", value: String(input.maxRepairRounds) },
+          { label: "Repair and replan rounds", value: String(input.maxRepairRounds) },
           {
             label: "Commit",
             value: input.authority.commit ? "authorized after acceptance" : "not authorized",
@@ -727,6 +757,17 @@ function routeHumanRepair(context: WorkflowNodeContext): {
   return repairs.humanChangeRounds > repairs.limit ? { route: "blocked" } : { route: "implement" };
 }
 
+/**
+ * A person's `replan` answer starts another planner round, so it is bounded by
+ * the same limit as each repair loop. Without this check a gate that keeps
+ * asking for a new plan could cycle until the step budget aborts the run with no
+ * report at all.
+ */
+function routeReplan(context: WorkflowNodeContext): { route: "plan" | "blocked" } {
+  const repairs = repairCounts(context);
+  return repairs.planReplans > repairs.limit ? { route: "blocked" } : { route: "plan" };
+}
+
 function routeCommit(context: WorkflowNodeContext): { route: "commit" | "skip" } {
   return { route: buildInput(context).authority.commit ? "commit" : "skip" };
 }
@@ -789,35 +830,45 @@ function stoppedReport(context: WorkflowNodeContext): BuildStopped {
 
 /** The route that gave up, so the reason names what actually exhausted. */
 function blockedRoute(context: WorkflowNodeContext): string {
-  const routes = new Set(["routeVerification", "routeReview", "routeHumanRepair"]);
+  const routes = new Set(["routeReplan", "routeVerification", "routeReview", "routeHumanRepair"]);
   const last = [...context.state.steps].reverse().find((step) => routes.has(step.nodeId));
   return last?.nodeId ?? "";
 }
 
 /**
- * One blocked report for both loops. It carries every piece of evidence the run
- * already produced and the real failure counts, so the report says what
+ * One blocked report for every bounded loop. It carries every piece of evidence
+ * the run already produced and the real round counts, so the report says what
  * happened instead of restating a visit count as a repair count.
  */
 function blockedReport(context: WorkflowNodeContext): BuildBlocked {
   const route = blockedRoute(context);
   const reason: BuildBlockedReason =
-    route === "routeVerification" ? "verification-blocked" : "review-blocked";
+    route === "routeReplan"
+      ? "plan-blocked"
+      : route === "routeVerification"
+        ? "verification-blocked"
+        : "review-blocked";
   const repairs = repairCounts(context);
   const verification = verificationOutput(context);
   const review = reviewOutput(context);
   const detail =
-    reason === "verification-blocked"
-      ? (verification?.commands ?? [])
-          .filter((check) => check.exitCode !== 0)
-          .map((check) => `${check.command} exited ${check.exitCode}: ${check.summary}`)
-      : (review?.findings ?? [])
-          .filter((finding) => finding.severity === "error")
-          .map((finding) => `${finding.path}: ${finding.summary}`);
+    reason === "plan-blocked"
+      ? planReplanRequests(context).map(
+          (instructions, index) => `Replan request ${index + 1}: ${instructions}`,
+        )
+      : reason === "verification-blocked"
+        ? (verification?.commands ?? [])
+            .filter((check) => check.exitCode !== 0)
+            .map((check) => `${check.command} exited ${check.exitCode}: ${check.summary}`)
+        : (review?.findings ?? [])
+            .filter((finding) => finding.severity === "error")
+            .map((finding) => `${finding.path}: ${finding.summary}`);
   const counts =
-    reason === "verification-blocked"
-      ? `${repairs.verificationFailures} failed verification report(s)`
-      : `${repairs.reviewFailures} changes_requested review(s) and ${repairs.humanChangeRounds} person-requested change round(s)`;
+    reason === "plan-blocked"
+      ? `${repairs.planReplans} person-requested replan round(s)`
+      : reason === "verification-blocked"
+        ? `${repairs.verificationFailures} failed verification report(s)`
+        : `${repairs.reviewFailures} changes_requested review(s) and ${repairs.humanChangeRounds} person-requested change round(s)`;
   return {
     ...reportBase(context),
     status: "blocked",
@@ -825,7 +876,9 @@ function blockedReport(context: WorkflowNodeContext): BuildBlocked {
     repairs,
     blocker: [
       `build repair limit is ${repairs.limit}; ${counts} exhausted it.`,
-      "Accepted work stayed in the working tree and was not committed.",
+      reason === "plan-blocked"
+        ? "No implementation started from an unapproved plan, so nothing was committed."
+        : "Accepted work stayed in the working tree and was not committed.",
       ...(detail.length === 0
         ? ["The report that exhausted the bound named no specific failure."]
         : detail),
@@ -1149,6 +1202,7 @@ export const buildWorkflow = defineWorkflow({
       workerRetention: "on-failure",
     }),
     routePlan: compute({ run: routePlan }),
+    routeReplan: compute({ run: routeReplan }),
     baseline: compute({ run: repositoryBaseline }),
     approvePlan: humanDecision({
       audience: "operator",
@@ -1252,8 +1306,12 @@ export const buildWorkflow = defineWorkflow({
     humanDecisionEdge({
       from: "approvePlan",
       choices: planChoices,
-      cases: { continue: "baseline", replan: PLAN_NODE, stop: "stopped" },
+      cases: { continue: "baseline", replan: "routeReplan", stop: "stopped" },
     }),
+    {
+      from: "routeReplan",
+      switch: { on: "$.route", cases: { plan: PLAN_NODE, blocked: "blocked" } },
+    },
     { from: "baseline", to: IMPLEMENT_NODE },
     { from: IMPLEMENT_NODE, to: VERIFY_NODE },
     { from: VERIFY_NODE, to: "routeVerification" },

@@ -34,12 +34,6 @@ export type CoAgentRecoveryRow = {
   orchestratorKey: string;
 };
 
-/** Attempt identity needed to judge one adopt observation. */
-export type CoAgentAdoptIdentity = Pick<
-  CoAgentRecoveryRow,
-  "runId" | "nodeId" | "attemptId" | "terminalName"
->;
-
 /**
  * Every terminal either listing scope reports for this attempt, deduplicated by
  * address and sorted, or a refusal naming the scope that did not answer. A

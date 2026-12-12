@@ -147,15 +147,33 @@ export type BuildAccepted = {
 
 export type BuildStoppedReason = "plan-stopped" | "review-stopped";
 
-export type BuildBlockedReason = "verification-blocked" | "review-blocked";
+/**
+ * Why an unfinished run stopped short. `plan-blocked` is the plan gate's own
+ * bound: the person kept asking for a new plan, so the run reports the bound it
+ * reached instead of spending the step budget with no report at all.
+ */
+export const BUILD_BLOCKED_REASONS = [
+  "plan-blocked",
+  "verification-blocked",
+  "review-blocked",
+] as const;
+
+export type BuildBlockedReason = (typeof BUILD_BLOCKED_REASONS)[number];
+
+export function isBuildBlockedReason(value: unknown): value is BuildBlockedReason {
+  return typeof value === "string" && (BUILD_BLOCKED_REASONS as readonly string[]).includes(value);
+}
 
 /**
- * Repair accounting for one report: the declared bound and the failures that
- * consumed it. Counts are failures, not node visits, and a person's
- * `changes` answers count as review rounds.
+ * Repair accounting for one report: the declared bound and the rounds that
+ * consumed it. Counts are failures and person-requested rounds, not node
+ * visits; a passing verification or an approving review never consumes one.
+ * The plan gate's replan rounds share the same bound, so a run that keeps
+ * asking for a new plan stops at the same limit instead of the step budget.
  */
 export type BuildRepairs = {
   limit: number;
+  planReplans: number;
   verificationFailures: number;
   reviewFailures: number;
   humanChangeRounds: number;
@@ -649,11 +667,12 @@ export function parseBuildRepairs(value: unknown): BuildRepairs {
   const repairs = record(value, "build repairs");
   exactKeys(
     repairs,
-    ["limit", "verificationFailures", "reviewFailures", "humanChangeRounds"],
+    ["limit", "planReplans", "verificationFailures", "reviewFailures", "humanChangeRounds"],
     "build repairs",
   );
   return {
     limit: integerInRange(repairs.limit, "build repairs limit", 0, MAX_MAX_REPAIR_ROUNDS),
+    planReplans: integerInRange(repairs.planReplans, "build repairs planReplans", 0, 1_000_000),
     verificationFailures: integerInRange(
       repairs.verificationFailures,
       "build repairs verificationFailures",
@@ -706,8 +725,10 @@ export function parseBuildBlocked(value: unknown): BuildBlocked {
   if (report.status !== "blocked") {
     throw new Error("build blocked result status must be blocked");
   }
-  if (report.reason !== "verification-blocked" && report.reason !== "review-blocked") {
-    throw new Error("build blocked result reason must be verification-blocked or review-blocked");
+  if (!isBuildBlockedReason(report.reason)) {
+    throw new Error(
+      `build blocked result reason must be one of ${BUILD_BLOCKED_REASONS.join(", ")}`,
+    );
   }
   return {
     schema: BUILD_REPORT_SCHEMA,
