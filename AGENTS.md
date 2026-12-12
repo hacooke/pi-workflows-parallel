@@ -49,6 +49,15 @@ Repository rules:
 - Release dependency versions come from the registry. Never let a local path dependency such as
   `file:../pi-co-agent` reach a release or a published `package.json`.
 
+## Workflow authoring
+
+- Every co-agent node must declare a report contract: a typed `reportSchema` (plus an optional valid `reportExample`), or the explicit message-only opt-out (`reportData: "none"` / `reportSchema: null`). Never leave a co-agent node undeclared or depend on late `validate` feedback for an invalid shape.
+- Co-agent `skills` are validated filesystem paths, never bare names. Use an absolute path or a path relative to the resolved `projectCwd`; the path must exist and contain `SKILL.md` (or be a Markdown skill file). `role` is display-only and never selects a skill.
+- Prefer the built-in `build` graph as the baseline for implementation work: plan, optional protected plan gate, implement, verify/repair, review/repair, protected accept gate, then optional local commit. Keep authority defaults false and reject actions the workflow edition does not support.
+- One run owns one worker directory. For concurrent builds, run independent workflows with separate `projectCwd` worktrees rather than adding a group/swarm graph before scope scheduling exists.
+- Use `workflow validate` (tool or CLI) to check definitions, graphs, inputs, skills, and report contracts without creating a run; use a focused test or fake transport for the same path when the command is unavailable.
+- Workflow-authoring changes must include tests that fail without the contract or validation change, and must keep the engine free of Pi host packages and web/UI concerns.
+
 ## Documentation routing
 
 Put a durable fact in the one document that owns it, and update every document the change touches in
