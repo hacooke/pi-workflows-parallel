@@ -2603,6 +2603,34 @@ describe("runCoAgentNode adoption", () => {
     expect(state.calls.spawns).toEqual([]);
   });
 
+  it("re-derives a resolver model for the relaunched attempt", async () => {
+    let calls = 0;
+    const state = await scenario({
+      context: { input: { model: "deepseek/deepseek-v4-flash" } },
+      existing: attemptRecord(
+        { attemptId: ATTEMPT_ID, terminalName: CHILD_KEY },
+        { launchStatus: "launched", backendId: "be-0", inboxKey: CHILD_KEY },
+      ),
+      node: {
+        recovery: "idempotent",
+        model: (context) => {
+          calls += 1;
+          return (context.input as { model: string }).model;
+        },
+      },
+      scripted: { terminal: resultErr("unknown terminal: be-0") },
+    });
+    await deliver(state.inbox, reportBody("completed", "relaunched and done"));
+
+    const result = await run(state);
+
+    expect(result.state).toBe("completed");
+    // One resolution per launch attempt, and the relaunched worker carries that
+    // value: a relaunch must not drop a resolver model on the floor.
+    expect(calls).toBe(1);
+    expect(state.calls.spawns.map((spawn) => spawn.model)).toEqual(["deepseek/deepseek-v4-flash"]);
+  });
+
   it("relaunches one worker through an ambiguous row when the backend cannot answer", async () => {
     const state = await scenario({
       existing: attemptRecord(

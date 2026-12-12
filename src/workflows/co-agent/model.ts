@@ -14,10 +14,11 @@
 
 /**
  * One exact `<provider>/<model-id>` identity: both sides non-empty and free of
- * whitespace, with exactly one separator. A bare model id, a trailing slash, a
- * second slash, or a value with surrounding spaces does not match.
+ * whitespace or C0 control characters, with exactly one separator. A bare model
+ * id, a trailing slash, a second slash, a value with surrounding spaces, or a
+ * value carrying a NUL (which only fails later, inside argv) does not match.
  */
-export const CO_AGENT_MODEL_PATTERN = String.raw`^[^\s/]+/[^\s/]+$`;
+export const CO_AGENT_MODEL_PATTERN = String.raw`^[^\s\u0000-\u001f/]+/[^\s\u0000-\u001f/]+$`;
 
 /** The shape an author is told to write, in one spelling. */
 export const CO_AGENT_MODEL_SHAPE =
