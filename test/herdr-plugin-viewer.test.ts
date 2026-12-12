@@ -84,12 +84,12 @@ describe("Herdr piw plugin launcher", () => {
     await expect(readJson(piwArgs)).resolves.toEqual([runId]);
   });
 
-  it("keeps a stale client visible with a failure label instead of running it", async () => {
-    const temp = await makeTempDir("pi-workflows-herdr-viewer-stale");
+  it("runs a client from another package version", async () => {
+    const temp = await makeTempDir("pi-workflows-herdr-viewer-other-version");
     const herdrArgs = path.join(temp, "herdr-args.json");
     const piwArgs = path.join(temp, "piw-args.json");
     const herdr = await writeHerdr(path.join(temp, "bin"), herdrArgs);
-    const stale = await writeClient(path.join(temp, "client"), "0.16.8", piwArgs);
+    const otherVersion = await writeClient(path.join(temp, "client"), "0.16.8", piwArgs);
 
     const result = spawnSync(process.execPath, [viewerScript], {
       encoding: "utf8",
@@ -98,14 +98,42 @@ describe("Herdr piw plugin launcher", () => {
         HERDR_PANE_ID: "w1:p2",
         HERDR_ARGS_FILE: herdrArgs,
         PATH: process.env.PATH ?? "",
-        PIW_BIN: stale,
+        PIW_BIN: otherVersion,
+        PI_WORKFLOWS_RUN_ID: runId,
+      },
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    await expect(readJson(herdrArgs)).resolves.toEqual([
+      "pane",
+      "rename",
+      "w1:p2",
+      `piw · ${runId}`,
+    ]);
+    await expect(readJson(piwArgs)).resolves.toEqual([runId]);
+  });
+
+  it("keeps an unversioned client visible with a failure label instead of running it", async () => {
+    const temp = await makeTempDir("pi-workflows-herdr-viewer-unusable");
+    const herdrArgs = path.join(temp, "herdr-args.json");
+    const piwArgs = path.join(temp, "piw-args.json");
+    const herdr = await writeHerdr(path.join(temp, "bin"), herdrArgs);
+    const unusable = await writeClient(path.join(temp, "client"), "unknown", piwArgs);
+
+    const result = spawnSync(process.execPath, [viewerScript], {
+      encoding: "utf8",
+      env: {
+        HERDR_BIN_PATH: herdr,
+        HERDR_PANE_ID: "w1:p2",
+        HERDR_ARGS_FILE: herdrArgs,
+        PATH: process.env.PATH ?? "",
+        PIW_BIN: unusable,
         PI_WORKFLOWS_RUN_ID: runId,
       },
     });
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("0.16.8");
-    expect(result.stderr).toContain(packageVersion);
+    expect(result.stderr).toContain("did not report a parseable version");
     expect(result.stderr).toContain(`cargo install pi-workflows --version ${packageVersion}`);
     // This harness has no terminal, so the pane prints the message and exits nonzero instead.
     expect(result.stderr).not.toContain("Press Enter to close this pane.");

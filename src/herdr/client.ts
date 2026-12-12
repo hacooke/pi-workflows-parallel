@@ -4,9 +4,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
- * The client contract for the Herdr viewer pane. The Pi session owns the workflow server and the
- * client version, so it resolves the `piw` client once and hands the pane an absolute path plus
- * these variables. A pane then draws one run, checks nothing about `PATH`, and starts no server.
+ * The client contract for the Herdr viewer pane. The Pi session owns the workflow server and
+ * resolves the `piw` client once, then hands the pane an absolute path plus these variables. A pane
+ * then draws one run, checks nothing about `PATH`, and starts no server.
+ *
+ * The client is decoupled from this package version: the version-1 client protocol schema, not an
+ * equal package version, decides whether a client can talk to the server. A `piw` built from
+ * another package release is therefore a usable client.
  */
 export const PIW_BIN_ENV = "PIW_BIN";
 export const PIW_SOCKET_ENV = "PIW_SOCKET";
@@ -28,14 +32,14 @@ export type PiwClientInspection =
       ok: true;
       path: string;
       source: PiwClientSource;
+      /** The version the client reported. Diagnostic only; it need not equal the package version. */
       version: string;
-      expectedVersion: string;
+      /** The version of the package that resolved the client. Diagnostic only. */
+      packageVersion: string;
     }
-  | { ok: false; kind: "missing" | "mismatch"; message: string };
+  | { ok: false; kind: "missing" | "unusable"; message: string };
 
-export type PiwVersionCheck =
-  | { compatible: true; version: string }
-  | { compatible: false; reason: string };
+export type PiwVersionCheck = { usable: true; version: string } | { usable: false; reason: string };
 
 export type PiwClientOptions = {
   env?: NodeJS.ProcessEnv;
@@ -46,11 +50,11 @@ export type PiwClientOptions = {
 };
 
 /**
- * crates.io owns the client binary. The version check binds that distribution to this package, so
- * the failure message names the one command that resolves it.
+ * crates.io owns the client binary. The hint names the current release so a machine without a usable
+ * client has one command to run; it does not claim that only one client version works.
  */
-export function installHint(expectedVersion: string): string {
-  return `Install the matching client with: cargo install pi-workflows --version ${expectedVersion}`;
+export function installHint(packageVersion: string): string {
+  return `Install the client with: cargo install pi-workflows --version ${packageVersion}`;
 }
 
 export function piwPackageRoot(): string {
@@ -107,24 +111,15 @@ export function parsePiwVersion(output: string | undefined): string | undefined 
   return match?.[1];
 }
 
-export function checkPiwVersion(
-  actual: string | undefined,
-  expected: string,
-  clientPath: string,
-): PiwVersionCheck {
+export function checkPiwVersion(actual: string | undefined, clientPath: string): PiwVersionCheck {
   if (actual === undefined) {
     return {
-      compatible: false,
-      reason: `The client at ${clientPath} did not report a parseable version, so it cannot be compared with ${expected}. ${installHint(expected)}`,
+      usable: false,
+      reason: `The client at ${clientPath} did not report a parseable version, so it cannot be used.`,
     };
   }
-  if (actual !== expected) {
-    return {
-      compatible: false,
-      reason: `The client at ${clientPath} is ${actual} but this pi-workflows package is ${expected}. ${installHint(expected)}`,
-    };
-  }
-  return { compatible: true, version: actual };
+  // Any parseable version is usable: the protocol schema, not the package version, is the contract.
+  return { usable: true, version: actual };
 }
 
 export function isExecutableFile(file: string): boolean {
@@ -173,15 +168,14 @@ export function inspectPiwClient(options: PiwClientOptions = {}): PiwClientInspe
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const root = options.packageRoot ?? piwPackageRoot();
-  const expectedVersion = piwPackageVersion(root);
-  if (expectedVersion === undefined) {
+  const packageVersion = piwPackageVersion(root);
+  if (packageVersion === undefined) {
     return {
       ok: false,
       kind: "missing",
       message: `The pi-workflows package at ${root} has no readable version, so no client can be checked. Reinstall @hacooke/pi-workflows-parallel.`,
     };
   }
-
   const explicit = env[PIW_BIN_ENV]?.trim() ?? "";
   if (explicit.length > 0) {
     const resolvedExplicit = path.resolve(explicit);
@@ -189,26 +183,26 @@ export function inspectPiwClient(options: PiwClientOptions = {}): PiwClientInspe
       return {
         ok: false,
         kind: "missing",
-        message: `${PIW_BIN_ENV} points at ${resolvedExplicit}, which is not an executable file. ${installHint(expectedVersion)}`,
+        message: `${PIW_BIN_ENV} points at ${resolvedExplicit}, which is not an executable file. ${installHint(packageVersion)}`,
       };
     }
-    return inspectCandidate(resolvedExplicit, "PIW_BIN", expectedVersion, options.readVersion);
+    return inspectCandidate(resolvedExplicit, "PIW_BIN", packageVersion, options.readVersion);
   }
 
   const packageBinary = piwPackageBinaryPath(root, platform, options.arch ?? process.arch);
   if (packageBinary !== undefined && isExecutableFile(packageBinary)) {
-    return inspectCandidate(packageBinary, "package", expectedVersion, options.readVersion);
+    return inspectCandidate(packageBinary, "package", packageVersion, options.readVersion);
   }
 
   const fromPath = findPiWOnPath(env, platform);
   if (fromPath !== undefined) {
-    return inspectCandidate(fromPath, "PATH", expectedVersion, options.readVersion);
+    return inspectCandidate(fromPath, "PATH", packageVersion, options.readVersion);
   }
 
   return {
     ok: false,
     kind: "missing",
-    message: `Could not find a piw client. Tried ${triedLocations(packageBinary, env)}. ${installHint(expectedVersion)}`,
+    message: `Could not find a piw client. Tried ${triedLocations(packageBinary, env)}. ${installHint(packageVersion)}`,
   };
 }
 
@@ -234,18 +228,22 @@ function findPiWOnPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): strin
 function inspectCandidate(
   file: string,
   source: PiwClientSource,
-  expectedVersion: string,
+  packageVersion: string,
   readVersion: ((file: string) => string | undefined) | undefined,
 ): PiwClientInspection {
   // A pane runs the client from its own working directory, so the session hands over one absolute
   // path instead of letting the pane resolve the same value a second time.
   const candidate = path.resolve(file);
   const version = (readVersion ?? readPiwVersion)(candidate);
-  const check = checkPiwVersion(version, expectedVersion, candidate);
-  if (check.compatible === false) {
-    return { ok: false, kind: "mismatch", message: check.reason };
+  const check = checkPiwVersion(version, candidate);
+  if (check.usable === false) {
+    return {
+      ok: false,
+      kind: "unusable",
+      message: `${check.reason} ${installHint(packageVersion)}`,
+    };
   }
-  return { ok: true, path: candidate, source, version: check.version, expectedVersion };
+  return { ok: true, path: candidate, source, version: check.version, packageVersion };
 }
 
 function triedLocations(packageBinary: string | undefined, env: NodeJS.ProcessEnv): string {

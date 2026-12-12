@@ -327,9 +327,10 @@ is also available through the [Herdr plugin marketplace](https://herdr.dev/plugi
 
 Pi resolves the `piw` client once and passes the absolute path to the pane, so a
 pane never chooses a client from its own `PATH`. The order is `PIW_BIN`, then the
-package-local platform binary, then the first `piw` on `PATH`. The resolved
-version must equal the package version, and a mismatch is reported with both
-versions instead of opening a pane.
+package-local platform binary, then the first `piw` on `PATH`. The client must be
+executable and report a parseable version; its package version may differ from
+this package, because the version-1 client protocol schema is the compatibility
+contract. A client that cannot run is reported instead of opening a pane.
 
 The pane receives `PIW_BIN`, `PIW_SOCKET`, and `PIW_NO_AUTOSTART=1`, so it reaches
 the session that owns the state and never starts a server. A pane that cannot run

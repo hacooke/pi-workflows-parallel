@@ -103,7 +103,8 @@ export class HerdrWorkflowViewer {
     placement: ViewerPlacement,
     cwd: string,
   ): Promise<ViewerOpenResult> {
-    // Resolve the client first: a stale client must not reuse or focus an existing pane.
+    // Resolve the client first: an unusable client must not reuse or focus an existing pane. A
+    // different package version is not unusable, because the client protocol schema is the contract.
     const client = inspectPiwClient({ env: this.env });
     if (!client.ok) {
       throw new Error(client.message);

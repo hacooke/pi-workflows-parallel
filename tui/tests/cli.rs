@@ -11,6 +11,11 @@ use std::sync::mpsc;
 #[cfg(unix)]
 use std::time::Duration;
 
+/// A server from another package version must still serve `piw`: the protocol schema, not the
+/// package version, decides compatibility.
+#[cfg(unix)]
+const SERVER_PACKAGE_VERSION: &str = "0.0.1-other-package";
+
 fn piw() -> Command {
     Command::new(env!("CARGO_BIN_EXE_piw"))
 }
@@ -52,7 +57,7 @@ fn once_reports_an_invalid_snapshot_without_waiting_for_the_loading_timeout() {
         "schema":PROTOCOL_ID,
         "type":"hello",
         "connectionId":"test-connection",
-        "packageVersion":env!("CARGO_PKG_VERSION")
+        "packageVersion":SERVER_PACKAGE_VERSION
     }))
     .unwrap();
     let event = canonical_json(&json!({
@@ -97,6 +102,7 @@ fn once_reports_an_invalid_snapshot_without_waiting_for_the_loading_timeout() {
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
     assert!(stderr.contains("Workflow run snapshot is invalid: display is missing."));
     assert!(!stderr.contains("timed out waiting for workflow run"));
+    assert!(!stderr.contains("version mismatch"));
 }
 
 #[cfg(unix)]

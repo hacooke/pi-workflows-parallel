@@ -61,8 +61,50 @@ describe("piw client resolution", () => {
       path: explicit,
       source: "PIW_BIN",
       version: packageVersion,
-      expectedVersion: packageVersion,
+      packageVersion,
     });
+  });
+
+  it("accepts an explicit PIW_BIN from another package version", async () => {
+    const root = await makeClientRoot("piw-client-other-version");
+    const explicit = await writeFakePiw(path.join(root, "explicit"), "0.16.8");
+
+    const inspection = inspectPiwClient(clientOptions(root, { PIW_BIN: explicit, PATH: "" }));
+
+    expect(inspection).toEqual({
+      ok: true,
+      path: explicit,
+      source: "PIW_BIN",
+      version: "0.16.8",
+      packageVersion,
+    });
+  });
+
+  it("accepts a PATH client from another package version", async () => {
+    const root = await makeClientRoot("piw-client-path-other-version");
+    const client = await writeFakePiw(path.join(root, "bin"), "9.9.9");
+
+    const inspection = inspectPiwClient(clientOptions(root, { PATH: path.dirname(client) }));
+
+    expect(inspection.ok && inspection.source).toBe("PATH");
+    expect(inspection.ok && inspection.version).toBe("9.9.9");
+  });
+
+  it("refuses a client that reports no parseable version", async () => {
+    const root = await makeClientRoot("piw-client-unversioned-client");
+    const client = await writeCommand(
+      path.join(root, "bin"),
+      "piw",
+      '#!/usr/bin/env node\nprocess.stdout.write("piw unknown\\n");\n',
+    );
+
+    const inspection = inspectPiwClient(clientOptions(root, { PIW_BIN: client, PATH: "" }));
+
+    expect(inspection.ok).toBe(false);
+    expect(inspection.ok === false && inspection.kind).toBe("unusable");
+    const message = inspection.ok === false ? inspection.message : "";
+    expect(message).toContain(`The client at ${client} did not report a parseable version`);
+    expect(message).toContain(installHint(packageVersion));
   });
 
   it("hands over an absolute path for a relative PIW_BIN", async () => {
@@ -113,7 +155,7 @@ describe("piw client resolution", () => {
       path: local,
       source: "package",
       version: packageVersion,
-      expectedVersion: packageVersion,
+      packageVersion,
     });
   });
 
@@ -169,26 +211,19 @@ describe("piw client versions", () => {
     expect(parsePiwVersion(undefined)).toBeUndefined();
   });
 
-  it("accepts a matching client and rejects a mismatch with both versions", () => {
-    expect(checkPiwVersion("0.17.4", "0.17.4", "/bin/piw")).toEqual({
-      compatible: true,
-      version: "0.17.4",
-    });
+  it("accepts every parseable client version regardless of the package version", () => {
+    for (const version of ["0.17.4", "0.16.8", "99.0.0", "0.17.4-dev.1"]) {
+      expect(checkPiwVersion(version, "/bin/piw")).toEqual({ usable: true, version });
+    }
+  });
 
-    const mismatch = checkPiwVersion("0.16.8", "0.17.4", "/bin/piw");
-    expect(mismatch.compatible).toBe(false);
-    const reason = mismatch.compatible === false ? mismatch.reason : "";
-    expect(reason).toContain("0.16.8");
-    expect(reason).toContain("0.17.4");
+  it("refuses a client that reports no parseable version", () => {
+    const unparseable = checkPiwVersion(undefined, "/bin/piw");
+
+    expect(unparseable.usable).toBe(false);
+    const reason = unparseable.usable === false ? unparseable.reason : "";
     expect(reason).toContain("/bin/piw");
-    expect(reason).toContain(installHint("0.17.4"));
-
-    const unparseable = checkPiwVersion(undefined, "0.17.4", "/bin/piw");
-    expect(unparseable.compatible).toBe(false);
-    expect(unparseable.compatible === false && unparseable.reason).toContain(
-      "did not report a parseable version",
-    );
-    expect(unparseable.compatible === false && unparseable.reason).toContain(installHint("0.17.4"));
+    expect(reason).toContain("did not report a parseable version");
   });
 
   it("reads the version a client prints and tolerates a client that fails", async () => {

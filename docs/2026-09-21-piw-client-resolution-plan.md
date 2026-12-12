@@ -64,6 +64,11 @@ The resolved client version must equal the running package version. The parser
 tolerates a `piw ` prefix and a leading `v`. The strict equality check stays, and
 the mismatch is reported with both versions rather than hidden.
 
+> Later decision: this version-equality gate was removed. The version-1 client
+> protocol schema is the compatibility contract, so a `piw` from another package
+> release is a usable client, and the reported versions are diagnostics only. See
+> [piw client resolution](TUI_VIEWER.md#client-resolution).
+
 ### Pane environment
 
 The extension passes three values to the pane:

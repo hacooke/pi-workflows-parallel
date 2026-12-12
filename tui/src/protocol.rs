@@ -444,6 +444,39 @@ mod tests {
     }
 
     #[test]
+    fn a_hello_keeps_its_schema_and_version_shape_but_not_a_package_version_match() {
+        let hello = |schema: &str, package_version: &str| {
+            canonical_json(&json!({
+                "schema":schema,
+                "type":"hello",
+                "connectionId":"connection-one",
+                "packageVersion":package_version
+            }))
+            .unwrap()
+        };
+
+        for package_version in [env!("CARGO_PKG_VERSION"), "0.0.1-other-package", "99.0.0"] {
+            assert!(matches!(
+                parse_server_message(&hello(PROTOCOL_ID, package_version)),
+                Ok(ServerMessage::Hello(_))
+            ));
+        }
+        assert_eq!(
+            parse_server_message(&hello("pi-workflows.client.v2", "1.0.0")).unwrap_err(),
+            "invalid client hello"
+        );
+        assert_eq!(
+            parse_server_message(&hello(PROTOCOL_ID, "")).unwrap_err(),
+            "invalid client hello"
+        );
+        assert_eq!(
+            parse_server_message(&hello(PROTOCOL_ID, "1.0.0").replacen("hello", "welcome", 1))
+                .unwrap_err(),
+            "invalid client message type"
+        );
+    }
+
+    #[test]
     fn applies_replace_append_and_remove() {
         let mut view = json!({ "state": { "status": "running" }, "events": [1] });
         apply_patch(

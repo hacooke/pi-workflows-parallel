@@ -965,13 +965,10 @@ fn request(
 
 fn handle_server_message(text: &str, shared: &Arc<Mutex<Shared>>) -> Result<()> {
     match parse_server_message(text).map_err(anyhow::Error::msg)? {
-        ServerMessage::Hello(hello) => {
-            anyhow::ensure!(
-                hello.package_version == env!("CARGO_PKG_VERSION"),
-                "workflow client version mismatch: server {}, piw {}",
-                hello.package_version,
-                env!("CARGO_PKG_VERSION")
-            );
+        ServerMessage::Hello(_) => {
+            // The protocol schema is the compatibility contract, so a server from another package
+            // version still connects. `parse_server_message` validates the schema and requires a
+            // non-empty `packageVersion`, which stays available as a diagnostic.
             let mut state = shared.lock().unwrap();
             state.connected = true;
             state.connecting = false;
@@ -1405,11 +1402,15 @@ mod tests {
     }
 
     fn hello_message() -> String {
+        hello_message_with(PROTOCOL_ID, "0.0.1-other-package")
+    }
+
+    fn hello_message_with(schema: &str, package_version: &str) -> String {
         crate::protocol::canonical_json(&json!({
-            "schema":PROTOCOL_ID,
+            "schema":schema,
             "type":"hello",
             "connectionId":"test-connection",
-            "packageVersion":env!("CARGO_PKG_VERSION")
+            "packageVersion":package_version
         }))
         .unwrap()
     }
@@ -1425,6 +1426,30 @@ mod tests {
             "payload":snapshot
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn accepts_a_hello_from_another_package_version() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        handle_server_message(&hello_message_with(PROTOCOL_ID, "99.0.0"), &shared).unwrap();
+
+        let state = shared.lock().unwrap();
+        assert!(state.connected);
+        assert!(!state.connecting);
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn rejects_a_hello_from_another_protocol_schema_or_without_a_version() {
+        for message in [
+            hello_message_with("pi-workflows.client.v2", "0.1.0"),
+            hello_message_with(PROTOCOL_ID, ""),
+        ] {
+            let shared = Arc::new(Mutex::new(Shared::default()));
+            let error = handle_server_message(&message, &shared).unwrap_err();
+            assert_eq!(error.to_string(), "invalid client hello");
+            assert!(!shared.lock().unwrap().connected);
+        }
     }
 
     #[test]

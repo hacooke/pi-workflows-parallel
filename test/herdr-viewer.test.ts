@@ -519,18 +519,48 @@ describe("HerdrWorkflowViewer", () => {
     expect(PIW_SHORTCUT).toBe("ctrl+shift+r");
   });
 
-  it("refuses a stale client before it opens or reuses any pane", async () => {
-    const directory = await makeTempDir("piw-viewer-stale");
-    const staleBinary = path.join(directory, "piw");
-    await fs.writeFile(staleBinary, '#!/usr/bin/env node\nprocess.stdout.write("piw 0.0.1\\n");\n');
-    await fs.chmod(staleBinary, 0o755);
-    const harness = execHarness(() => {
-      throw new Error("a stale client must not reach Herdr");
+  it("opens a pane for a usable client from another package version", async () => {
+    const directory = await makeTempDir("piw-viewer-other-version");
+    const otherVersion = path.join(directory, "piw");
+    await fs.writeFile(
+      otherVersion,
+      '#!/usr/bin/env node\nprocess.stdout.write("piw 0.0.1\\n");\n',
+    );
+    await fs.chmod(otherVersion, 0o755);
+    const harness = execHarness((call) => {
+      const key = commandKey(call);
+      if (key === "herdr api snapshot") return { stdout: json(snapshot()) };
+      if (key === "herdr pane current --current") return { stdout: json(currentPane()) };
+      if (key.includes("plugin pane open")) return { stdout: json(openedPane()) };
+      throw new Error(`Unexpected command: ${key}`);
     });
-    const viewer = new HerdrWorkflowViewer(harness.exec, viewerEnv({ PIW_BIN: staleBinary }));
+    const viewer = new HerdrWorkflowViewer(harness.exec, viewerEnv({ PIW_BIN: otherVersion }));
+
+    await expect(viewer.open(target, "right", "/repo")).resolves.toEqual({
+      paneId: "w1:p2",
+      reused: false,
+    });
+    const open = harness.calls.find(
+      (call) => call.args.slice(0, 3).join(" ") === "plugin pane open",
+    );
+    expect(open?.args).toContain(`PIW_BIN=${otherVersion}`);
+  });
+
+  it("refuses a client without a parseable version before it opens or reuses any pane", async () => {
+    const directory = await makeTempDir("piw-viewer-unusable");
+    const unusableBinary = path.join(directory, "piw");
+    await fs.writeFile(
+      unusableBinary,
+      '#!/usr/bin/env node\nprocess.stdout.write("piw unknown\\n");\n',
+    );
+    await fs.chmod(unusableBinary, 0o755);
+    const harness = execHarness(() => {
+      throw new Error("an unusable client must not reach Herdr");
+    });
+    const viewer = new HerdrWorkflowViewer(harness.exec, viewerEnv({ PIW_BIN: unusableBinary }));
 
     await expect(viewer.open(target, "right", "/repo")).rejects.toThrow(
-      `The client at ${staleBinary} is 0.0.1 but this pi-workflows package is ${packageVersion}.`,
+      `The client at ${unusableBinary} did not report a parseable version`,
     );
     expect(harness.calls).toEqual([]);
   });

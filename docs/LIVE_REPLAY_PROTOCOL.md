@@ -4,7 +4,9 @@ Pi Workflows uses one live client protocol for the Pi extension, the TypeScript 
 
 The protocol ID is `pi-workflows.client.v1`. Its schema is [`protocol/client.v1.schema.json`](../protocol/client.v1.schema.json). TypeScript and Rust use the same valid and invalid fixture corpus.
 
-The server is the only process that reads or writes the active SQLite database. A client protocol or package-version mismatch does not mean that SQLite state is incompatible. The client stops and names the running server process, and `pi-workflows server stop` or `pi-workflows server start` stops that process through the server lock file.
+The server is the only process that reads or writes the active SQLite database. A client protocol or package-version mismatch does not mean that SQLite state is incompatible.
+
+The protocol schema is the compatibility contract for `piw`. `piw` validates the schema and the message shape, requires a non-empty `packageVersion`, and accepts a `hello` from any package version, so a client installed from another crate release still connects. `packageVersion` stays in `hello` for diagnostics. The TypeScript client ships in the same package as the server, so it still refuses a server whose `packageVersion` differs, names the running server process, and `pi-workflows server stop` or `pi-workflows server start` stops that process through the server lock file.
 
 ## Transports
 
@@ -26,7 +28,7 @@ Remote clients use an SSH tunnel to reach the loopback relay.
 
 The protocol has four message types:
 
-- `hello` identifies the protocol connection and package version.
+- `hello` identifies the protocol connection and reports the server package version, which `piw` treats as diagnostic.
 - `request` carries one operation, request ID, client ID, idempotency key, optional run ID and revision, and payload.
 - `response` settles one request with an outcome, optional revision, receipt, or safe error.
 - `event` carries a revisioned run list, run snapshot, run page, session snapshot, or unavailable condition.

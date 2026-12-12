@@ -43,8 +43,8 @@ cargo install pi-workflows
 ## Client resolution
 
 A viewer pane never looks up `piw` on its own `PATH`. The client is resolved once
-and passed in, so a pane always runs the client that belongs to the package that
-opened it. See [the client resolution plan](2026-09-21-piw-client-resolution-plan.md).
+by the Pi session and passed in, so a pane always runs the client that session
+resolved. See [the client resolution plan](2026-09-21-piw-client-resolution-plan.md).
 
 The resolution order is:
 
@@ -52,10 +52,29 @@ The resolution order is:
 2. the package-local platform binary when one is installed, at `node_modules/@osolmaz/piw-<os>-<arch>/bin/piw` or `bin/piw.exe`, which is a forward hook because no platform package ships today; and
 3. the first `piw` on `PATH`, which keeps the behavior of a machine with no package-local binary.
 
-When all three fail, the error names every location that was tried. The resolved
-client version must equal the running package version; the parser tolerates a
-`piw ` prefix and a leading `v`, and a mismatch reports both versions together
-with the command that fixes it, `cargo install pi-workflows --version <expected>`.
+When all three fail, the error names every location that was tried, together with
+the command that installs a current client, `cargo install pi-workflows --version
+<package version>`.
+
+The resolved client must be an executable file that reports a parseable version;
+the parser tolerates a `piw ` prefix, a tab, and a leading `v`. A client that
+reports nothing parseable cannot be checked, so the pane reports it as unusable
+instead of opening.
+
+### Client and package versions may differ
+
+The version-1 client protocol schema, not an equal package version, decides
+whether a client can talk to the server. A `piw` installed from another package
+release therefore connects to the same server: the server sends its
+`packageVersion` in `hello`, and `piw` validates the schema and the message shape
+but never compares that string with its own build version. The same rule holds in
+the reverse direction, so the resolver accepts any parseable client version. Both
+versions stay available as diagnostics. This is intentional decoupling while the
+protocol schema remains `pi-workflows.client.v1`; a schema change, not a package
+release, is what requires a matching client.
+
+The Herdr pane label and the failure message still name a client that cannot run,
+so a broken or missing installation stays visible.
 
 The Herdr viewer passes three values to its pane: `PIW_BIN` with the resolved
 absolute path, `PIW_SOCKET` with the socket path of the session that owns the
@@ -65,9 +84,9 @@ screen instead of exiting, and its label states the failure.
 The npm package ships JavaScript only and contains no compiled client, so the
 release automation is unchanged. The client binary belongs to crates.io:
 `cargo install pi-workflows --version <x>`. The Pi session resolves the client
-once, passes its absolute path to the pane, and the strict version check keeps the
-client and the package from drifting apart. A prebuilt client distribution is a
-planned follow-up and is not shipped today.
+once and passes its absolute path to the pane; the version-1 client protocol
+schema, not an equal package version, keeps the two able to talk. A prebuilt
+client distribution is a planned follow-up and is not shipped today.
 
 ## Modes
 
