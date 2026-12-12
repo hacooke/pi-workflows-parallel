@@ -217,6 +217,7 @@ beforeEach(async () => {
   fake.selfAddress = CHILD_ADDRESS;
   fake.prompts = [];
   fake.sendPromptError = undefined;
+  delete process.env[CO_AGENT_REPORT_SCHEMA_ENV];
   await writeSpawnRecord({ parentKey: ORCHESTRATOR_KEY });
   await drainParent();
 });
@@ -647,6 +648,144 @@ describe("workflow_status report schema enforcement", () => {
         state: "completed",
         data: { summary: "fixed the summary" },
       });
+    });
+  });
+
+  it("rejects a typed completed report without data and names required fields, sending nothing", async () => {
+    // Regression test for HCO-152: a typed completed report that omits data
+    // must be refused at source by the child bridge instead of being sent,
+    // acked, and then rejected by the runner after the run already spent worker time.
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-missing-data", {
+        state: "completed",
+        message: "done",
+        // No data field - this is the bug case
+      });
+      expect(result.isError).toBe(true);
+      const text = result.content[0]?.text ?? "";
+      expect(text).toContain(
+        "workflow_status data is required for a completed report but was not provided",
+      );
+      expect(text).toContain("- data.summary: required property is missing");
+      expect(text).toContain("call workflow_status again");
+      // Nothing was sent, so the runner never acks a report it will reject.
+      expect(await drainParent()).toHaveLength(0);
+      expect(fake.prompts).toHaveLength(0);
+    });
+  });
+
+  it("accepts a typed completed report with valid data", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-valid-data", {
+        state: "completed",
+        message: "reviewed",
+        data: { summary: "all good", findings: [{ path: "a.ts", severity: "low" }] },
+      });
+      expect(result.isError).toBeUndefined();
+      const messages = await drainParent();
+      expect(messages).toHaveLength(1);
+      expect(JSON.parse(messages[0]?.body ?? "")).toMatchObject({
+        state: "completed",
+        data: { summary: "all good", findings: [{ path: "a.ts", severity: "low" }] },
+      });
+    });
+  });
+
+  it("rejects a typed completed report with invalid data with named path issues", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-invalid-data", {
+        state: "completed",
+        message: "reviewed",
+        data: { findings: "none", extra: true },
+      });
+      expect(result.isError).toBe(true);
+      const text = result.content[0]?.text ?? "";
+      expect(text).toContain("data.summary: required property is missing");
+      expect(text).toContain("data.findings: expected array, got string");
+      expect(text).toContain("data.extra: property is not allowed");
+      expect(text).toContain("call workflow_status again");
+      expect(await drainParent()).toHaveLength(0);
+      expect(fake.prompts).toHaveLength(0);
+    });
+  });
+
+  it("accepts a message-only completed report without data", async () => {
+    await withSchema(CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE, async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-message-only-no-data", {
+        state: "completed",
+        message: "finished",
+      });
+      expect(result.isError).toBeUndefined();
+      expect(await drainParent()).toHaveLength(1);
+    });
+  });
+
+  it("rejects data on a message-only node", async () => {
+    await withSchema(CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE, async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-message-only-with-data", {
+        state: "completed",
+        message: "finished",
+        data: { anything: true },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("message-only report");
+      expect(await drainParent()).toHaveLength(0);
+      expect(fake.prompts).toHaveLength(0);
+    });
+  });
+
+  it("accepts an undeclared completed report without data", async () => {
+    await withSchema(undefined, async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-undeclared-no-data", {
+        state: "completed",
+        message: "finished",
+      });
+      expect(result.isError).toBeUndefined();
+      expect(await drainParent()).toHaveLength(1);
+    });
+  });
+
+  it("rejects data on an undeclared node", async () => {
+    await withSchema(undefined, async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-undeclared-with-data", {
+        state: "completed",
+        message: "finished",
+        data: { anything: [1, 2, 3] },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("declares no report contract");
+      expect(await drainParent()).toHaveLength(0);
+    });
+  });
+
+  it("accepts a typed progress report with data on every non-terminal state", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-working-no-data", {
+        state: "working",
+        data: { progress: 50 },
+      });
+      expect(result.isError).toBeUndefined();
+      expect(await drainParent()).toHaveLength(1);
+    });
+  });
+
+  it("accepts a typed failed report without data", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-schema-failed-no-data", {
+        state: "failed",
+        message: "it broke",
+      });
+      expect(result.isError).toBeUndefined();
+      expect(await drainParent()).toHaveLength(1);
     });
   });
 

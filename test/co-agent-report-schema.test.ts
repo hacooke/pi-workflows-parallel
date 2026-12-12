@@ -15,6 +15,7 @@ import {
   CO_AGENT_REPORT_SCHEMA_ENV,
   CO_AGENT_REPORT_SCHEMA_MAX_BYTES,
   coAgentReportDataError,
+  coAgentReportDataMissingError,
   coAgentReportDataIssues,
   CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE,
   coAgentReportSchemaEnvValue,
@@ -341,6 +342,36 @@ describe("report data validation", () => {
       coAgentReportDataIssues(REPORT_SCHEMA, { summary: "s", findings: [] }),
     );
     expect(error).toContain("data.findings: must have at least 1 item(s), got 0");
+    expect(error).toContain("Fix every path below, then call workflow_status again:");
+    expect(error).toContain("Nothing was reported.");
+  });
+
+  it("names every required path when data is missing for a completed report", () => {
+    const error = coAgentReportDataMissingError(REPORT_SCHEMA);
+    expect(error).toContain(
+      "workflow_status data is required for a completed report but was not provided",
+    );
+    expect(error).toContain("Fix every path below, then call workflow_status again:");
+    expect(error).toContain("- data.summary: required property is missing");
+    expect(error).toContain("- data.findings: required property is missing");
+    expect(error).toContain("Nothing was reported.");
+  });
+
+  it("handles a schema with no required fields", () => {
+    const schemaNoRequired = {
+      type: "object",
+      properties: {
+        optional: { type: "string" },
+      },
+      additionalProperties: false,
+    } as const;
+    const error = coAgentReportDataMissingError(schemaNoRequired);
+    expect(error).toContain(
+      "workflow_status data is required for a completed report but was not provided",
+    );
+    expect(error).toContain(
+      "the schema declares no required fields, so any object is accepted but an object is still required",
+    );
     expect(error).toContain("Fix every path below, then call workflow_status again:");
     expect(error).toContain("Nothing was reported.");
   });

@@ -250,6 +250,28 @@ export function coAgentReportDataError(issues: readonly string[]): string {
   ].join("\n");
 }
 
+/**
+ * Model-facing tool error for a completed report that omits required `data`.
+ * Names every required field path from the schema so the worker can supply
+ * them in a retry. The bridge returns this before it touches the transport,
+ * so nothing is sent to the parent inbox and the runner never acks a report
+ * it will reject.
+ */
+export function coAgentReportDataMissingError(schema: CoAgentReportSchemaNode): string {
+  const required = schema.required ?? [];
+  const lines =
+    required.length === 0
+      ? [
+          "the schema declares no required fields, so any object is accepted but an object is still required",
+        ]
+      : required.map((name) => `- data.${name}: required property is missing`);
+  return [
+    "workflow_status data is required for a completed report but was not provided. Nothing was reported.",
+    "Fix every path below, then call workflow_status again:",
+    ...lines,
+  ].join("\n");
+}
+
 function schemaNodeIssues(value: unknown, path: string, issues: string[]): void {
   if (!isPlainJsonObject(value)) {
     issues.push(`${path} must be a JSON Schema object`);
