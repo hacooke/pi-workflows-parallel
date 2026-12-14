@@ -14,12 +14,16 @@ import { canonicalJson } from "../src/state/json.js";
 import {
   CO_AGENT_REPORT_SCHEMA_ENV,
   CO_AGENT_REPORT_SCHEMA_MAX_BYTES,
+  coAgentFailedResultDataError,
+  coAgentPlaceholderTerminalMessageError,
   coAgentReportDataError,
   coAgentReportDataMissingError,
   coAgentReportDataIssues,
+  coAgentTerminalMessageIsPlaceholder,
   CO_AGENT_MESSAGE_ONLY_SCHEMA_ENV_VALUE,
   coAgentReportSchemaEnvValue,
   coAgentReportSchemaIssues,
+  normalizeCoAgentTerminalMessage,
   readCoAgentReportSchemaEnv,
 } from "../src/workflows/co-agent/report-schema.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
@@ -374,6 +378,62 @@ describe("report data validation", () => {
     );
     expect(error).toContain("Fix every path below, then call workflow_status again:");
     expect(error).toContain("Nothing was reported.");
+  });
+});
+
+describe("terminal report guards", () => {
+  it("recognises placeholders after documented normalization only", () => {
+    for (const message of [
+      "",
+      "   ",
+      "placeholder",
+      "  PLACEHOLDER  ",
+      "todo",
+      "tbd",
+      "n/a",
+      "N/A",
+      "test",
+      "fixme",
+      "xxx",
+      "message",
+      "<message>",
+      '"placeholder"',
+      "'todo'",
+      "<  n/a  >",
+    ]) {
+      expect(coAgentTerminalMessageIsPlaceholder(message), message).toBe(true);
+    }
+    for (const message of [
+      "done",
+      "finished",
+      "it broke",
+      "could not build",
+      "test failed",
+      "todo list reviewed",
+      "message sent to parent",
+      "<<todo>>",
+      "placeholder plan is attached",
+    ]) {
+      expect(coAgentTerminalMessageIsPlaceholder(message), message).toBe(false);
+    }
+    expect(normalizeCoAgentTerminalMessage("  <Placeholder>  ")).toBe("placeholder");
+    expect(normalizeCoAgentTerminalMessage("  TODO   later  ")).toBe("todo later");
+  });
+
+  it("names the state, the placeholder problem, and the retry in the placeholder error", () => {
+    const error = coAgentPlaceholderTerminalMessageError("failed");
+    expect(error).toContain('workflow_status state "failed" message is an obvious placeholder');
+    expect(error).toContain("Nothing was reported.");
+    expect(error).toContain("call workflow_status again in the same turn");
+  });
+
+  it("suggests completed or a genuine failure without a result payload", () => {
+    const error = coAgentFailedResultDataError();
+    expect(error).toContain("satisfies this step's result contract");
+    expect(error).toContain('state "completed"');
+    expect(error).toContain('state "failed" with a real failure message and no result payload');
+    expect(error).toContain("Nothing was reported.");
+    expect(error).toContain("call workflow_status again in the same turn");
   });
 });
 

@@ -272,6 +272,74 @@ export function coAgentReportDataMissingError(schema: CoAgentReportSchemaNode): 
   ].join("\n");
 }
 
+/**
+ * Terminal messages that describe no outcome: exact matches after
+ * {@link normalizeCoAgentTerminalMessage}. Deliberately narrow so a real short
+ * report such as "done" or "build failed" is never refused.
+ */
+const CO_AGENT_PLACEHOLDER_TERMINAL_MESSAGES: ReadonlySet<string> = new Set([
+  "placeholder",
+  "todo",
+  "tbd",
+  "n/a",
+  "test",
+  "fixme",
+  "xxx",
+  "message",
+]);
+
+/**
+ * Canonical form used by the placeholder guard: trim, lowercase, collapse
+ * internal whitespace, then remove one surrounding `<...>`, `"..."`, or `'...'`
+ * wrapper. Nothing else is stripped, so a real message that merely contains a
+ * placeholder token is accepted.
+ */
+export function normalizeCoAgentTerminalMessage(message: string): string {
+  const collapsed = message.trim().toLowerCase().replace(/\s+/gu, " ");
+  let unwrapped = collapsed;
+  if (collapsed.length >= 2 && collapsed.startsWith("<") && collapsed.endsWith(">")) {
+    unwrapped = collapsed.slice(1, -1);
+  } else {
+    for (const quote of ['"', "'"]) {
+      if (collapsed.length >= 2 && collapsed.startsWith(quote) && collapsed.endsWith(quote)) {
+        unwrapped = collapsed.slice(1, -1);
+        break;
+      }
+    }
+  }
+  return unwrapped.replace(/\s+/gu, " ").trim();
+}
+
+/** True when a terminal message is empty or an obvious placeholder token. */
+export function coAgentTerminalMessageIsPlaceholder(message: string): boolean {
+  const normalized = normalizeCoAgentTerminalMessage(message);
+  return normalized.length === 0 || CO_AGENT_PLACEHOLDER_TERMINAL_MESSAGES.has(normalized);
+}
+
+/**
+ * Model-facing tool error for an obvious placeholder terminal message. Names
+ * the state so the worker can retry with a real outcome description; the
+ * bridge returns this before touching the transport.
+ */
+export function coAgentPlaceholderTerminalMessageError(state: string): string {
+  return [
+    `workflow_status state "${state}" message is an obvious placeholder, not an outcome description. Nothing was reported.`,
+    "Describe what actually happened, then call workflow_status again in the same turn.",
+  ].join("\n");
+}
+
+/**
+ * Model-facing tool error for a `failed` report whose `data` satisfies the
+ * typed result contract: a result payload contradicts a failed state, so the
+ * bridge refuses it and suggests the matching correction. Nothing is sent.
+ */
+export function coAgentFailedResultDataError(): string {
+  return [
+    'workflow_status state "failed" cannot carry data that satisfies this step\'s result contract. Nothing was reported.',
+    'Resend as state "completed" with the same data, or resend state "failed" with a real failure message and no result payload. Then call workflow_status again in the same turn.',
+  ].join("\n");
+}
+
 function schemaNodeIssues(value: unknown, path: string, issues: string[]): void {
   if (!isPlainJsonObject(value)) {
     issues.push(`${path} must be a JSON Schema object`);
