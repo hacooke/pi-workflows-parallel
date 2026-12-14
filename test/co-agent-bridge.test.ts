@@ -908,6 +908,184 @@ describe("workflow_status report schema enforcement", () => {
   });
 });
 
+describe("workflow_status terminal report guards", () => {
+  const REPORT_SCHEMA = {
+    type: "object",
+    properties: {
+      summary: { type: "string", minLength: 1 },
+      findings: { type: "array", items: { type: "object" } },
+    },
+    required: ["summary"],
+    additionalProperties: false,
+  };
+
+  async function withSchema(value: string | undefined, body: () => Promise<void>): Promise<void> {
+    const key = CO_AGENT_REPORT_SCHEMA_ENV;
+    const previous = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    try {
+      await body();
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  }
+
+  it("refuses a placeholder message for every terminal state and sends nothing", async () => {
+    await withSchema(undefined, async () => {
+      const execute = bridgeTool();
+      const placeholders = [
+        "placeholder",
+        "  TODO  ",
+        "tbd",
+        "n/a",
+        "test",
+        "fixme",
+        "xxx",
+        "message",
+        "<message>",
+        '"placeholder"',
+      ];
+      for (const state of ["completed", "failed", "aborted", "cancelled"]) {
+        for (const message of placeholders) {
+          const result = await execute(`call-placeholder-${state}-${message}`, { state, message });
+          expect(result.isError, `${state} ${message}`).toBe(true);
+          const text = result.content[0]?.text ?? "";
+          expect(text).toContain(
+            `workflow_status state "${state}" message is an obvious placeholder`,
+          );
+          expect(text).toContain("Nothing was reported.");
+          expect(text).toContain("call workflow_status again in the same turn");
+          expect(await drainParent(), `${state} ${message}`).toHaveLength(0);
+          expect(fake.prompts, `${state} ${message}`).toHaveLength(0);
+        }
+      }
+    });
+  });
+
+  it("refuses an empty or whitespace-only terminal message for every state and sends nothing", async () => {
+    await withSchema(undefined, async () => {
+      const execute = bridgeTool();
+      for (const state of ["completed", "failed", "aborted", "cancelled"]) {
+        for (const message of ["", "   \n\t "]) {
+          const result = await execute(`call-empty-${state}`, { state, message });
+          expect(result.isError).toBe(true);
+          expect(result.content[0]?.text).toContain(
+            `workflow_status state "${state}" needs a non-empty message`,
+          );
+          expect(await drainParent()).toHaveLength(0);
+          expect(fake.prompts).toHaveLength(0);
+        }
+      }
+    });
+  });
+
+  it("refuses a completed report with a placeholder message and sends nothing", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-completed-placeholder", {
+        state: "completed",
+        message: "placeholder",
+        data: { summary: "all done" },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("is an obvious placeholder");
+      expect(await drainParent()).toHaveLength(0);
+      expect(fake.prompts).toHaveLength(0);
+    });
+  });
+
+  it("refuses a failed report whose data satisfies the typed result schema", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-failed-valid-data", {
+        state: "failed",
+        message: "planning stopped",
+        data: { summary: "the complete plan" },
+      });
+      expect(result.isError).toBe(true);
+      const text = result.content[0]?.text ?? "";
+      expect(text).toContain("satisfies this step's result contract");
+      expect(text).toContain('state "completed"');
+      expect(text).toContain('state "failed" with a real failure message and no result payload');
+      expect(text).toContain("Nothing was reported.");
+      expect(text).toContain("call workflow_status again in the same turn");
+      expect(await drainParent()).toHaveLength(0);
+      expect(fake.prompts).toHaveLength(0);
+    });
+  });
+
+  it("sends a failed report with non-conforming diagnostics data", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const data = { summary: 7, diagnostics: ["planner timed out"] };
+      const result = await execute("call-failed-diagnostics", {
+        state: "failed",
+        message: "planner timed out before producing a plan",
+        data,
+      });
+      expect(result.isError).toBeUndefined();
+      const messages = await drainParent();
+      expect(messages).toHaveLength(1);
+      expect(JSON.parse(messages[0]?.body ?? "")).toEqual({
+        schema: CO_AGENT_REPORT_SCHEMA,
+        state: "failed",
+        message: "planner timed out before producing a plan",
+        data,
+      });
+    });
+  });
+
+  it("sends a failed report with no data", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const result = await execute("call-failed-no-data", {
+        state: "failed",
+        message: "planner timed out before producing a plan",
+      });
+      expect(result.isError).toBeUndefined();
+      const messages = await drainParent();
+      expect(messages).toHaveLength(1);
+      expect(JSON.parse(messages[0]?.body ?? "")).toEqual({
+        schema: CO_AGENT_REPORT_SCHEMA,
+        state: "failed",
+        message: "planner timed out before producing a plan",
+      });
+    });
+  });
+
+  it("lets a refused failed report be corrected to completed with one parent message", async () => {
+    await withSchema(canonicalJson(REPORT_SCHEMA), async () => {
+      const execute = bridgeTool();
+      const data = { summary: "the complete plan", findings: [{ path: "a.ts" }] };
+      const refused = await execute("call-failed-corrected", {
+        state: "failed",
+        message: "planning failed",
+        data,
+      });
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0]?.text).toContain('state "completed"');
+      expect(await drainParent()).toHaveLength(0);
+
+      const accepted = await execute("call-completed-corrected", {
+        state: "completed",
+        message: "plan ready",
+        data,
+      });
+      expect(accepted.isError).toBeUndefined();
+      const messages = await drainParent();
+      expect(messages).toHaveLength(1);
+      expect(JSON.parse(messages[0]?.body ?? "")).toEqual({
+        schema: CO_AGENT_REPORT_SCHEMA,
+        state: "completed",
+        message: "plan ready",
+        data,
+      });
+    });
+  });
+});
+
 describe("child session identity report", () => {
   const sessionDir = path.join(os.tmpdir(), "piw-co-agent-bridge-sessions", "run-1");
   const sessionFile = path.join(sessionDir, "2026-12-12T10-00-00-000Z_child.jsonl");

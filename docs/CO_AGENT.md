@@ -381,6 +381,43 @@ shape or size.
 reports `blocked` and then goes idle without a terminal report is subject to
 the missing-report policy.
 
+### Terminal report guards
+
+The child bridge refuses two contradictory terminal reports at the source,
+before any transport call, so the parent inbox stays empty and nothing is acked
+or committed. Both return a retryable tool error, and both are checked before
+the first-terminal-report-wins rule applies.
+
+- **Placeholder message.** For every terminal state (`completed`, `failed`,
+  `aborted`, `cancelled`), the message is normalized by trimming, lowercasing,
+  collapsing internal whitespace, and removing one surrounding `<...>`,
+  `"..."`, or `'...'` wrapper. The exact normalized set `placeholder`, `todo`,
+  `tbd`, `n/a`, `test`, `fixme`, `xxx`, `message` (so `<message>` too) is
+  refused as an obvious placeholder; an empty or whitespace-only message keeps
+  the existing non-empty message error. Matching is exact, so a real message
+  such as `test failed` or `todo list reviewed` is accepted. The error names
+  the state, says the message is an obvious placeholder, states `Nothing was
+reported.`, and says to call `workflow_status` again in the same turn.
+  Progress messages are unchanged.
+- **Failed report carrying a valid result payload.** This guard applies only
+  when the node declares a typed `reportSchema`, the state is `failed`, `data`
+  is present, and `data` satisfies that schema. A payload satisfying the
+  result contract contradicts `failed`, so the bridge refuses it with a
+  retryable tool error stating the data satisfies this step's result contract
+  and that `Nothing was reported.`, then suggests resending as `completed` with
+  the same data, or resending `failed` with a real failure message and no
+  result payload. Nothing is sent. A `failed` report with legitimate failure
+  diagnostics whose `data` does not satisfy the schema is still sent, and a
+  `failed` report with no `data` is still sent. A real non-placeholder
+  `failed` message is never refused merely because `data` is present. If both
+  guards match, the placeholder-message error is returned first and still
+  sends nothing.
+
+Message-only and undeclared nodes are unchanged, completed-report schema
+validation is not weakened, and the first-terminal-report-wins rule, the
+`pi-workflows.co-agent-report.v1` identifier, and the schema subset are
+unchanged. No schema identifier or v2 contract is added.
+
 The generic `message_co_agent_parent` tool remains available for questions and
 steering. A plain-text message sent as type `report` is accepted as a terminal
 `completed` report whose message is the trimmed body and whose `data` is
@@ -442,10 +479,13 @@ Enforcement has three parts, and the prompt is not one of them:
    the node is invalid. Before sending a **completed** report, the
    `workflow_status` bridge validates `data` against the typed schema and returns
    a tool error that names **every** failing path with the constraint it broke.
-   Nothing invalid is sent, acked, or committed, so the model can correct the
-   value and call the tool again in the same turn. Progress reports publish
-   updates; their `data` is not the final report and is not checked against the
-   typed schema. A message-only node rejects `data` in every state.
+   It also refuses a `failed` report whose present `data` satisfies the schema,
+   and an obvious placeholder terminal message for any terminal state; see
+   [Terminal report guards](#terminal-report-guards). Nothing invalid is sent,
+   acked, or committed, so the model can correct the value and call the tool
+   again in the same turn. Progress reports publish updates; their `data` is not
+   the final report and is not checked against the typed schema. A message-only
+   node rejects `data` in every state.
 2. **The engine.** The same validator runs again on the raw payload before
    `validate` and before the terminal commit, and on the replay path of an accepted
    report. A bridge that is missing, bypassed, or older than the node contract

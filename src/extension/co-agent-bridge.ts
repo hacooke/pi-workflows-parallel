@@ -33,9 +33,12 @@ import {
 } from "../workflows/co-agent/report-contract.js";
 import {
   CO_AGENT_REPORT_SCHEMA_ENV,
+  coAgentFailedResultDataError,
+  coAgentPlaceholderTerminalMessageError,
   coAgentReportDataError,
   coAgentReportDataIssues,
   coAgentReportDataMissingError,
+  coAgentTerminalMessageIsPlaceholder,
   readCoAgentReportSchemaEnv,
 } from "../workflows/co-agent/report-schema.js";
 import {
@@ -68,11 +71,11 @@ export type CoAgentReportValidation =
 /**
  * Validate one `workflow_status` call and build the wire report.
  *
- * Checks: known state, string message, bounded message size, non-empty message
- * for terminal states, plain JSON `data`, and bounded `data` size. A message
- * that trims to empty is omitted, because the durable store rejects an empty
- * message for every state: the bridge must never accept a report the runner
- * cannot record.
+ * Checks: known state, string message, bounded message size, non-empty and
+ * non-placeholder message for terminal states, plain JSON `data`, and bounded
+ * `data` size. A message that trims to empty is omitted, because the durable
+ * store rejects an empty message for every state: the bridge must never accept
+ * a report the runner cannot record.
  */
 export function buildCoAgentReport(input: unknown): CoAgentReportValidation {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
@@ -115,6 +118,9 @@ export function buildCoAgentReport(input: unknown): CoAgentReportValidation {
       return invalid(
         `workflow_status state "${state}" needs a non-empty message describing the outcome.`,
       );
+    }
+    if (coAgentTerminalMessageIsPlaceholder(message)) {
+      return invalid(coAgentPlaceholderTerminalMessageError(state));
     }
     const report: CoAgentReport = {
       schema: CO_AGENT_REPORT_SCHEMA,
@@ -414,9 +420,11 @@ type ToolResult<T> = { ok: true; value: T } | { ok: false; error: string };
  * absent value fails closed: a node without a declaration is invalid, so the
  * bridge must not accept data the runner would reject.
  *
- * The typed check covers the `completed` report's `data`, not progress payloads:
- * progress updates describe the work in flight, while the schema describes the
- * final structured result. A message-only opt-out rejects `data` in every state,
+ * The typed check covers the `completed` report's `data` and refuses a `failed`
+ * report whose present `data` satisfies the schema, because a result payload
+ * contradicts a failed state. Progress payloads are not checked: progress
+ * updates describe the work in flight, while the schema describes the final
+ * structured result. A message-only opt-out rejects `data` in every state,
  * because the node accepts no structured payload at all.
  *
  * An environment value that cannot be read is an error, never a silent pass: the
@@ -438,6 +446,10 @@ export function checkReportSchema(
   }
   if (read.mode === "undeclared") {
     return report.data === undefined ? undefined : coAgentMissingReportSchemaDataError();
+  }
+  if (report.state === "failed" && report.data !== undefined) {
+    const issues = coAgentReportDataIssues(read.schema, report.data);
+    return issues.length === 0 ? coAgentFailedResultDataError() : undefined;
   }
   if (report.state !== "completed") return undefined;
   if (report.data === undefined) return coAgentReportDataMissingError(read.schema);
