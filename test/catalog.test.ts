@@ -24,6 +24,7 @@ describe("BuiltinWorkflowCatalog", () => {
     expect(builtinWorkflowCatalog.get("plan-approval")?.revision).toBe("4");
     expect(builtinWorkflowCatalog.get("sanity-check")?.revision).toBe("6");
     expect(builtinWorkflowCatalog.get("build")?.revision).toBe("1");
+    expect(builtinWorkflowCatalog.get("ui-build")?.revision).toBe("1");
   });
 
   it("rejects unfinished Sanity Check revision 3 with restart guidance", () => {

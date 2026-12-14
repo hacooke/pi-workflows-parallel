@@ -21,10 +21,6 @@
  * rather than silently ignored.
  */
 
-import { execFile } from "node:child_process";
-import { statSync } from "node:fs";
-import path from "node:path";
-import { promisify } from "node:util";
 import {
   action,
   coAgent,
@@ -32,25 +28,14 @@ import {
   defineWorkflow,
   idempotentEffect,
 } from "../workflows/definition.js";
-import {
-  choice,
-  defineHumanChoices,
-  humanDecision,
-  humanDecisionEdge,
-  textInput,
-} from "../workflows/human-decision.js";
+import { humanDecision, humanDecisionEdge } from "../workflows/human-decision.js";
 import type {
   DecisionPresentation,
-  HumanDecisionResponse,
   WorkflowActionContext,
   WorkflowNodeContext,
 } from "../workflows/types.js";
 import {
-  BUILD_FINDING_SEVERITIES,
-  BUILD_NON_BLANK_TEXT_PATTERN,
-  BUILD_RELATIVE_PATH_PATTERN,
   BUILD_REPORT_SCHEMA,
-  BUILD_REVIEW_VERDICTS,
   firstLine,
   parseBuildAccepted,
   parseBuildBlocked,
@@ -62,7 +47,6 @@ import {
   parseBuildStopped,
   parseBuildUnaccepted,
   parseBuildVerification,
-  record,
   type BuildAccepted,
   type BuildAuthority,
   type BuildBlocked,
@@ -80,8 +64,34 @@ import {
   type BuildUnaccepted,
   type BuildVerification,
 } from "./build-contract.js";
-
-const execFileAsync = promisify(execFile);
+import {
+  scopedPlanChoices,
+  scopedReviewChoices,
+  type ScopedPlanChoice,
+  type ScopedReviewChoice,
+} from "./scoped-change/gates.js";
+import { captureRepositoryBaseline, commitAcceptedChangeFor } from "./scoped-change/git.js";
+import {
+  implementerPromptFor,
+  plannerPromptFor,
+  reviewerPromptFor,
+  testerPromptFor,
+} from "./scoped-change/prompts.js";
+import {
+  decisionFromFor,
+  failureCount,
+  humanChoiceCount,
+  humanChoiceInputs,
+  reportData,
+  responseInputText,
+  roundCountsFor,
+} from "./scoped-change/repair.js";
+import {
+  IMPLEMENTATION_SCHEMA,
+  PLAN_SCHEMA,
+  REVIEW_SCHEMA,
+  VERIFICATION_SCHEMA,
+} from "./scoped-change/reports.js";
 
 const COMMIT_MARKER = "Pi-Build-Run: ";
 
@@ -92,212 +102,14 @@ const REVIEW_NODE = "review";
 const PLAN_GATE = "approvePlan";
 const REVIEW_GATE = "humanReview";
 
-/**
- * Report schemas are the contract the child `workflow_status` tool enforces, so
- * every rule the authored validator applies must be expressible here. One
- * shared source per constraint: the same pattern and enum lists the parsers
- * use, so a report the tool accepts is never rejected after the ack.
- */
-const TEXT_SCHEMA = {
-  type: "string",
-  minLength: 1,
-  pattern: BUILD_NON_BLANK_TEXT_PATTERN,
-} as const;
+export type BuildPlanChoice = ScopedPlanChoice;
+export type BuildReviewChoice = ScopedReviewChoice;
 
-const PATH_SCHEMA = {
-  type: "string",
-  minLength: 1,
-  pattern: BUILD_RELATIVE_PATH_PATTERN,
-} as const;
-
-/**
- * One `if`/`then` conditional schema node. Built from entries so the authored
- * object is never a thenable.
- */
-function conditional(
-  condition: Record<string, unknown>,
-  consequence: Record<string, unknown>,
-): Record<string, unknown> {
-  return Object.fromEntries([
-    ["type", "object"],
-    ["if", condition],
-    // `then` is the JSON Schema keyword, not a thenable property of this object.
-    // oxlint-disable-next-line unicorn/no-thenable
-    ["then", consequence],
-  ]);
-}
-
-const PLAN_SCHEMA = {
-  type: "object",
-  properties: {
-    summary: TEXT_SCHEMA,
-    steps: { type: "array", items: TEXT_SCHEMA, minItems: 1 },
-    files: { type: "array", items: TEXT_SCHEMA },
-    tests: { type: "array", items: TEXT_SCHEMA },
-    risks: { type: "array", items: TEXT_SCHEMA },
-  },
-  required: ["summary", "steps", "files", "tests", "risks"],
-  additionalProperties: false,
-} as const;
-
-const IMPLEMENTATION_SCHEMA = {
-  type: "object",
-  properties: {
-    summary: TEXT_SCHEMA,
-    changedFiles: { type: "array", items: PATH_SCHEMA },
-    notes: { type: "array", items: TEXT_SCHEMA },
-  },
-  required: ["summary", "changedFiles", "notes"],
-  additionalProperties: false,
-} as const;
-
-const CHECK_SCHEMA = {
-  type: "object",
-  properties: {
-    command: TEXT_SCHEMA,
-    exitCode: { type: "integer" },
-    summary: TEXT_SCHEMA,
-  },
-  required: ["command", "exitCode", "summary"],
-  additionalProperties: false,
-} as const;
-
-/**
- * `passed: true` requires at least one command, expressed as a conditional so
- * the child tool rejects it. The companion rule "a passing report cannot carry a
- * non-zero exit code" compares two fields across the object and array, which this
- * JSON Schema subset cannot express; `parseBuildVerification` keeps that one
- * check, and the tester prompt states it.
- */
-const VERIFICATION_SCHEMA = {
-  type: "object",
-  properties: {
-    passed: { type: "boolean" },
-    commands: { type: "array", items: CHECK_SCHEMA, minItems: 1 },
-    notes: { type: "array", items: TEXT_SCHEMA },
-  },
-  required: ["passed", "commands", "notes"],
-  additionalProperties: false,
-  allOf: [
-    conditional(
-      {
-        type: "object",
-        properties: { passed: { type: "boolean", enum: [true] } },
-        required: ["passed"],
-      },
-      {
-        type: "object",
-        properties: { commands: { type: "array", minItems: 1 } },
-        required: ["commands"],
-      },
-    ),
-  ],
-} as const;
-
-const FINDING_SCHEMA = {
-  type: "object",
-  properties: {
-    path: PATH_SCHEMA,
-    severity: { type: "string", enum: [...BUILD_FINDING_SEVERITIES] },
-    summary: TEXT_SCHEMA,
-  },
-  required: ["path", "severity", "summary"],
-  additionalProperties: false,
-} as const;
-
-const REVIEW_SCHEMA = {
-  type: "object",
-  properties: {
-    verdict: { type: "string", enum: [...BUILD_REVIEW_VERDICTS] },
-    summary: TEXT_SCHEMA,
-    findings: { type: "array", items: FINDING_SCHEMA },
-  },
-  required: ["verdict", "summary", "findings"],
-  additionalProperties: false,
-  allOf: [
-    conditional(
-      {
-        type: "object",
-        properties: { verdict: { type: "string", enum: ["changes_requested"] } },
-        required: ["verdict"],
-      },
-      {
-        type: "object",
-        properties: { findings: { type: "array", minItems: 1 } },
-        required: ["findings"],
-      },
-    ),
-    conditional(
-      {
-        type: "object",
-        properties: { verdict: { type: "string", enum: ["approve"] } },
-        required: ["verdict"],
-      },
-      {
-        type: "object",
-        properties: {
-          findings: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                severity: { type: "string", enum: ["warning", "info"] },
-              },
-              required: ["severity"],
-            },
-          },
-        },
-        required: ["findings"],
-      },
-    ),
-  ],
-} as const;
-
-export type BuildPlanChoice = "continue" | "replan" | "stop";
-export type BuildReviewChoice = "accept" | "changes" | "stop";
-
-const planChoices = defineHumanChoices({
-  continue: choice({ label: "Continue with this plan" }),
-  replan: choice({
-    label: "Replan",
-    input: textInput({
-      name: "instructions",
-      prompt: "What should the plan change?",
-      minLength: 1,
-      maxLength: 4_000,
-    }),
-  }),
-  stop: choice({ label: "Stop without implementing" }),
-});
-
-const reviewChoices = defineHumanChoices({
-  accept: choice({ label: "Accept the reviewed change" }),
-  changes: choice({
-    label: "Request changes",
-    input: textInput({
-      name: "instructions",
-      prompt: "What should change?",
-      minLength: 1,
-      maxLength: 4_000,
-    }),
-  }),
-  stop: choice({ label: "Stop without keeping more work" }),
-});
+const planChoices = scopedPlanChoices;
+const reviewChoices = scopedReviewChoices;
 
 function buildInput(context: WorkflowNodeContext): BuildInput {
   return context.input as BuildInput;
-}
-
-/** Validated data from one completed co-agent node. */
-function reportData(context: WorkflowNodeContext, nodeId: string): unknown {
-  const report = record(context.outputs[nodeId], `${nodeId} co-agent result`);
-  if (report.state !== "completed") {
-    throw new Error(`${nodeId} co-agent result state must be completed`);
-  }
-  if (report.data === undefined) {
-    throw new Error(`${nodeId} co-agent result has no report data`);
-  }
-  return report.data;
 }
 
 function planOutput(context: WorkflowNodeContext): BuildPlan | undefined {
@@ -324,90 +136,24 @@ function reviewOutput(context: WorkflowNodeContext): BuildReview | undefined {
     : parseBuildReview(reportData(context, REVIEW_NODE));
 }
 
-function visitCount(context: WorkflowNodeContext, nodeId: string): number {
-  return context.state.steps.filter((step) => step.nodeId === nodeId).length;
-}
-
 function roundCounts(context: WorkflowNodeContext): BuildRounds {
-  return {
-    plan: visitCount(context, PLAN_NODE),
-    implement: visitCount(context, IMPLEMENT_NODE),
-    verify: visitCount(context, VERIFY_NODE),
-    review: visitCount(context, REVIEW_NODE),
-  };
+  return roundCountsFor(context, {
+    plan: PLAN_NODE,
+    implement: IMPLEMENT_NODE,
+    verify: VERIFY_NODE,
+    review: REVIEW_NODE,
+  });
 }
 
-/** Structured `data` of one completed co-agent step record, when it has any. */
-function completedData(output: unknown): unknown {
-  if (output === null || typeof output !== "object" || Array.isArray(output)) return undefined;
-  const result = output as Record<string, unknown>;
-  if (result.state !== "completed") return undefined;
-  return result.data;
-}
-
-/**
- * How many recorded steps of one node produced a report that matches a failure
- * predicate.
- *
- * The repair bound counts outcomes, not node visits: a passing verification or
- * an approving review never consumes a repair, and a person's `changes` answer
- * consumes one review round. Data that no longer parses cannot be counted and
- * is skipped; such a step could not have been accepted in the first place.
- */
-function failureCount<T>(
-  context: WorkflowNodeContext,
-  nodeId: string,
-  parse: (value: unknown) => T,
-  isFailure: (value: T) => boolean,
-): number {
-  let count = 0;
-  for (const step of context.state.steps) {
-    if (step.nodeId !== nodeId) continue;
-    const data = completedData(step.output);
-    if (data === undefined) continue;
-    try {
-      if (isFailure(parse(data))) count += 1;
-    } catch {
-      continue;
-    }
-  }
-  return count;
-}
-
-function countHumanChangeRounds(context: WorkflowNodeContext): number {
-  return context.state.steps.filter((step) => {
-    if (step.nodeId !== REVIEW_GATE) return false;
-    const response = step.output as { choice?: unknown } | null;
-    return response !== null && typeof response === "object" && response.choice === "changes";
-  }).length;
-}
-
-/**
- * Person replan requests, oldest first.
- *
- * The count is what bounds the plan gate; the instructions are what a
- * `plan-blocked` report can quote, so the blocker names the plan changes that
- * were actually asked for instead of restating a visit count.
- */
+/** Person replan requests, oldest first. */
 function planReplanRequests(context: WorkflowNodeContext): string[] {
-  const requests: string[] = [];
-  for (const step of context.state.steps) {
-    if (step.nodeId !== PLAN_GATE) continue;
-    const response = step.output as
-      | { choice?: unknown; input?: { instructions?: unknown } }
-      | null
-      | undefined;
-    if (response === null || typeof response !== "object" || response.choice !== "replan") {
-      continue;
-    }
-    const instructions = response.input?.instructions;
-    requests.push(
-      typeof instructions === "string" && instructions.trim().length > 0
-        ? instructions.trim()
-        : "no instructions were recorded for this replan request",
-    );
-  }
-  return requests;
+  return humanChoiceInputs(
+    context,
+    PLAN_GATE,
+    "replan",
+    "instructions",
+    "no instructions were recorded for this replan request",
+  );
 }
 
 /**
@@ -433,190 +179,71 @@ function repairCounts(context: WorkflowNodeContext): BuildRepairs {
       parseBuildReview,
       (review) => review.verdict === "changes_requested",
     ),
-    humanChangeRounds: countHumanChangeRounds(context),
+    humanChangeRounds: humanChoiceCount(context, REVIEW_GATE, ["changes"]),
   };
 }
 
-/**
- * One receipt-to-decision mapping for both human gates.
- *
- * The durable checkpoint output is the answer; the run receipt adds provenance
- * only when that receipt belongs to this gate, so a later gate can never
- * relabel an earlier decision.
- */
 function decisionFrom(context: WorkflowNodeContext, nodeId: string, label: string): BuildDecision {
-  const response = context.outputs[nodeId] as HumanDecisionResponse | undefined;
-  if (response === undefined || typeof response.choice !== "string") {
-    throw new Error(`build ${label} decision is missing`);
-  }
-  const receipt = context.state.humanDecision;
-  const provenance = receipt?.nodeId === nodeId ? receipt.provenance : undefined;
-  return {
-    choice: response.choice,
-    ...(provenance === undefined ? {} : { provenance }),
-    ...(response.input === undefined ? {} : { input: { ...response.input } }),
-  };
+  return decisionFromFor(context, nodeId, "build", label);
 }
 
-/** Human instructions recorded for one gate, when the choice carried text. */
 function responseInstructions(context: WorkflowNodeContext, nodeId: string): string | undefined {
-  const response = context.outputs[nodeId] as HumanDecisionResponse | undefined;
-  const value = response?.input?.instructions;
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
-function authoritySummary(authority: BuildAuthority): string {
-  return `commit=${authority.commit}; push=${authority.push}; openPullRequest=${authority.openPullRequest}; merge=${authority.merge}; release=${authority.release}; deploy=${authority.deploy}`;
+  return responseInputText(context, nodeId, "instructions");
 }
 
 function projectCwd(context: WorkflowNodeContext): string {
   return buildInput(context).projectCwd;
 }
 
-/**
- * Shared worker rules. Every worker runs alone in the run's project directory
- * and never performs the workflow-owned publication step.
- */
-function workerRules(context: WorkflowNodeContext): string[] {
-  const input = buildInput(context);
-  return [
-    `You work alone in this existing project directory: ${input.projectCwd}`,
-    `Base branch for comparison: ${input.baseBranch}`,
-    `Task: ${input.task}`,
-    `Scope: ${input.scope}`,
-    `Authority for this run: ${authoritySummary(input.authority)}`,
-    "The workflow owns publication. Do not run git commit, push, merge, release, or deploy commands, and do not switch branches or create worktrees.",
-    "Do not start or control another workflow. Do not touch repositories outside the scope above.",
-  ];
+function plannerPrompt(context: WorkflowNodeContext): string {
+  return plannerPromptFor({
+    label: "build",
+    input: buildInput(context),
+    previousPlan: planOutput(context),
+    instructions: responseInstructions(context, "approvePlan"),
+  });
 }
 
-const REPORT_RULES = [
-  "Reporting contract:",
-  '- Use the workflow_status tool while you work, with state "working", or "blocked" when a decision is genuinely required.',
-  '- Finish with exactly one terminal report: state "completed" with a message and the data object described below, or state "failed" with the reason you could not complete the step.',
-  "- A chat reply, an idle pause, or stopping without a report is not a result.",
-  "- Do not call workflow_status again after a terminal report.",
-];
-
-function plannerPrompt(context: WorkflowNodeContext): string {
-  const input = buildInput(context);
-  const previousPlan = planOutput(context);
-  const instructions = responseInstructions(context, "approvePlan");
-  return [
-    "You are the planner for one scoped build.",
-    ...workerRules(context),
-    "",
-    "Read the repository before planning. Do not create, modify, delete, or move a file. Your tools are read-only except for search, so they cannot edit; keep it that way and do not work around them.",
-    "Produce a concrete plan that another worker can implement without guessing.",
-    "",
-    ...(previousPlan === undefined
-      ? []
-      : [
-          "Your previous plan:",
-          JSON.stringify(previousPlan),
-          ...(instructions === undefined
-            ? []
-            : ["The person answering the plan gate asked for these exact changes:", instructions]),
-          "",
-        ]),
-    ...REPORT_RULES,
-    "Report every file you expect to change and every test the verifier should run.",
-    "When the repository has no test tooling, name that fallback in tests instead of leaving the list empty: a command that can actually run here, for example node --experimental-strip-types -e '<runtime assertion>' against the changed code, or a direct runtime assertion, and say in risks that no configured check command exists. Never name a command the repository cannot run, and never leave tests empty when the change is verifiable.",
-    `The run title is: build: ${firstLine(input.task)}`,
-  ].join("\n");
+function implementerPlanLabel(input: BuildInput): string {
+  return input.approvalMode === "none" || !input.requirePlanApproval
+    ? "The planner's plan (no person approved it; it is the planner worker's report):"
+    : "Approved plan:";
 }
 
 function implementerPrompt(context: WorkflowNodeContext): string {
-  const input = buildInput(context);
   const plan = planOutput(context);
   const verification = verificationOutput(context);
   const review = reviewOutput(context);
-  const instructions = responseInstructions(context, "humanReview");
-  // The plan is called approved only when a person actually approved it at the
-  // plan gate. An `approvalMode: "none"` run never has one.
-  const planLabel =
-    input.approvalMode === "none" || !input.requirePlanApproval
-      ? "The planner's plan (no person approved it; it is the planner worker's report):"
-      : "Approved plan:";
-  return [
-    "You are the implementer for one scoped build.",
-    ...workerRules(context),
-    "",
-    "Implement the plan in this directory. Edit only files the task needs, keep the change focused, and run the checks you can run while you work.",
-    "Collect the full set of files this run changed, including files changed in an earlier round. Do not leave unreported edits behind.",
-    "",
-    ...(plan === undefined ? [] : [planLabel, JSON.stringify(plan), ""]),
-    ...(verification === undefined || verification.passed
-      ? []
-      : [
-          "The previous verification failed. Fix these exact results:",
-          JSON.stringify(verification),
-          "",
-        ]),
-    ...(review === undefined || review.verdict === "approve"
-      ? []
-      : ["The previous review requested changes:", JSON.stringify(review), ""]),
-    ...(instructions === undefined
-      ? []
-      : ["The person reviewing the change requested this:", instructions, ""]),
-    ...REPORT_RULES,
-    "Do not claim a check you did not run. The tester verifies independently.",
-    `The run title is: build: ${firstLine(input.task)}`,
-  ].join("\n");
+  return implementerPromptFor({
+    label: "build",
+    input: buildInput(context),
+    plan,
+    planLabel: implementerPlanLabel(buildInput(context)),
+    verification,
+    verificationPassed: verification?.passed,
+    review,
+    reviewApproved: review?.verdict === "approve",
+    instructions: responseInstructions(context, "humanReview"),
+  });
 }
 
 function testerPrompt(context: WorkflowNodeContext): string {
-  const input = buildInput(context);
-  const plan = planOutput(context);
-  const implementation = implementationOutput(context);
-  return [
-    "You are the independent tester for one scoped build.",
-    ...workerRules(context),
-    "",
-    "Verify the current working tree against the plan and the task. You may run repository checks, tests, and read-only git inspection.",
-    "Your tools include bash only so you can run tests and inspect the tree; the allowlist cannot restrict bash to read-only commands, so this is prompt-only enforcement.",
-    "Editing is forbidden in this step: never use bash, or any other tool, to create, modify, delete, or move a file. Do not fix failures yourself. Do not install new dependencies, change git state, or run publication commands.",
-    "Run the plan's tests that apply to this change, plus the repository's own relevant check command. Record the exact command and its exit code.",
-    "No-tooling fallback: when the repository has no test tooling — no test runner, no package.json test script, and no configured check command — do not invent a command that cannot run. Verify the change with a command that actually runs and exits 0, for example node --experimental-strip-types -e '<runtime assertion>' against the changed code, or a direct runtime assertion.",
-    "State plainly in notes which form of verification you used and why the repository had no check command to run.",
-    "Never list a command whose exit code was non-zero in a passed:true report: the workflow refuses a passing report that carries a non-zero exit. If a probe you tried exited non-zero, either report passed false with that real exit code or leave the probe out of commands and explain in notes why it was not a valid check.",
-    "",
-    ...(plan === undefined ? [] : ["Plan under test:", JSON.stringify(plan), ""]),
-    ...(implementation === undefined
-      ? []
-      : ["Implementer report:", JSON.stringify(implementation), ""]),
-    ...REPORT_RULES,
-    "Set passed to true only when every command you report exited 0 and the plan's tests were actually exercised. Use passed false with the real failing exit codes otherwise.",
-    `The run title is: build: ${firstLine(input.task)}`,
-  ].join("\n");
+  return testerPromptFor({
+    label: "build",
+    input: buildInput(context),
+    plan: planOutput(context),
+    implementation: implementationOutput(context),
+  });
 }
 
 function reviewerPrompt(context: WorkflowNodeContext): string {
-  const input = buildInput(context);
-  const plan = planOutput(context);
-  const implementation = implementationOutput(context);
-  const verification = verificationOutput(context);
-  return [
-    "You are the reviewer for one scoped build. Review only; do not edit files.",
-    ...workerRules(context),
-    "",
-    `Review the working tree against ${input.baseBranch}, the plan, and the task. Use read-only git inspection, for example git diff ${input.baseBranch}.`,
-    "Your tools include bash only so you can inspect the diff and run checks; the allowlist cannot restrict bash to read-only commands, so this is prompt-only enforcement.",
-    "Editing is forbidden in this step: never use bash, or any other tool, to create, modify, delete, or move a file.",
-    "Check correctness, scope, tests, and risks. Report concrete findings with a repository-relative path.",
-    "Use severity error for a defect that must block acceptance, warning for a real concern that does not block, and info for context.",
-    "Approve only when there is no error finding and the change is ready for a person to accept.",
-    "",
-    ...(plan === undefined ? [] : ["Plan:", JSON.stringify(plan), ""]),
-    ...(implementation === undefined
-      ? []
-      : ["Implementer report:", JSON.stringify(implementation), ""]),
-    ...(verification === undefined ? [] : ["Verification:", JSON.stringify(verification), ""]),
-    ...REPORT_RULES,
-    'Use verdict "changes_requested" with at least one finding whenever an error finding remains.',
-    "Every finding path is repository-relative, with no absolute form and no '..' segment.",
-    `The run title is: build: ${firstLine(input.task)}`,
-  ].join("\n");
+  return reviewerPromptFor({
+    label: "build",
+    input: buildInput(context),
+    plan: planOutput(context),
+    implementation: implementationOutput(context),
+    verification: verificationOutput(context),
+  });
 }
 
 function planPresentation(context: WorkflowNodeContext): DecisionPresentation {
@@ -1062,245 +689,20 @@ function unacceptedReport(context: WorkflowNodeContext): BuildUnaccepted {
   };
 }
 
-/** Find this run's own commit near the head, so a retried attempt adopts it. */
-async function findRunCommit(
-  cwd: string,
-  marker: string,
-  signal: AbortSignal,
-): Promise<string | undefined> {
-  const revision = await git(
-    cwd,
-    ["log", "-1", "--format=%H", "--fixed-strings", `--grep=${marker}`],
-    signal,
-  ).catch(() => "");
-  return revision.length === 0 ? undefined : revision;
+async function repositoryBaseline(context: WorkflowNodeContext) {
+  return await captureRepositoryBaseline(projectCwd(context), context.signal);
 }
 
-/** Run one git command in the project directory and return trimmed stdout. */
-async function git(cwd: string, args: string[], signal: AbortSignal): Promise<string> {
-  const result = await execFileAsync("git", args, {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 2_000_000,
-    timeout: 60_000,
-    signal,
-  });
-  return result.stdout.trim();
-}
-
-/** NUL-separated git output as a list, for paths that may contain spaces. */
-async function gitPaths(cwd: string, args: string[], signal: AbortSignal): Promise<string[]> {
-  const result = await execFileAsync("git", args, {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 2_000_000,
-    timeout: 60_000,
-    signal,
-  });
-  return result.stdout.split("\u0000").filter((entry) => entry.length > 0);
-}
-
-/**
- * The pre-workflow HEAD and branch.
- *
- * A worker has `bash`, so "no git write by workers" cannot be a prompt-only
- * rule. Recording HEAD before the first edit lets the commit step refuse a
- * history that moved without the workflow moving it.
- */
-type RepositoryBaseline = { head: string; branch: string };
-
-function parseBaseline(value: unknown): RepositoryBaseline {
-  const baseline = record(value, "build repository baseline");
-  const head = baseline.head;
-  const branch = baseline.branch;
-  if (typeof head !== "string" || head.trim().length === 0) {
-    throw new Error("build repository baseline head must be a non-empty string");
-  }
-  if (typeof branch !== "string" || branch.trim().length === 0) {
-    throw new Error("build repository baseline branch must be a non-empty string");
-  }
-  return { head: head.trim(), branch: branch.trim() };
-}
-
-async function repositoryBaseline(context: WorkflowNodeContext): Promise<RepositoryBaseline> {
-  const cwd = projectCwd(context);
-  return {
-    head: await git(cwd, ["rev-parse", "HEAD"], context.signal),
-    branch: await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], context.signal),
-  };
-}
-
-/** A reported path that may be committed: a regular file or a tracked path. */
-type ReportedPaths = {
-  files: string[];
-  directories: string[];
-  missing: string[];
-};
-
-async function classifyReportedPaths(
-  cwd: string,
-  reported: readonly string[],
-  signal: AbortSignal,
-): Promise<ReportedPaths> {
-  const files: string[] = [];
-  const directories: string[] = [];
-  const missing: string[] = [];
-  for (const file of [...new Set(reported)].sort()) {
-    const stats = statSync(path.join(cwd, file), { throwIfNoEntry: false });
-    if (stats?.isDirectory() === true) {
-      directories.push(file);
-      continue;
-    }
-    if (stats?.isFile() === true) {
-      files.push(file);
-      continue;
-    }
-    // A path that is gone may still be a tracked deletion, which is a real
-    // part of the change; anything else cannot be committed.
-    const tracked = await gitPaths(cwd, ["ls-files", "-z", "--", file], signal).catch(() => []);
-    if (tracked.length === 0) missing.push(file);
-    else files.push(file);
-  }
-  return { files, directories, missing };
-}
-
-/**
- * Commit preconditions the graph route alone cannot guarantee.
- *
- * Recovery may re-enter the action, so the authority flag and the recorded
- * human acceptance are re-read here instead of being assumed from the edge that
- * routed to this node.
- */
-function assertCommitAuthorized(context: WorkflowActionContext): void {
-  if (buildInput(context).approvalMode !== "human") {
-    throw new Error(
-      "build commit action requires approvalMode human: approvalMode none never commits unaccepted work",
-    );
-  }
-  if (!buildInput(context).authority.commit) {
-    throw new Error("build commit action requires authority.commit true");
-  }
-  const response = context.outputs[REVIEW_GATE] as HumanDecisionResponse | undefined;
-  if (response?.choice !== "accept") {
-    throw new Error(
-      "build commit action requires a recorded human accept decision at the review gate",
-    );
-  }
-}
-
-/**
- * Optional local commit, only after a verified human accepted the change.
- *
- * The commit is exactly the reported set or nothing:
- *
- * - a reported path that is a directory is refused, because `git add` on a
- *   directory stages work nobody reviewed;
- * - a dirty index is refused, because committing the index would include it;
- * - the staged set is compared with the reported set before the commit, and a
- *   mismatch unstages this step and refuses;
- * - HEAD and the branch must still be where the workflow left them, so a worker
- *   that committed or switched branches is visible instead of silently kept.
- *
- * The effect is idempotent because the run marker in the commit body is a
- * read-back receipt: a retried attempt that finds its own marker adopts the
- * existing commit instead of committing twice.
- */
 async function commitAcceptedChange(context: WorkflowActionContext): Promise<unknown> {
-  const input = buildInput(context);
-  assertCommitAuthorized(context);
-  const implementation = parseBuildImplementation(reportData(context, IMPLEMENT_NODE));
-  const marker = `${COMMIT_MARKER}${context.state.runId}`;
-  const cwd = input.projectCwd;
-  const existing = await findRunCommit(cwd, marker, context.signal);
-  if (existing !== undefined) {
-    return { committed: true, adopted: true, revision: existing };
-  }
-  const baseline = parseBaseline(context.outputs.baseline);
-  const head = await git(cwd, ["rev-parse", "HEAD"], context.signal);
-  const branch = await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], context.signal);
-  if (head !== baseline.head || branch !== baseline.branch) {
-    return {
-      committed: false,
-      adopted: false,
-      reason: `refusing to commit: HEAD moved from ${baseline.head} (${baseline.branch}) to ${head} (${branch}) before the workflow commit, so a worker changed git history`,
-    };
-  }
-  if (implementation.changedFiles.length === 0) {
-    return {
-      committed: false,
-      adopted: false,
-      reason: "implementation reported no changed files to commit",
-    };
-  }
-  const reported = await classifyReportedPaths(cwd, implementation.changedFiles, context.signal);
-  if (reported.directories.length > 0) {
-    return {
-      committed: false,
-      adopted: false,
-      reason: `refusing to commit: reported path(s) are directories, not files: ${reported.directories.join(", ")}. Report each changed file.`,
-    };
-  }
-  if (reported.files.length === 0) {
-    return {
-      committed: false,
-      adopted: false,
-      reason: `refusing to commit: no reported file exists or is tracked: ${reported.missing.join(", ")}`,
-    };
-  }
-  const preStaged = await gitPaths(cwd, ["diff", "--cached", "--name-only", "-z"], context.signal);
-  if (preStaged.length > 0) {
-    return {
-      committed: false,
-      adopted: false,
-      reason: `refusing to commit: the git index already has staged changes (${preStaged.join(", ")}), which are not part of the reviewed change. Unstage them or commit them separately.`,
-    };
-  }
-  const prefix = await git(cwd, ["rev-parse", "--show-prefix"], context.signal);
-  const expected = reported.files.map((file) => `${prefix}${file}`).sort();
-  await git(cwd, ["add", "--", ...reported.files], context.signal);
-  const staged = (
-    await gitPaths(cwd, ["diff", "--cached", "--name-only", "-z"], context.signal)
-  ).sort();
-  if (staged.length === 0) {
-    return {
-      committed: false,
-      adopted: false,
-      reason: "the reported files had no staged changes to commit",
-    };
-  }
-  const unexpected = staged.filter((file) => !expected.includes(file));
-  const absent = expected.filter((file) => !staged.includes(file));
-  if (unexpected.length > 0 || absent.length > 0) {
-    // The index was clean before this step, so restoring it is exact.
-    await git(cwd, ["reset", "-q", "HEAD", "--", ...reported.files], context.signal).catch(
-      () => "",
-    );
-    return {
-      committed: false,
-      adopted: false,
-      reason: `refusing to commit: the staged set differs from the reported files (extra: ${unexpected.join(", ") || "none"}; not staged: ${absent.join(", ") || "none"})`,
-    };
-  }
-  const skipped = reported.missing;
-  await git(
-    cwd,
-    [
-      "commit",
-      "-m",
-      `build: ${firstLine(input.task)}`,
-      "-m",
-      `${implementation.summary}\n\n${marker}\nBuild scope: ${input.scope}`,
-    ],
-    context.signal,
-  );
-  return {
-    committed: true,
-    adopted: false,
-    revision: await git(cwd, ["rev-parse", "HEAD"], context.signal),
-    ...(skipped.length === 0
-      ? {}
-      : { reason: `skipped reported path(s) that no longer exist: ${skipped.join(", ")}` }),
-  };
+  return await commitAcceptedChangeFor(context, {
+    label: "build",
+    gateNodeId: REVIEW_GATE,
+    implementationNodeId: IMPLEMENT_NODE,
+    markerPrefix: COMMIT_MARKER,
+    subjectPrefix: "build: ",
+    scopeLabel: "Build scope",
+    parseImplementation: parseBuildImplementation,
+  });
 }
 
 /** Every worker uses this resolver, so one run is bound to one directory. */

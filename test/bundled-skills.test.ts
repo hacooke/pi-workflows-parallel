@@ -24,6 +24,7 @@ describe("bundled workflow skills", () => {
       "monitor",
       "pi-workflows",
       "sanity-check",
+      "ui-build",
       "workflow-author",
     ]);
     for (const name of names) {
@@ -31,7 +32,7 @@ describe("bundled workflow skills", () => {
     }
   });
 
-  it.each(["autodoc", "autoimplement", "autoplan", "build", "sanity-check"])(
+  it.each(["autodoc", "autoimplement", "autoplan", "build", "sanity-check", "ui-build"])(
     "routes %s through its built-in workflow",
     (name) => {
       expect(skill(name)).toContain(`built-in \`${name}\` workflow`);
