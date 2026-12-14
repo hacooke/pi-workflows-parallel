@@ -7,7 +7,21 @@ export const MAX_SUBMISSION_REMINDERS = 2;
 export const MAX_RECOVERY_LAUNCHES = 2;
 export const RECOVERY_ACTIVE_TIMEOUT_MS = 15 * 60_000;
 
-type RecoverySource = { rootRunId: string; messageId: string; runId: string };
+export type RecoverySource = { rootRunId: string; messageId: string; runId: string };
+
+/**
+ * The open terminal turn of a session, described without deciding whether it
+ * accepts a launch. A caller compares the terminal run's workflow identity with
+ * the launch it is about to make: only a start of the same workflow chain is a
+ * recovery of that run. An independent workflow started while the terminal turn
+ * is open is a new root run, not a recovery descendant.
+ */
+export type TerminalHandoff = {
+  runId: string;
+  messageId: string;
+  rootRunId: string;
+  consumedRunId: string | undefined;
+};
 type Clock = { monotonic(): number; now(): number };
 
 /** Session recovery uses the existing run, message, and turn records. */
@@ -34,21 +48,41 @@ export class WorkflowRecovery {
     return recoveryStopped(this.state, messageId);
   }
 
-  sourceForLaunch(sessionId: string): RecoverySource | undefined {
+  /**
+   * The open terminal turn of a session, if any. It records no verdict: the
+   * caller decides whether its launch belongs to that run's chain.
+   */
+  openTerminalHandoff(sessionId: string): TerminalHandoff | undefined {
     const turn = this.messages
       .openTurnsForSession(sessionId)
       .find((candidate) => this.messages.require(candidate.workflowMessageId).kind === "terminal");
     if (turn === undefined) return undefined;
-    if (this.stopped(turn.workflowMessageId)) throw new Error("Workflow recovery is stopped");
     const consumed = this.state.connection
       .prepare("SELECT run_id AS runId FROM runs WHERE recovery_source_message_id = ?")
       .get(turn.workflowMessageId) as { runId: string } | undefined;
-    if (consumed !== undefined) {
+    return {
+      runId: turn.runId,
+      messageId: turn.workflowMessageId,
+      rootRunId: this.root(turn.runId),
+      consumedRunId: consumed?.runId,
+    };
+  }
+
+  /**
+   * Recovery source for a launch that belongs to the open terminal turn's chain,
+   * or `undefined` when the session has no open terminal turn. Throws for the
+   * existing stop, already-consumed, launch-limit, and unsettled-effect rules.
+   */
+  sourceForLaunch(sessionId: string): RecoverySource | undefined {
+    const handoff = this.openTerminalHandoff(sessionId);
+    if (handoff === undefined) return undefined;
+    if (this.stopped(handoff.messageId)) throw new Error("Workflow recovery is stopped");
+    if (handoff.consumedRunId !== undefined) {
       throw new Error(
-        `This terminal handoff already started recovery run ${consumed.runId}. Inspect or adopt that run; do not repeat work.`,
+        `This terminal handoff already started recovery run ${handoff.consumedRunId}. Inspect or adopt that run; do not repeat work.`,
       );
     }
-    const rootRunId = this.root(turn.runId);
+    const rootRunId = handoff.rootRunId;
     const count = this.launchCount(rootRunId);
     if (count >= MAX_RECOVERY_LAUNCHES) {
       throw new Error(
@@ -60,10 +94,10 @@ export class WorkflowRecovery {
         `SELECT 1 FROM effects e JOIN runs r ON r.resource_id = e.source_resource_id
        WHERE r.run_id IN (?, ?) AND e.status IN ('pending', 'applying', 'ambiguous') LIMIT 1`,
       )
-      .get(turn.runId, rootRunId);
+      .get(handoff.runId, rootRunId);
     if (unresolved !== undefined)
       throw new Error("Recovery requires observation of unsettled effects before another launch");
-    return { rootRunId, runId: turn.runId, messageId: turn.workflowMessageId };
+    return { rootRunId, runId: handoff.runId, messageId: handoff.messageId };
   }
 
   attach(runId: string, source: RecoverySource | undefined): void {

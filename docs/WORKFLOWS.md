@@ -513,12 +513,23 @@ effects. The workflow server rejects a stale revision or unsettled external effe
 reserving work. An identical retry adopts the same child run.
 
 An owned terminal turn can start or restart work within existing user permission.
-Each terminal handoff can create only one recovery run. Repeated commands must
-adopt that run, even after it finishes. Both commands count toward a shared limit
-of two automatic launches per recovery chain. Each terminal turn has a 15-minute active-time limit. Disconnects and server
-downtime do not consume that time. Saved launch counts and active elapsed time survive
-reconnects. An interrupted recovery turn stops with a visible blocker rather than
-silently replaying work. A later explicit user request can authorize new work.
+A launch is a recovery of that terminal handoff only when the caller passes the
+explicit `recovery: true` intent on `workflow start` (or restarts that run) **and**
+continues the same workflow chain: same workflow name, source ref, and definition
+digest. Nothing else is read as intent — not the turn kind, not the project
+directory, not a matching workflow name. A recovery intent with no open handoff,
+or one naming another chain, is refused rather than downgraded to a normal start. Each terminal
+handoff can create only one recovery run. A repeated recovery command is refused with
+that run's id, even after the run finishes. Both commands count toward a shared limit of two
+automatic launches per recovery chain. Any other start — a different workflow, the
+same workflow with another input or project, or a start from a post-workflow
+terminal turn without the flag — is an independent root run with its own budget
+and never consumes the handoff. The project directory is never part of this
+decision. Each terminal turn has a
+15-minute active-time limit. Disconnects and server downtime do not consume that
+time. Saved launch counts and active elapsed time survive reconnects. An
+interrupted recovery turn stops with a visible blocker rather than silently
+replaying work. A later explicit user request can authorize new work.
 
 Queued follow-ups wait for the source's terminal turn to finish successfully. Another
 workflow started during recovery must also release the session before a follow-up
