@@ -77,6 +77,27 @@ describe("parseWorkflowArgs", () => {
     });
   });
 
+  it("carries an explicit --recovery intent and never invents one", () => {
+    expect(parseWorkflowArgs("echo")).toEqual({ kind: "run", ref: "echo", input: {} });
+    expect(parseWorkflowArgs("echo --recovery")).toEqual({
+      kind: "run",
+      ref: "echo",
+      input: {},
+      recovery: true,
+    });
+    expect(parseWorkflowArgs('echo --recovery --input-json {"task":"x"}')).toEqual({
+      kind: "run",
+      ref: "echo",
+      input: { task: "x" },
+      recovery: true,
+    });
+    expect(parseWorkflowArgs("echo task text")).toEqual({
+      kind: "run",
+      ref: "echo",
+      input: { task: "task text" },
+    });
+  });
+
   it("rejects --input-json without a value", () => {
     expect(() => parseWorkflowArgs("branch --input-json")).toThrow(/requires a JSON value/);
   });

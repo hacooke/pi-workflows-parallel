@@ -42,6 +42,12 @@ export const WorkflowActionSchemas = {
       action: Type.Literal("start"),
       workflow: workflowSchema,
       input: Type.Optional(inputSchema),
+      recovery: Type.Optional(
+        Type.Boolean({
+          description:
+            "Set true only to continue this session's open workflow terminal handoff as its recovery run. An ordinary start omits it and always creates an independent root run.",
+        }),
+      ),
     },
     noExtraProperties,
   ),

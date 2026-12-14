@@ -272,7 +272,18 @@ type ActiveResourceManager = {
   settled: boolean;
 };
 
-import { WorkflowRecovery, MAX_SUBMISSION_REMINDERS, MAX_RECOVERY_LAUNCHES } from "./recovery.js";
+import {
+  WorkflowRecovery,
+  MAX_SUBMISSION_REMINDERS,
+  MAX_RECOVERY_LAUNCHES,
+  type RecoverySource,
+} from "./recovery.js";
+
+/** Digest spelling from a stored run view versus a launch payload. */
+function normalizeDefinitionDigest(value: string): string {
+  const lower = value.trim().toLowerCase();
+  return lower.startsWith("sha256:") ? lower.slice("sha256:".length) : lower;
+}
 
 /** Global package-owned server. It writes state and supervises code-only runners. */
 export class WorkflowServer {
@@ -2986,10 +2997,33 @@ export class WorkflowServer {
     const definitionDigest = requireString(payload.definitionDigest, "definitionDigest");
     const originSessionId = requireString(payload.originSessionId, "originSessionId");
     const executionMode = payload.executionMode === "headless" ? "headless" : "interactive";
-    const recoverySource =
-      this.queue.getWorkflowRun(runId) === undefined
-        ? this.recovery.sourceForLaunch(originSessionId)
-        : undefined;
+    // A start is a recovery only when the caller asks for one explicitly. An
+    // ordinary start is an independent root run with its own budget, even for
+    // the same workflow, input, project, or turn; no turn kind or directory is
+    // ever read as intent.
+    const recovery = payload.recovery === true;
+    let recoverySource: RecoverySource | undefined;
+    if (this.queue.getWorkflowRun(runId) === undefined && recovery) {
+      const handoff = this.recovery.openTerminalHandoff(originSessionId);
+      if (handoff === undefined) {
+        throw new Error(
+          "Recovery intent requires an open terminal handoff in this session; start an independent run without recovery instead",
+        );
+      }
+      const terminal = this.queue.getWorkflowRunView(handoff.runId);
+      const sameChain =
+        terminal !== undefined &&
+        terminal.workflowName === workflowName &&
+        terminal.workflowSourceRef === workflowSourceRef &&
+        normalizeDefinitionDigest(terminal.definitionDigest) ===
+          normalizeDefinitionDigest(definitionDigest);
+      if (!sameChain) {
+        throw new Error(
+          "Recovery intent must continue the same workflow chain as the open terminal handoff; start a new run without recovery for another workflow",
+        );
+      }
+      recoverySource = this.recovery.sourceForLaunch(originSessionId);
+    }
     const scoped = new WorkflowRunQueueStore(this.databasePath, {
       state: this.state,
       projectPath,
