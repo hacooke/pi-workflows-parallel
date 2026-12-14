@@ -15,7 +15,7 @@ import {
 } from "../src/state/prune.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { WorkflowRunStore } from "../src/workflows/store.js";
-import { ScriptedExecutor, makeStateDatabasePath } from "./helpers.js";
+import { ScriptedExecutor, makeStateDatabasePath, makeTempDir } from "./helpers.js";
 
 async function pruneState(
   databasePath: string,
@@ -674,5 +674,91 @@ describe("state prune", () => {
       }),
     ).rejects.toThrow();
     expect(fs.existsSync(lockPath)).toBe(false);
+  });
+});
+
+describe("state prune artifact retention", () => {
+  async function runTerminal(databasePath: string): Promise<string> {
+    const result = await new WorkflowEngine({
+      databasePath,
+      executor: new ScriptedExecutor().respond("reply", { output: { reply: "done" } }),
+    }).run(workflow, {});
+    return result.runId;
+  }
+
+  function artifactRoot(databasePath: string): string {
+    return path.join(path.dirname(databasePath), "artifacts");
+  }
+
+  it("removes only default-root artifact directories for deleted runs and refuses symlinks", async () => {
+    const databasePath = await makeStateDatabasePath("state-prune-artifacts");
+    const firstRun = await runTerminal(databasePath);
+    const secondRun = await runTerminal(databasePath);
+    const root = artifactRoot(databasePath);
+    const firstDir = path.join(root, firstRun);
+    fs.mkdirSync(firstDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(firstDir, "design-plan-r1.html"), "hello");
+    const otherDir = path.join(root, "other-run");
+    fs.mkdirSync(otherDir, { recursive: true });
+    fs.writeFileSync(path.join(otherDir, "design-plan-r1.html"), "keep");
+    const outside = await makeTempDir("state-prune-artifact-outside");
+    const sentinel = path.join(outside, "design-plan-r1.html");
+    fs.writeFileSync(sentinel, "outside");
+    fs.symlinkSync(outside, path.join(root, secondRun));
+
+    const cutoff = new Date(Date.now() + 60_000).toISOString();
+    const preview = await pruneState(databasePath, { before: cutoff, apply: false });
+    expect(preview).toMatchObject({ applied: false, deletedArtifacts: 0, deletedArtifactBytes: 0 });
+
+    const backupPath = path.join(path.dirname(databasePath), "before-artifacts.sqlite");
+    const applied = await pruneState(databasePath, {
+      before: cutoff,
+      apply: true,
+      backupPath,
+    });
+    expect(applied.selectedRuns).toBe(2);
+    expect(applied.deletedArtifacts).toBe(1);
+    expect(applied.deletedArtifactBytes).toBe(5);
+    expect(fs.existsSync(firstDir)).toBe(false);
+    expect(fs.readFileSync(path.join(otherDir, "design-plan-r1.html"), "utf8")).toBe("keep");
+    // The symlinked run directory is refused, so its target stays untouched.
+    expect(fs.lstatSync(path.join(root, secondRun)).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(sentinel, "utf8")).toBe("outside");
+
+    const repeated = await pruneState(databasePath, {
+      before: cutoff,
+      apply: true,
+      backupPath: path.join(path.dirname(databasePath), "before-artifacts-2.sqlite"),
+    });
+    expect(repeated).toMatchObject({
+      selectedRuns: 0,
+      deletedArtifacts: 0,
+      deletedArtifactBytes: 0,
+    });
+  });
+
+  it("removes deleted-run artifacts during automatic cleanup too", async () => {
+    const databasePath = await makeStateDatabasePath("state-prune-artifacts-auto");
+    const runId = await runTerminal(databasePath);
+    const runDir = path.join(artifactRoot(databasePath), runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "design-plan-r1.html"), "artifact");
+    const state = new StateDatabase({ filePath: databasePath, mode: "read-write" });
+    const now = Date.now();
+    try {
+      state.connection
+        .prepare("UPDATE runs SET finished_at = ? WHERE run_id = ?")
+        .run(now - AUTOMATIC_STATE_RETENTION_MS - 1, runId);
+      const report = await pruneStateAutomatically(state, databasePath, { now });
+      expect(report).toMatchObject({
+        completed: true,
+        selectedRuns: 1,
+        deletedArtifacts: 1,
+        deletedArtifactBytes: 8,
+      });
+      expect(fs.existsSync(runDir)).toBe(false);
+    } finally {
+      state.close();
+    }
   });
 });
