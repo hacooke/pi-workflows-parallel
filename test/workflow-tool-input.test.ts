@@ -282,6 +282,7 @@ describe("workflow tool input", () => {
       "output",
       "patch",
       "prompt",
+      "recovery",
       "requestId",
       "runId",
       "scopeId",
