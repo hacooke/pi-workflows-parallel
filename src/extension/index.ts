@@ -100,7 +100,7 @@ export type ParsedWorkflowArgs =
   | { kind: "queue-follow-up"; prompt: string; runId?: string }
   | { kind: "remove-follow-up"; followUpId: string; runId?: string }
   | { kind: "answer"; requestId: string; input: unknown }
-  | { kind: "run"; ref: string; input: unknown };
+  | { kind: "run"; ref: string; input: unknown; recovery?: boolean };
 
 /** Parse `/workflow` arguments. Exported for tests. */
 export function parseWorkflowArgs(args: string): ParsedWorkflowArgs {
@@ -174,14 +174,29 @@ export function parseWorkflowArgs(args: string): ParsedWorkflowArgs {
   }
   const spaceIndex = trimmed.search(/\s/);
   const ref = spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
-  const rest = spaceIndex === -1 ? "" : trimmed.slice(spaceIndex).trim();
+  const rawRest = spaceIndex === -1 ? "" : trimmed.slice(spaceIndex).trim();
+  // `--recovery` is the explicit recovery intent for the slash command, matching
+  // the tool's `recovery: true`; nothing infers it from the turn or directory.
+  const recoveryFlag = rawRest.match(/^--recovery(?:\s+|$)([\s\S]*)$/);
+  const recovery = recoveryFlag !== null;
+  const rest = recoveryFlag === null ? rawRest : (recoveryFlag[1] as string).trim();
   const inputJsonMatch = rest.match(/^--input-json(?:\s+|$)([\s\S]*)$/);
   if (inputJsonMatch !== null) {
     const json = (inputJsonMatch[1] as string).trim();
     if (json.length === 0) throw new Error("--input-json requires a JSON value");
-    return { kind: "run", ref, input: JSON.parse(json) as unknown };
+    return {
+      kind: "run",
+      ref,
+      input: JSON.parse(json) as unknown,
+      ...(recovery ? { recovery: true } : {}),
+    };
   }
-  return { kind: "run", ref, input: rest.length > 0 ? { task: rest } : {} };
+  return {
+    kind: "run",
+    ref,
+    input: rest.length > 0 ? { task: rest } : {},
+    ...(recovery ? { recovery: true } : {}),
+  };
 }
 
 export default function piWorkflows(pi: ExtensionAPI): void {
@@ -990,6 +1005,10 @@ async function executeCommand(
         input,
       });
       const runId = createRunId(resolved.workflowName);
+      // Recovery is explicit: only a caller that asks for it continues the
+      // session's open terminal handoff. Turn kind is never used as an intent,
+      // so an ordinary start from a terminal turn is an independent root run.
+      const recovery = command.recovery === true;
       const response = await requestAccepted(client, {
         operation: "run.start",
         requestId: `start-${idempotencyKey}`,
@@ -1006,6 +1025,7 @@ async function executeCommand(
           launchOptions: {},
           originSessionId: ctx.sessionManager.getSessionId(),
           executionMode: "interactive",
+          ...(recovery ? { recovery: true } : {}),
         },
       });
       return {
@@ -1511,7 +1531,12 @@ function toolInputToCommand(params: ReturnType<typeof parseWorkflowToolInput>): 
     case "list":
       return { kind: "list", ...(params.offset === undefined ? {} : { offset: params.offset }) };
     case "start":
-      return { kind: "run", ref: params.workflow, input: params.input ?? {} };
+      return {
+        kind: "run",
+        ref: params.workflow,
+        input: params.input ?? {},
+        ...(params.recovery === true ? { recovery: true } : {}),
+      };
     case "restart":
       return { kind: "restart", runId: params.runId, expectedRevision: params.expectedRevision };
     case "change-settings":

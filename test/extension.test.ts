@@ -1430,6 +1430,68 @@ describe("pi-workflows workflow server extension", () => {
     await fake.emit("session_shutdown");
   }, 60_000);
 
+  it("sends a recovery intent only when the start asks for one", async () => {
+    const { cwd } = await setupProject();
+    const workflowPath = path.join(cwd, "compute-recovery-intent.workflow.ts");
+    await fs.writeFile(
+      workflowPath,
+      `import { compute, defineWorkflow } from ${JSON.stringify(
+        path.resolve("src/workflows/index.ts"),
+      )};
+export default defineWorkflow({
+  name: "compute-recovery-intent",
+  startAt: "one",
+  nodes: { one: compute({ run: () => "ok" }) },
+  edges: [],
+});\n`,
+    );
+    const durableRequests = vi.spyOn(WorkflowClient.prototype, "requestDurable");
+    const fake = makePi({ cwd });
+    await fake.emit("session_start");
+    try {
+      // An ordinary start never carries a recovery intent, so it cannot become a
+      // descendant of whatever terminal turn the session happens to have open.
+      await fake.runTool("start-ordinary", {
+        action: "start",
+        workflow: workflowPath,
+        input: { task: "one task" },
+      });
+      const ordinary = durableRequests.mock.calls
+        .map(([options]) => options)
+        .find(
+          (options) =>
+            options.operation === "run.start" &&
+            (options.payload as { workflowName?: string }).workflowName ===
+              "compute-recovery-intent",
+        );
+      expect(ordinary).toBeDefined();
+      expect(ordinary?.payload).not.toHaveProperty("recovery");
+
+      // Only a caller that asks for recovery sends the intent.
+      await fake
+        .runTool("start-recovery", {
+          action: "start",
+          workflow: workflowPath,
+          input: { task: "another task" },
+          recovery: true,
+        })
+        .catch(() => undefined);
+      const intent = durableRequests.mock.calls
+        .map(([options]) => options)
+        .filter(
+          (options) =>
+            options.operation === "run.start" &&
+            (options.payload as { workflowName?: string }).workflowName ===
+              "compute-recovery-intent",
+        )
+        .map((options) => options.payload as { recovery?: unknown });
+      expect(intent.at(-1)?.recovery).toBe(true);
+    } finally {
+      durableRequests.mockRestore();
+      await fake.emit("session_shutdown");
+    }
+  }, 60_000);
+
   it("starts a run from a tool call id longer than the protocol opaque-id limit", async () => {
     const { cwd } = await setupProject();
     const workflowPath = path.join(cwd, "compute-only.workflow.ts");

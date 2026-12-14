@@ -56,7 +56,7 @@ When a workflow step message arrives:
 
 A missing-submission reminder targets the same pending request. Submit or correct that exact result; do not start another workflow to avoid it. The server allows two reminders before reporting failure.
 
-Terminal recovery allows at most two automatic starts or restarts in one chain and 15 minutes of active time per terminal turn. Check saved results, command outcomes, and unsettled effects before retrying. A changed workflow name does not reset the launch limit. Explicit cancellation stops automatic continuation. If safe recovery is unavailable or exhausted, state what succeeded, what remains, and the exact blocker.
+Terminal recovery allows at most two automatic starts or restarts in one chain and 15 minutes of active time per terminal turn. A `start` counts as recovery only when you pass `recovery: true` for the open terminal handoff of the same workflow chain; an ordinary `start` (no flag) is always an independent root run, even from that terminal turn. Check saved results, command outcomes, and unsettled effects before retrying. A changed workflow name does not reset the launch limit. Explicit cancellation stops automatic continuation. If safe recovery is unavailable or exhausted, state what succeeded, what remains, and the exact blocker.
 
 A node can run more than once in a loop. Each attempt has a new `requestId`. Never use a request ID from an earlier attempt.
 
