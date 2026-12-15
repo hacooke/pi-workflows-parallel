@@ -97,6 +97,7 @@ import {
 } from "../workflows/settings.js";
 import {
   coAgentAttemptRowInput,
+  decodeSessionSegmentKey,
   WorkflowRunStore,
   type CoAgentAdoptRequest,
   type CoAgentAttemptRecord,
@@ -161,7 +162,12 @@ import {
   type InteractiveSubmissionRecord,
   type WorkflowRunnerLaunchEnvelope,
 } from "./state.js";
-import { ServerViewStore, WORKFLOW_PAGE_KINDS, type WorkflowPageKind } from "./view.js";
+import {
+  ServerViewStore,
+  WORKFLOW_PAGE_KINDS,
+  type ChildSessionPageReceipt,
+  type WorkflowPageKind,
+} from "./view.js";
 import { boundRunnerResponse, readRunnerContentChunk } from "./workflow-runner-content.js";
 import type {
   WorkflowRunnerMessage,
@@ -920,20 +926,64 @@ export class WorkflowServer {
           if (!WORKFLOW_PAGE_KINDS.includes(kind as WorkflowPageKind)) {
             throw new Error("view.page kind is invalid");
           }
+          const pageKind = kind as WorkflowPageKind;
+          const cursor = requireNonNegativeInteger(payload.cursor, "cursor");
+          const segmentKey =
+            payload.segmentKey === undefined
+              ? undefined
+              : requireString(payload.segmentKey, "segmentKey");
+          const attemptId =
+            payload.attemptId === undefined
+              ? undefined
+              : requireString(payload.attemptId, "attemptId");
+          if (segmentKey !== undefined) {
+            const segment = decodeSessionSegmentKey(segmentKey);
+            if (segment.kind !== "child" && segment.kind !== "childSession") {
+              throw new Error("view.page segmentKey must name a child conversation segment");
+            }
+          }
+          if (attemptId !== undefined && segmentKey === undefined) {
+            throw new Error("view.page attemptId requires segmentKey");
+          }
+          if (
+            (segmentKey !== undefined || attemptId !== undefined) &&
+            pageKind !== "session_entries" &&
+            pageKind !== "session_events"
+          ) {
+            throw new Error("view.page segmentKey is only valid for session pages");
+          }
+          if (segmentKey !== undefined) {
+            const result = this.views.childPage(requireRunId(request), {
+              kind: pageKind,
+              cursor,
+              segmentKey,
+              ...(attemptId === undefined ? {} : { attemptId }),
+            });
+            return result === null
+              ? clientResponse(
+                  request.requestId,
+                  "notFound",
+                  undefined,
+                  "Child conversation segment not found",
+                )
+              : clientResponse(
+                  request.requestId,
+                  "accepted",
+                  childSessionPageReceipt(result),
+                  undefined,
+                  result.revision,
+                );
+          }
           const view = this.views.page(requireRunId(request), {
-            kind: kind as WorkflowPageKind,
-            cursor: requireNonNegativeInteger(payload.cursor, "cursor"),
+            kind: pageKind,
+            cursor,
           });
           return view === null
             ? clientResponse(request.requestId, "notFound", undefined, "Workflow run not found")
             : clientResponse(
                 request.requestId,
                 "accepted",
-                runPageReceipt(
-                  view,
-                  kind as WorkflowPageKind,
-                  requireNonNegativeInteger(payload.cursor, "cursor"),
-                ),
+                runPageReceipt(view, pageKind, cursor),
                 undefined,
                 view.revision,
               );
@@ -5931,6 +5981,24 @@ function waitForSocketDrain(socket: Socket): Promise<void> {
 
 function serverDelay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function childSessionPageReceipt(result: ChildSessionPageReceipt): JsonValue {
+  return {
+    schema: "pi-workflows.run-page.v1",
+    runId: result.runId,
+    revision: result.revision,
+    kind: result.kind,
+    cursor: result.cursor,
+    segmentKey: result.segmentKey,
+    ...(result.attemptId === undefined ? {} : { attemptId: result.attemptId }),
+    start: result.page.start,
+    total: result.page.total,
+    items: result.page.items,
+    ...(result.kind === "session_events"
+      ? { replayCheckpoint: result.replayCheckpoint ?? null }
+      : {}),
+  };
 }
 
 function runPageReceipt(view: WorkflowRunView, kind: WorkflowPageKind, cursor: number): JsonValue {

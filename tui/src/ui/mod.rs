@@ -9,7 +9,7 @@ mod graph;
 mod theme_picker;
 mod timeline;
 
-use crate::client::RemoteRuns;
+use crate::client::{ChildConversationPages, RemoteRuns};
 use crate::format::{format_duration, parse_timestamp_ms, sanitize_text};
 use crate::layout::GraphLayout;
 use crate::protocol::PageKind;
@@ -18,8 +18,9 @@ use crate::render::{
 };
 use crate::session::{assess_capture, CaptureIntegrity};
 use crate::state::types::{
-    DefinitionSnapshot, EdgeDef, NodeOutcome, RunState, RunStatus, SessionCapture,
-    SessionEntryRecord, SessionEventOwner, SessionEventRecord, StepRecord, WorkflowDisplay,
+    ChildConversationSelector, DefinitionSnapshot, EdgeDef, NodeOutcome, RunState, RunStatus,
+    SessionCapture, SessionEntryRecord, SessionEventOwner, SessionEventRecord,
+    SessionSegmentAttemptLink, SessionSegmentSummary, StepRecord, WorkflowDisplay,
     SESSION_BINDING_SCHEMA,
 };
 use crate::theme::{self, Palette, ThemeConfig};
@@ -35,7 +36,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -88,6 +89,8 @@ pub struct RunData<'a> {
     pub session_events_torn_tail: bool,
     pub session_capture: Option<&'a Value>,
     pub session_replay_checkpoint: Option<&'a Value>,
+    pub session_segments: &'a [SessionSegmentSummary],
+    pub child_pages: &'a BTreeMap<ChildConversationSelector, ChildConversationPages>,
     pub settings_scopes: &'a [Value],
     pub settings_start: u64,
     pub settings_total: u64,
@@ -187,6 +190,8 @@ impl Provider {
             session_events_torn_tail: view.session_events_torn_tail,
             session_capture: view.session_capture.as_ref(),
             session_replay_checkpoint: view.session_replay_checkpoint.as_ref(),
+            session_segments: &view.session_segments,
+            child_pages: &view.child_pages,
             settings_scopes: &view.settings_scopes,
             settings_start: view.settings_start,
             settings_total: view.settings_total,
@@ -224,6 +229,17 @@ impl Provider {
         if let Some(cursor) = session_event {
             remote.request_page(run_id, PageKind::SessionEvents, cursor);
         }
+    }
+
+    fn request_child_page(
+        &mut self,
+        run_id: &str,
+        selector: &ChildConversationSelector,
+        kind: PageKind,
+        cursor: u64,
+    ) {
+        let Provider::Remote(remote) = self;
+        remote.request_child_page(run_id, selector, kind, cursor);
     }
 
     fn request_info_window(
@@ -339,6 +355,82 @@ impl TraceScope {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConversationRow {
+    label: String,
+    selector: Option<ChildConversationSelector>,
+    segment_index: Option<usize>,
+}
+
+fn conversation_rows(data: &RunData<'_>) -> Vec<ConversationRow> {
+    let mut rows = vec![ConversationRow {
+        label: "origin conversation".to_string(),
+        selector: None,
+        segment_index: None,
+    }];
+    for (index, segment) in data.session_segments.iter().enumerate() {
+        if !segment.is_child() {
+            continue;
+        }
+        let Some(segment_key) = segment.capture_key.as_ref().filter(|key| !key.is_empty()) else {
+            continue;
+        };
+        let scope = segment
+            .session_key
+            .as_deref()
+            .map(|key| format!(" · session {key}"))
+            .unwrap_or_default();
+        rows.push(ConversationRow {
+            label: format!(
+                "child segment {segment_key}{scope} · capture {}",
+                segment.capture_status
+            ),
+            selector: Some(ChildConversationSelector::segment(segment_key.clone())),
+            segment_index: Some(index),
+        });
+        for attempt in &segment.attempts {
+            rows.push(ConversationRow {
+                label: format!(
+                    "attempt {} · capture {}",
+                    attempt.attempt_id, segment.capture_status
+                ),
+                selector: Some(ChildConversationSelector::attempt(
+                    segment_key.clone(),
+                    attempt.attempt_id.clone(),
+                )),
+                segment_index: Some(index),
+            });
+        }
+    }
+    rows
+}
+
+fn child_segment_for_attempt<'a>(
+    data: &'a RunData<'_>,
+    attempt_id: &str,
+) -> Option<(
+    &'a SessionSegmentSummary,
+    Option<&'a SessionSegmentAttemptLink>,
+)> {
+    for segment in data
+        .session_segments
+        .iter()
+        .filter(|segment| segment.is_child())
+    {
+        if let Some(attempt) = segment
+            .attempts
+            .iter()
+            .find(|attempt| attempt.attempt_id == attempt_id)
+        {
+            return Some((segment, Some(attempt)));
+        }
+        if segment.attempt_id.as_deref() == Some(attempt_id) {
+            return Some((segment, None));
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy)]
 enum DragTarget {
     Graph {
@@ -411,6 +503,8 @@ struct App {
     conversation_follow: bool,
     conversation_selected: usize,
     conversation_payload_expanded: bool,
+    conversation_row: usize,
+    conversation_selector: Option<ChildConversationSelector>,
     palette: Palette,
     theme_config: ThemeConfig,
     theme_config_path: std::path::PathBuf,
@@ -533,6 +627,7 @@ fn event_loop(
         }
         app.ensure_step_window();
         app.ensure_replay_window();
+        app.ensure_conversation_selection();
         app.advance_playback();
         terminal.draw(|frame| draw(frame, &mut app, &summaries))?;
 
@@ -595,6 +690,8 @@ fn create_app(
         conversation_follow: true,
         conversation_selected: 0,
         conversation_payload_expanded: false,
+        conversation_row: 0,
+        conversation_selector: None,
         palette: resolved_theme.palette,
         theme_config: resolved_theme.config,
         theme_config_path: resolved_theme.config_path,
@@ -619,6 +716,7 @@ fn render_app_once(mut app: App, width: u16, height: u16) -> Result<String> {
     }
     app.ensure_step_window();
     app.ensure_replay_window();
+    app.ensure_conversation_selection();
 
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend)?;
@@ -976,22 +1074,156 @@ impl App {
         let Some(run_id) = self.selected_run.clone() else {
             return;
         };
+        let row_index = self.conversation_row;
         let paths = {
             let Some(data) = self.provider.data(&run_id) else {
                 return;
             };
             let mut paths = Vec::new();
-            for value in data.session_events.iter().chain(data.session_entries) {
-                collect_artifact_paths(value, &mut paths);
-            }
-            if let Some(checkpoint) = data.session_replay_checkpoint.as_ref() {
-                collect_artifact_paths(checkpoint, &mut paths);
+            let rows = conversation_rows(&data);
+            let selector = rows
+                .get(row_index.min(rows.len().saturating_sub(1)))
+                .and_then(|row| row.selector.clone());
+            if let Some(selector) = selector {
+                if let Some(pages) = data.child_pages.get(&selector) {
+                    for page in [pages.entries.as_ref(), pages.events.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        for value in &page.items {
+                            collect_artifact_paths(value, &mut paths);
+                        }
+                    }
+                    if let Some(checkpoint) = pages.replay_checkpoint.as_ref() {
+                        collect_artifact_paths(checkpoint, &mut paths);
+                    }
+                }
+            } else {
+                for value in data.session_events.iter().chain(data.session_entries) {
+                    collect_artifact_paths(value, &mut paths);
+                }
+                if let Some(checkpoint) = data.session_replay_checkpoint.as_ref() {
+                    collect_artifact_paths(checkpoint, &mut paths);
+                }
             }
             paths.sort();
             paths.dedup();
             paths
         };
         self.provider.request_artifacts(&run_id, &paths);
+    }
+
+    fn select_conversation_row(&mut self, delta: i64) {
+        let Some(run_id) = self.selected_run.clone() else {
+            return;
+        };
+        let (count, next_selector) = {
+            let Some(data) = self.provider.data(&run_id) else {
+                return;
+            };
+            let rows = conversation_rows(&data);
+            let count = rows.len();
+            if count == 0 {
+                return;
+            }
+            let current = self.conversation_row.min(count - 1) as i64;
+            let next = (current + delta).rem_euclid(count as i64) as usize;
+            (count, (next, rows.get(next).and_then(|row| row.selector.clone())))
+        };
+        let (next, selector) = next_selector;
+        if next == self.conversation_row {
+            return;
+        }
+        self.conversation_row = next.min(count.saturating_sub(1));
+        self.conversation_selector = selector;
+        self.conversation_selected = 0;
+        self.conversation_payload_expanded = false;
+        self.conversation_follow = true;
+        self.inspector_scroll = 0;
+        self.ensure_conversation_selection();
+    }
+
+    fn ensure_conversation_selection(&mut self) {
+        let Some(run_id) = self.selected_run.clone() else {
+            self.conversation_row = 0;
+            self.conversation_selector = None;
+            return;
+        };
+        let previous_selector = self.conversation_selector.clone();
+        let previous_row = self.conversation_row;
+        let (row, selector, entry_cursor, event_cursor) = {
+            let Some(data) = self.provider.data(&run_id) else {
+                return;
+            };
+            let rows = conversation_rows(&data);
+            if rows.is_empty() {
+                (0, None, None, None)
+            } else {
+                let row = match previous_selector.as_ref() {
+                    Some(selected) => rows
+                        .iter()
+                        .position(|row| row.selector.as_ref() == Some(selected))
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                match rows.get(row).and_then(|row| row.selector.clone()) {
+                    None => (row, None, None, None),
+                    Some(selector) => {
+                        let pages = data.child_pages.get(&selector);
+                        let unavailable = pages.is_some_and(|pages| pages.unavailable.is_some());
+                        let entries_page = pages.and_then(|pages| pages.entries.as_ref());
+                        let events_page = pages.and_then(|pages| pages.events.as_ref());
+                        let entry_cursor = if unavailable {
+                            None
+                        } else if let Some(page) = entries_page {
+                            let total = page.total;
+                            let length = page.items.len() as u64;
+                            let wanted = if self.conversation_follow {
+                                total.saturating_sub(1)
+                            } else {
+                                self.conversation_selected as u64
+                            };
+                            (total > length
+                                && (wanted < page.start
+                                    || wanted >= page.start.saturating_add(length)))
+                            .then_some(wanted)
+                        } else {
+                            Some(0)
+                        };
+                        let event_cursor = if unavailable || events_page.is_some() {
+                            None
+                        } else {
+                            Some(0)
+                        };
+                        (row, Some(selector), entry_cursor, event_cursor)
+                    }
+                }
+            }
+        };
+        let selection_changed = selector != previous_selector;
+        if row != previous_row {
+            self.conversation_row = row;
+        }
+        if selection_changed {
+            self.conversation_selected = 0;
+            self.conversation_payload_expanded = false;
+            self.conversation_follow = true;
+        }
+        self.conversation_selector = selector.clone();
+        if let Some(selector) = selector {
+            if let Some(cursor) = entry_cursor {
+                self.provider.request_child_page(
+                    &run_id,
+                    &selector,
+                    PageKind::SessionEntries,
+                    cursor,
+                );
+            }
+            if let Some(cursor) = event_cursor {
+                self.provider
+                    .request_child_page(&run_id, &selector, PageKind::SessionEvents, cursor);
+            }
+        }
     }
 
     fn select_graph_node(&mut self, node_id: &str) {
@@ -1061,6 +1293,8 @@ impl App {
         self.conversation_follow = true;
         self.conversation_selected = 0;
         self.conversation_payload_expanded = false;
+        self.conversation_row = 0;
+        self.conversation_selector = None;
         self.graph_offset = (0, 0);
         self.follow = true;
     }
@@ -1194,6 +1428,12 @@ fn handle_key(app: &mut App, summaries: &[RunSummary], key: KeyEvent) {
         }
         KeyCode::Char('f') => app.follow = !app.follow,
         KeyCode::Char('t') => app.select_inspector_tab(app.tab.next()),
+        KeyCode::Char('s') if app.tab == InspectorTab::Conversation => {
+            app.select_conversation_row(1)
+        }
+        KeyCode::Char('S') if app.tab == InspectorTab::Conversation => {
+            app.select_conversation_row(-1)
+        }
         KeyCode::Char('1') => app.select_inspector_tab(InspectorTab::Steps),
         KeyCode::Char('2') => app.select_inspector_tab(InspectorTab::Trace),
         KeyCode::Char('3') => app.select_inspector_tab(InspectorTab::Conversation),
@@ -1763,6 +2003,7 @@ fn draw(frame: &mut Frame, app: &mut App, summaries: &[RunSummary]) {
         app.conversation_selected
     };
     let conversation_payload_expanded = app.conversation_payload_expanded;
+    let conversation_row_index = app.conversation_row;
     let focus = app.focus;
     let playing = app.playing;
     // Captured before `data` takes the mutable borrow: a dead remote
@@ -2036,23 +2277,42 @@ fn draw(frame: &mut Frame, app: &mut App, summaries: &[RunSummary]) {
             content_rect.width as usize,
             &palette,
         ),
-        InspectorTab::Conversation => conversation::conversation_lines(
-            data.session_entries,
-            data.session_events,
-            visible_steps,
-            selected_step,
-            conversation::ConversationRenderOptions {
-                at_latest_step: at_latest,
-                through_event_seq,
-                width: content_rect.width as usize,
-                palette: &palette,
-                run_dir: data.run_dir,
-                remote_artifacts: &data.remote_artifacts,
-                selected_entry: Some(conversation_selected),
-                payload_expanded: conversation_payload_expanded,
-                replay_checkpoint: data.session_replay_checkpoint,
-            },
-        ),
+        InspectorTab::Conversation => {
+            let rows = conversation_rows(&data);
+            let selected = rows.get(conversation_row_index.min(rows.len().saturating_sub(1)));
+            match selected.and_then(|row| {
+                row.selector
+                    .as_ref()
+                    .map(|selector| (row, selector.clone()))
+            }) {
+                Some((row, selector)) => child_conversation_inspector_lines(
+                    &data,
+                    row,
+                    &selector,
+                    Some(conversation_selected),
+                    conversation_payload_expanded,
+                    content_rect.width as usize,
+                    &palette,
+                ),
+                None => conversation::conversation_lines(
+                    data.session_entries,
+                    data.session_events,
+                    visible_steps,
+                    selected_step,
+                    conversation::ConversationRenderOptions {
+                        at_latest_step: at_latest,
+                        through_event_seq,
+                        width: content_rect.width as usize,
+                        palette: &palette,
+                        run_dir: data.run_dir,
+                        remote_artifacts: &data.remote_artifacts,
+                        selected_entry: Some(conversation_selected),
+                        payload_expanded: conversation_payload_expanded,
+                        replay_checkpoint: data.session_replay_checkpoint,
+                    },
+                ),
+            }
+        }
         InspectorTab::Info => info_lines(&data, &run_id, &palette),
     };
     let inspector_height = content_rect.height as usize;
@@ -2675,6 +2935,30 @@ fn steps_lines(
             },
             Style::default().fg(palette.muted),
         )));
+        if step.node_type == "co-agent" {
+            match child_segment_for_attempt(data, &step.attempt_id) {
+                Some((segment, attempt)) => {
+                    push_detail_line(
+                        &mut lines,
+                        "co-agent attempt",
+                        &step.attempt_id,
+                        width,
+                        palette,
+                    );
+                    push_child_identity_lines(&mut lines, segment, attempt, None, width, palette);
+                }
+                None => {
+                    push_detail_line(
+                        &mut lines,
+                        "co-agent attempt",
+                        &step.attempt_id,
+                        width,
+                        palette,
+                    );
+                    push_detail_line(&mut lines, "child segment", "unavailable", width, palette);
+                }
+            }
+        }
         if let Some(snapshot) = data.snapshot {
             for edge in &snapshot.edges {
                 if let EdgeDef::Switch { from, switch } = edge {
@@ -2835,6 +3119,220 @@ fn steps_lines(
     lines
 }
 
+fn attempt_entry_links<'a>(
+    segment: &'a SessionSegmentSummary,
+    attempt: Option<&'a SessionSegmentAttemptLink>,
+) -> Option<&'a SessionSegmentAttemptLink> {
+    attempt.or_else(|| {
+        (segment.attempts.len() == 1)
+            .then(|| segment.attempts.first())
+            .flatten()
+    })
+}
+
+fn push_child_identity_lines(
+    lines: &mut Vec<Line<'static>>,
+    segment: &SessionSegmentSummary,
+    attempt: Option<&SessionSegmentAttemptLink>,
+    attempt_id: Option<&str>,
+    width: usize,
+    palette: &Palette,
+) {
+    if let Some(attempt_id) = attempt_id {
+        push_detail_line(lines, "attempt", attempt_id, width, palette);
+    }
+    push_detail_line(
+        lines,
+        "segment",
+        segment.capture_key.as_deref().unwrap_or("unavailable"),
+        width,
+        palette,
+    );
+    push_detail_line(
+        lines,
+        "session",
+        if segment.session_id.is_empty() {
+            "unavailable"
+        } else {
+            segment.session_id.as_str()
+        },
+        width,
+        palette,
+    );
+    push_detail_line(
+        lines,
+        "session file",
+        segment.session_file_label(),
+        width,
+        palette,
+    );
+    push_detail_line(
+        lines,
+        "session key",
+        segment.session_key.as_deref().unwrap_or("unavailable"),
+        width,
+        palette,
+    );
+    push_detail_line(lines, "resume", segment.resume_label(), width, palette);
+    push_detail_line(lines, "capture", &segment.capture_status, width, palette);
+    if let Some(code) = segment.capture_failure_code.as_deref() {
+        push_detail_line(lines, "failure code", code, width, palette);
+    }
+    if let Some(message) = segment.capture_failure_message.as_deref() {
+        push_detail_line(lines, "failure", message, width, palette);
+    }
+    if !segment.integrity_diagnostics.is_empty() {
+        for diagnostic in &segment.integrity_diagnostics {
+            push_detail_line(lines, "integrity", diagnostic, width, palette);
+        }
+    } else if segment.integrity_status != "complete" {
+        push_detail_line(
+            lines,
+            "integrity",
+            &segment.integrity_status,
+            width,
+            palette,
+        );
+    }
+    let links = attempt_entry_links(segment, attempt);
+    push_detail_line(
+        lines,
+        "first entry",
+        links
+            .and_then(|links| links.first_entry_id.as_deref())
+            .unwrap_or("unavailable"),
+        width,
+        palette,
+    );
+    push_detail_line(
+        lines,
+        "last entry",
+        links
+            .and_then(|links| links.last_entry_id.as_deref())
+            .unwrap_or("unavailable"),
+        width,
+        palette,
+    );
+}
+
+fn child_conversation_inspector_lines(
+    data: &RunData<'_>,
+    row: &ConversationRow,
+    selector: &ChildConversationSelector,
+    selected_entry: Option<usize>,
+    payload_expanded: bool,
+    width: usize,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(Span::styled(
+        sanitize_text(&format!("source: {}  (s/S switch)", row.label)),
+        Style::default().fg(palette.accent),
+    ))];
+    let segment = row
+        .segment_index
+        .and_then(|index| data.session_segments.get(index));
+    if let Some(segment) = segment {
+        let attempt = selector.attempt_id.as_deref().and_then(|attempt_id| {
+            segment
+                .attempts
+                .iter()
+                .find(|attempt| attempt.attempt_id == attempt_id)
+        });
+        push_child_identity_lines(
+            &mut lines,
+            segment,
+            attempt,
+            selector.attempt_id.as_deref(),
+            width,
+            palette,
+        );
+    }
+    lines.push(Line::from(""));
+    let Some(pages) = data.child_pages.get(selector) else {
+        lines.push(Line::from(Span::styled(
+            "Loading child conversation…",
+            Style::default().fg(palette.muted),
+        )));
+        return lines;
+    };
+    if let Some(unavailable) = pages.unavailable.as_deref() {
+        lines.push(Line::from(Span::styled(
+            sanitize_text(&format!("Child capture unavailable: {unavailable}")),
+            Style::default().fg(palette.error),
+        )));
+        lines.push(Line::from(Span::styled(
+            "No captured entries.",
+            Style::default().fg(palette.muted),
+        )));
+        return lines;
+    }
+    if let Some(page) = pages.entries.as_ref() {
+        lines.push(Line::from(Span::styled(
+            format!("child entries: {}", child_page_range(page)),
+            Style::default().fg(palette.muted),
+        )));
+    }
+    if let Some(page) = pages.events.as_ref() {
+        lines.push(Line::from(Span::styled(
+            format!("child events: {}", child_page_range(page)),
+            Style::default().fg(palette.muted),
+        )));
+    }
+    let entries = pages
+        .entries
+        .as_ref()
+        .map(|page| page.items.as_slice())
+        .unwrap_or(&[]);
+    let events = pages
+        .events
+        .as_ref()
+        .map(|page| page.items.as_slice())
+        .unwrap_or(&[]);
+    let local_selected = selected_entry.map(|selected| {
+        if selected == usize::MAX {
+            usize::MAX
+        } else {
+            pages
+                .entries
+                .as_ref()
+                .map_or(selected, |page| selected.saturating_sub(page.start as usize))
+        }
+    });
+    if pages.entries.is_none() || pages.events.is_none() {
+        lines.push(Line::from(Span::styled(
+            "Loading child conversation…",
+            Style::default().fg(palette.muted),
+        )));
+    }
+    if entries.is_empty() && events.is_empty() {
+        if pages.entries.is_some() || pages.events.is_some() {
+            lines.push(Line::from(Span::styled(
+                "No captured entries.",
+                Style::default().fg(palette.muted),
+            )));
+        }
+        return lines;
+    }
+    lines.extend(conversation::conversation_lines(
+        entries,
+        events,
+        &[],
+        None,
+        conversation::ConversationRenderOptions {
+            at_latest_step: true,
+            through_event_seq: None,
+            width,
+            palette,
+            run_dir: data.run_dir,
+            remote_artifacts: &data.remote_artifacts,
+            selected_entry: local_selected,
+            payload_expanded,
+            replay_checkpoint: pages.replay_checkpoint.as_ref(),
+        },
+    ));
+    lines
+}
+
 fn trace_events_for_scope<'a>(
     events: &'a [Value],
     visible_steps: &[StepRecord],
@@ -2985,6 +3483,19 @@ fn page_range(start: u64, length: usize, total: u64) -> String {
         "empty".to_string()
     } else {
         format!("showing {}-{}", start + 1, start + length as u64)
+    }
+}
+
+fn child_page_range(page: &crate::client::RemotePageData) -> String {
+    if page.total == 0 || page.items.is_empty() {
+        format!("empty of {}", page.total)
+    } else {
+        format!(
+            "showing {}-{} of {}",
+            page.start + 1,
+            page.start + page.items.len() as u64,
+            page.total
+        )
     }
 }
 
@@ -3509,8 +4020,17 @@ mod tests {
         valid_session_binding, GraphNodeStyle, InspectorTab, NodeBounds, Palette, Rect, StepRecord,
         TemporalDelay, TraceScope, DEFAULT_NODE_STYLE,
     };
-    use serde_json::json;
-    use std::collections::HashMap;
+    use super::{
+        child_conversation_inspector_lines, child_segment_for_attempt, conversation_rows,
+        steps_lines, RunData,
+    };
+    use crate::client::{ChildConversationPages, RemotePageData};
+    use crate::state::types::{
+        ChildConversationSelector, RunState, SessionSegmentAttemptLink, SessionSegmentSummary,
+        WorkflowDisplay,
+    };
+    use serde_json::{json, Value};
+    use std::collections::{BTreeMap, HashMap};
     use std::time::Duration;
 
     #[test]
@@ -3897,5 +4417,401 @@ mod tests {
             TraceScope::SelectedAttempt,
         );
         assert_eq!(selected.len(), 2);
+    }
+
+    fn sample_state() -> RunState {
+        serde_json::from_value(json!({
+            "schema":"pi-workflows.run-state.v1",
+            "traceSeq":1,
+            "runId":"run-1",
+            "workflowName":"child-test",
+            "startedAt":"2026-01-01T00:00:00.000Z",
+            "updatedAt":"2026-01-01T00:00:01.000Z",
+            "status":"completed",
+            "input":{},
+            "outputs":{},
+            "results":{},
+            "steps":[]
+        }))
+        .unwrap()
+    }
+
+    fn sample_display() -> WorkflowDisplay {
+        WorkflowDisplay {
+            status: crate::state::types::RunStatus::Completed,
+            activity: None,
+            controls: Vec::new(),
+            reason: None,
+            reason_content: None,
+        }
+    }
+
+    fn child_segment(
+        key: &str,
+        session_id: &str,
+        attempts: Vec<SessionSegmentAttemptLink>,
+    ) -> SessionSegmentSummary {
+        SessionSegmentSummary {
+            kind: "child".into(),
+            capture_key: Some(key.into()),
+            attempt_id: attempts
+                .first()
+                .filter(|_| key.starts_with("child:"))
+                .map(|attempt| attempt.attempt_id.clone()),
+            node_id: Some("build".into()),
+            session_id: session_id.into(),
+            session_key: key.strip_prefix("child-session:").map(str::to_string),
+            session_file: Some(format!("/tmp/{session_id}.jsonl")),
+            session_resume_command: Some(format!("pi --session /tmp/{session_id}.jsonl")),
+            capture_status: "complete".into(),
+            capture_failure_code: None,
+            capture_failure_message: None,
+            integrity_status: "complete".into(),
+            integrity_diagnostics: Vec::new(),
+            attempts,
+        }
+    }
+
+    fn attempt_link(attempt_id: &str, first: &str, last: &str) -> SessionSegmentAttemptLink {
+        SessionSegmentAttemptLink {
+            attempt_id: attempt_id.into(),
+            node_id: "build".into(),
+            first_entry_id: Some(first.into()),
+            last_entry_id: Some(last.into()),
+            prompt_entry_id: Some(first.into()),
+            response_entry_id: Some(last.into()),
+        }
+    }
+
+    fn sample_data<'a>(
+        state: &'a RunState,
+        display: &'a WorkflowDisplay,
+        segments: &'a [SessionSegmentSummary],
+        pages: &'a BTreeMap<ChildConversationSelector, ChildConversationPages>,
+    ) -> RunData<'a> {
+        RunData {
+            graph_revision: 0,
+            state,
+            display,
+            graph_steps: &[],
+            taken_transitions: &[],
+            graph_cursor: 0,
+            step_start: 0,
+            step_total: 0,
+            snapshot: None,
+            graph_layout: None,
+            events: &[],
+            trace_start: 0,
+            trace_total: 0,
+            session_bound: false,
+            session_entries: &[],
+            session_entry_start: 0,
+            session_entry_total: 0,
+            session_events: &[],
+            session_event_start: 0,
+            session_event_total: 0,
+            session_events_malformed: false,
+            session_events_torn_tail: false,
+            session_capture: None,
+            session_replay_checkpoint: None,
+            session_segments: segments,
+            child_pages: pages,
+            settings_scopes: &[],
+            settings_start: 0,
+            settings_total: 0,
+            follow_up_queue: None,
+            follow_up_start: 0,
+            follow_up_total: 0,
+            update_start: 0,
+            update_total: 0,
+            live: false,
+            possibly_interrupted: false,
+            run_dir: None,
+            remote_artifacts: HashMap::new(),
+        }
+    }
+
+    fn line_text(lines: &[ratatui::text::Line<'_>]) -> String {
+        lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn conversation_rows_separate_origin_child_segments_and_attempts() {
+        let state = sample_state();
+        let display = sample_display();
+        let segments = vec![
+            child_segment(
+                "child-session:build",
+                "session-build",
+                vec![
+                    attempt_link("attempt-a", "a-prompt", "a-response"),
+                    attempt_link("attempt-b", "b-prompt", "b-response"),
+                ],
+            ),
+            child_segment(
+                "child:attempt-c",
+                "session-c",
+                vec![attempt_link("attempt-c", "c-prompt", "c-response")],
+            ),
+        ];
+        let empty = BTreeMap::new();
+        let data = sample_data(&state, &display, &segments, &empty);
+        let rows = conversation_rows(&data);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].selector, None);
+        assert_eq!(
+            rows[1].selector,
+            Some(ChildConversationSelector::segment("child-session:build"))
+        );
+        assert_eq!(
+            rows[2].selector,
+            Some(ChildConversationSelector::attempt(
+                "child-session:build",
+                "attempt-a"
+            ))
+        );
+        assert_eq!(
+            rows[3].selector,
+            Some(ChildConversationSelector::attempt(
+                "child-session:build",
+                "attempt-b"
+            ))
+        );
+        assert_eq!(
+            rows[4].selector,
+            Some(ChildConversationSelector::segment("child:attempt-c"))
+        );
+        assert_eq!(
+            rows[5].selector,
+            Some(ChildConversationSelector::attempt(
+                "child:attempt-c",
+                "attempt-c"
+            ))
+        );
+        assert!(rows[2].label.contains("attempt-a"));
+        assert!(rows[3].label.contains("attempt-b"));
+    }
+
+    #[test]
+    fn child_conversation_renders_metadata_and_never_mixes_another_attempt() {
+        let state = sample_state();
+        let display = sample_display();
+        let segments = vec![child_segment(
+            "child-session:build",
+            "session-build",
+            vec![
+                attempt_link("attempt-a", "a-prompt", "a-response"),
+                attempt_link("attempt-b", "b-prompt", "b-response"),
+            ],
+        )];
+        let selector_a = ChildConversationSelector::attempt("child-session:build", "attempt-a");
+        let selector_b = ChildConversationSelector::attempt("child-session:build", "attempt-b");
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            selector_a.clone(),
+            ChildConversationPages {
+                entries: Some(RemotePageData {
+                    start: 0,
+                    total: 2,
+                    items: vec![
+                        json!({"seq":1,"at":"2026-01-01T00:00:01.000Z","entry":{"id":"a-prompt","type":"message","message":{"role":"user","content":"task a"}}}),
+                        json!({"seq":2,"at":"2026-01-01T00:00:02.000Z","entry":{"id":"a-response","type":"message","message":{"role":"assistant","content":"done a"}}}),
+                    ],
+                }),
+                events: Some(RemotePageData {
+                    start: 0,
+                    total: 4,
+                    items: vec![
+                        json!({"seq":1,"at":"2026-01-01T00:00:01.000Z","owner":{"kind":"step","nodeId":"build","attemptId":"attempt-a"},"turnId":"a","type":"turn_started","payload":{}}),
+                        json!({"seq":2,"at":"2026-01-01T00:00:01.000Z","owner":{"kind":"step","nodeId":"build","attemptId":"attempt-a"},"turnId":"a","messageId":"m-a","type":"message_started","payload":{"role":"assistant"}}),
+                        json!({"seq":3,"at":"2026-01-01T00:00:01.000Z","owner":{"kind":"step","nodeId":"build","attemptId":"attempt-a"},"turnId":"a","messageId":"m-a","type":"assistant_event","payload":{"type":"text_end","contentIndex":0,"content":"done a"}}),
+                        json!({"seq":4,"at":"2026-01-01T00:00:01.000Z","owner":{"kind":"step","nodeId":"build","attemptId":"attempt-a"},"turnId":"a","messageId":"m-a","type":"message_finished","payload":{"settled":true,"entryId":"a-response"}}),
+                    ],
+                }),
+                replay_checkpoint: None,
+                unavailable: None,
+            },
+        );
+        pages.insert(
+            selector_b.clone(),
+            ChildConversationPages {
+                entries: Some(RemotePageData {
+                    start: 0,
+                    total: 2,
+                    items: vec![
+                        json!({"seq":3,"at":"2026-01-01T00:00:03.000Z","entry":{"id":"b-prompt","type":"message","message":{"role":"user","content":"task b"}}}),
+                        json!({"seq":4,"at":"2026-01-01T00:00:04.000Z","entry":{"id":"b-response","type":"message","message":{"role":"assistant","content":"done b"}}}),
+                    ],
+                }),
+                events: Some(RemotePageData {
+                    start: 0,
+                    total: 4,
+                    items: vec![
+                        json!({"seq":7,"at":"2026-01-01T00:00:03.000Z","owner":{"kind":"step","nodeId":"build","attemptId":"attempt-b"},"turnId":"b","type":"turn_started","payload":{}}),
+                        json!({"seq":8,"at":"2026-01-01T00:00:03.000Z","owner":{"kind":"step","nodeId":"build","attemptId":"attempt-b"},"turnId":"b","messageId":"m-b","type":"message_started","payload":{"role":"assistant"}}),
+                        json!({"seq":9,"at":"2026-01-01T00:00:03.000Z","owner":{"kind":"step","nodeId":"build","attemptId":"attempt-b"},"turnId":"b","messageId":"m-b","type":"assistant_event","payload":{"type":"text_end","contentIndex":0,"content":"done b"}}),
+                        json!({"seq":10,"at":"2026-01-01T00:00:03.000Z","owner":{"kind":"step","nodeId":"build","attemptId":"attempt-b"},"turnId":"b","messageId":"m-b","type":"message_finished","payload":{"settled":true,"entryId":"b-response"}}),
+                    ],
+                }),
+                replay_checkpoint: Some(json!({
+                    "throughSeq":6,
+                    "messages":[],
+                    "tools":[],
+                    "settledEntryIds":[],
+                    "diagnostics":[]
+                })),
+                unavailable: None,
+            },
+        );
+        let data = sample_data(&state, &display, &segments, &pages);
+        let rows = conversation_rows(&data);
+        let palette = Palette::catppuccin();
+        let row_a = &rows[2];
+        let lines_a = child_conversation_inspector_lines(
+            &data,
+            row_a,
+            &selector_a,
+            None,
+            false,
+            120,
+            &palette,
+        );
+        let text_a = line_text(&lines_a);
+        assert!(text_a.contains("attempt-a"));
+        assert!(text_a.contains("child-session:build"));
+        assert!(text_a.contains("session-build"));
+        assert!(text_a.contains("/tmp/session-build.jsonl"));
+        assert!(text_a.contains("capture"));
+        assert!(text_a.contains("complete"));
+        assert!(text_a.contains("a-prompt"));
+        assert!(text_a.contains("a-response"));
+        assert!(text_a.contains("done a"));
+        assert!(!text_a.contains("task b"));
+        assert!(!text_a.contains("b-response"));
+
+        let row_b = &rows[3];
+        let lines_b = child_conversation_inspector_lines(
+            &data,
+            row_b,
+            &selector_b,
+            None,
+            false,
+            120,
+            &palette,
+        );
+        let text_b = line_text(&lines_b);
+        assert!(text_b.contains("attempt-b"));
+        assert!(text_b.contains("done b"));
+        assert!(text_b.contains("b-response"));
+        assert!(!text_b.contains("task a"));
+        assert!(!text_b.contains("sequence gap"));
+    }
+
+    #[test]
+    fn child_conversation_degrades_failed_and_unavailable_capture_clearly() {
+        let state = sample_state();
+        let display = sample_display();
+        let mut segment = child_segment(
+            "child:attempt-a",
+            "session-a",
+            vec![attempt_link("attempt-a", "a-prompt", "a-response")],
+        );
+        segment.capture_status = "failed".into();
+        segment.capture_failure_code = Some("spool_corrupt".into());
+        segment.capture_failure_message = Some("spool file is corrupt".into());
+        segment.integrity_status = "invalid".into();
+        segment.integrity_diagnostics = vec!["session capture failure details are corrupt".into()];
+        let segments = vec![segment];
+        let selector = ChildConversationSelector::attempt("child:attempt-a", "attempt-a");
+        let mut pages = BTreeMap::new();
+        let data = sample_data(&state, &display, &segments, &pages);
+        let rows = conversation_rows(&data);
+        let palette = Palette::catppuccin();
+        let loading = child_conversation_inspector_lines(
+            &data, &rows[1], &selector, None, false, 100, &palette,
+        );
+        let loading_text = line_text(&loading);
+        assert!(loading_text.contains("spool_corrupt"));
+        assert!(loading_text.contains("spool file is corrupt"));
+        assert!(loading_text.contains("Loading child conversation"));
+
+        pages.insert(
+            selector.clone(),
+            ChildConversationPages {
+                entries: None,
+                events: None,
+                replay_checkpoint: None,
+                unavailable: Some("Child conversation segment not found".into()),
+            },
+        );
+        let data = sample_data(&state, &display, &segments, &pages);
+        let unavailable = child_conversation_inspector_lines(
+            &data, &rows[1], &selector, None, false, 100, &palette,
+        );
+        let unavailable_text = line_text(&unavailable);
+        assert!(unavailable_text.contains("Child capture unavailable"));
+        assert!(unavailable_text.contains("No captured entries."));
+        assert!(!unavailable_text.contains("origin conversation"));
+    }
+
+    #[test]
+    fn step_inspector_links_co_agent_attempt_to_its_child_segment() {
+        let state = sample_state();
+        let display = sample_display();
+        let segments = vec![child_segment(
+            "child-session:build",
+            "session-build",
+            vec![attempt_link("attempt-a", "a-prompt", "a-response")],
+        )];
+        let pages = BTreeMap::new();
+        let data = sample_data(&state, &display, &segments, &pages);
+        let step: StepRecord = serde_json::from_value(json!({
+            "attemptId":"attempt-a",
+            "nodeId":"build",
+            "nodeType":"co-agent",
+            "outcome":"ok",
+            "startedAt":"2026-01-01T00:00:00.000Z",
+            "finishedAt":"2026-01-01T00:00:02.000Z",
+            "prompt":"do work",
+            "output":null
+        }))
+        .unwrap();
+        let palette = Palette::catppuccin();
+        let lines = steps_lines(
+            &data,
+            std::slice::from_ref(&step),
+            Some(&step),
+            0,
+            false,
+            120,
+            &palette,
+        );
+        let text = line_text(&lines);
+        assert!(text.contains("co-agent attempt"));
+        assert!(text.contains("attempt-a"));
+        assert!(text.contains("child-session:build"));
+        assert!(text.contains("session-build"));
+        assert!(text.contains("/tmp/session-build.jsonl"));
+        assert!(text.contains("a-prompt"));
+        assert!(text.contains("a-response"));
+        assert!(child_segment_for_attempt(&data, "attempt-a").is_some());
+
+        let empty_segments = Vec::new();
+        let data = sample_data(&state, &display, &empty_segments, &pages);
+        let lines = steps_lines(
+            &data,
+            std::slice::from_ref(&step),
+            Some(&step),
+            0,
+            false,
+            120,
+            &palette,
+        );
+        assert!(line_text(&lines).contains("child segment"));
+        assert!(line_text(&lines).contains("unavailable"));
     }
 }

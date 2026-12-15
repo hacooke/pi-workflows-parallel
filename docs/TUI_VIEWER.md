@@ -13,7 +13,7 @@ The run browser subscribes to small server-owned metadata views. It does not loa
 
 Each live view keeps the server's `display` value separate from the durable workflow `state`. The run browser, current-run status, timeline, and latest graph use `display` directly. During an origin-session model turn, the latest graph presents the durable `waitingOn` node as running. Replay continues to use durable state and recorded history. `piw` does not calculate another live status.
 
-The selected run contains bounded pages. Step, trace, session-entry, session-event, settings, follow-up, and update pages have both a row limit and a byte budget. Replay can jump to any position. The viewer loads the page that contains that position and keeps only the current windows. A session-event page includes the replay checkpoint immediately before its first event. A compact graph projection keeps the latest attempt for each node and the taken transitions up to the replay point.
+The selected run contains bounded pages. Step, trace, session-entry, session-event, settings, follow-up, and update pages have both a row limit and a byte budget. Replay can jump to any position. The viewer loads the page that contains that position and keeps only the current windows. A session-event page includes the replay checkpoint immediately before its first event. A child conversation page selects one `session.segments` child segment (and optionally one attempt link inside it) through the same `view.page` operation; child pages live in a selector-keyed client cache and never replace the origin entry, event, or replay fields. A new snapshot revision discards the child cache and re-requests the selected child pages. A compact graph projection keeps the latest attempt for each node and the taken transitions up to the replay point.
 
 Large values use server content references. `piw` fetches workflow definitions, graph history, and complete server display reasons before it publishes the related live view. It fetches other large details when the user opens them. It verifies the byte count and SHA-256 digest before it shows the complete text or JSON value. Page and content requests run outside input and drawing through the shared client protocol. A newer page selection replaces the previous request, including when the user returns to an earlier page. A failed first read leaves the run browser usable. A failed refresh keeps the last good view and marks it stale.
 
@@ -27,7 +27,7 @@ The Rust client gives each selected run one decode state:
 - pending while the first snapshot or requested referenced content is incomplete; or
 - invalid when a required document or field cannot be decoded.
 
-Only the pending state shows `Loading run…`. The invalid state shows a safe error that names the failed section without including the run payload, session text, or artifact content. A newer snapshot or completed content request replaces the cached result, so a valid update clears an old error. Local sockets and WebSockets use the same decoder.
+Only the pending state shows `Loading run…`. The invalid state shows a safe error that names the failed section without including the run payload, session text, or artifact content. A newer snapshot or completed content request replaces the cached result, so a valid update clears an old error. Local sockets and WebSockets use the same decoder. `session.segments` selector fields and attempt links are validated strictly, while a missing or malformed child capture or integrity summary degrades to a visible status and diagnostic instead of invalidating the whole run.
 
 The JSON wire shape and all version-1 schema identifiers remain unchanged. This behavior needs no state migration or compatibility path. See [Fix piw snapshot decoding](plans/2026-09-11-piw-snapshot-decoding-plan.md).
 
@@ -156,7 +156,7 @@ the browser.
   thinking, tool-call construction, and tool execution, then switches settled
   messages to the verbatim Pi entry. Raw records remain expandable. Info shows
   run metadata, final output, settings scopes and change numbers, queued
-  follow-up states, capture status, counts, and integrity diagnostics.
+  follow-up states, capture status, counts, and integrity diagnostics. For a co-agent step, the Steps pane links its attempt to the matching child conversation segment (attempt id, segment key, session id and file path or `unavailable`, persistent session key and resume command when present, capture status and failure details, and first/last entry links); a missing child segment is shown as `unavailable`.
 - **Timeline:** run status, elapsed time, replay track, playhead, position,
   playback controls, and speed. Every playback action uses the same bracketed
   symbol-button style as the inspector and theme actions. The controls accept
@@ -236,6 +236,30 @@ When `auto_switch` is enabled, `PIW_THEME_APPEARANCE=dark|light` or the server's
 `COLORFGBG` value selects `dark_name` or `light_name` at startup. A manual
 selection in the picker disables automatic switching.
 
+## Child conversations
+
+The Conversation tab selects one source row with `s` (forward) and `S`
+(backward): the origin conversation first, then one row for every child
+`session.segments` entry and one row for every co-agent attempt linked in that
+segment. Shared persistent-session segments therefore show separate attempt
+rows beside their segment row, and origin entries stay separate from every
+child row. Selection resets to origin on a run change or when the selected row
+disappears.
+
+A selected child view shows the segment key, attempt id when scoped, Pi session
+id, session file path (or `unavailable`), persistent session key and resume
+command when known, capture status (`complete`, `recording`, `failed`,
+`unavailable`, or `invalid`), failure code and message, integrity diagnostics,
+and the attempt's first and last entry links before the captured entries. The
+conversation folds events with the page replay checkpoint; an attempt range
+starts from the checkpoint sequence before its first event so shared segments
+do not report a false sequence gap. Entries and events replay from the workflow
+database through `view.page` only, never from a live terminal or Pi session
+file. Missing, loading, failed, or corrupt child capture shows a clear status or
+`No captured entries.` message and never falls back to origin entries. Child
+conversation events stay outside the run timeline and run-wide replay. Nested
+child scopes are later work.
+
 ## Replay semantics
 
 A session-bound run uses the temporal session event journal as its replay
@@ -291,7 +315,8 @@ The server resolves expanded prompt and output fields from durable content. Loca
 - Browser: `b` expands or collapses it. Up/Down or `j`/`k` selects a run. Drag
   its right border to resize it.
 - Inspector: Enter expands the selected step, trace payload, or conversation
-  entry. In Trace, `v` changes scope. In Info, `<` and `>` load the previous or next settings, follow-up, and current-update pages. Page Up/Down scrolls long content. Drag its top border to resize the bottom panel.
+  entry. In Conversation, `s` and `S` cycle origin and child conversation
+  sources. In Trace, `v` changes scope. In Info, `<` and `>` load the previous or next settings, follow-up, and current-update pages. Page Up/Down scrolls long content. Drag its top border to resize the bottom panel.
 - Theme: `,` opens the picker; arrows or `j`/`k` preview. Click `[✓ Apply]` or
   `[× Cancel]`; Enter and Escape remain the keyboard equivalents.
 - `q` or Ctrl-C quits.

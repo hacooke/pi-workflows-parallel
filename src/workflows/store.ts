@@ -85,6 +85,7 @@ import type {
   WorkflowMountedSource,
   WorkflowStepRecord,
   SessionCaptureIntegrity,
+  SessionSegmentAttemptLink,
   SessionSegmentSummary,
   WorkflowSessionBinding,
   WorkflowSessionCapture,
@@ -880,6 +881,21 @@ type CaptureEventRow = {
   eventSeq: number;
   eventType: string;
   payloadHash: Buffer;
+};
+
+type SegmentAttemptRow = {
+  attemptId: string;
+  nodeId: string;
+  firstEntryId: string | null;
+  lastEntryId: string | null;
+  promptEntryId: string | null;
+  responseEntryId: string | null;
+};
+
+type ChildSegmentPageSelection = {
+  segment: SegmentRow;
+  summary: SessionSegmentSummary;
+  attemptId: string | undefined;
 };
 
 export type { SessionCaptureIntegrity } from "./types.js";
@@ -4571,6 +4587,310 @@ export class WorkflowRunStore {
     return parseJson(canonicalJson(checkpoint));
   }
 
+  /** Read one child conversation segment summary for a piw selector. */
+  readChildSessionSegmentSummary(runId: string, segmentKey: string): SessionSegmentSummary | null {
+    const segment = this.childSegmentRow(runId, segmentKey);
+    if (segment === undefined) return null;
+    const status = this.readRunRow(runId)?.status ?? "running";
+    return this.segmentSummary(segment, status);
+  }
+
+  /**
+   * Counts for one child segment or one attempt range inside it. Entries use
+   * the attempt's linked first/last range; events filter by owner attempt.
+   */
+  readChildSessionSegmentCounts(
+    runId: string,
+    segmentKey: string,
+    attemptId?: string,
+  ): { entries: number; events: number } | null {
+    const selection = this.childSegmentSelection(runId, segmentKey, attemptId);
+    if (selection === null) return null;
+    return {
+      entries: this.childEntryCount(selection),
+      events: this.childEventCount(selection),
+    };
+  }
+
+  /** Read one bounded child entry window from SQLite, never a live Pi session file. */
+  readChildSessionSegmentEntries(
+    runId: string,
+    segmentKey: string,
+    attemptId: string | undefined,
+    range: WorkflowRunViewRange,
+  ): WorkflowSessionEntryRecord[] {
+    const selection = this.childSegmentSelection(runId, segmentKey, attemptId);
+    if (selection === null) return [];
+    return this.childEntryRecords(selection, range);
+  }
+
+  /** Read one bounded child event window from SQLite, never a live terminal or file. */
+  readChildSessionSegmentEvents(
+    runId: string,
+    segmentKey: string,
+    attemptId: string | undefined,
+    range: WorkflowRunViewRange,
+  ): WorkflowSessionEventRecord[] {
+    const selection = this.childSegmentSelection(runId, segmentKey, attemptId);
+    if (selection === null) return [];
+    return this.childEventRecords(selection, range);
+  }
+
+  /**
+   * Child replay checkpoint before one event page. Attempt ranges resume after
+   * the sequence before their first event so the reducer does not report a
+   * false gap for the shared segment's earlier attempts.
+   */
+  readChildSessionReplayCheckpoint(
+    runId: string,
+    request: { segmentKey: string; attemptId?: string; pageStart: number },
+  ): JsonValue | null {
+    if (!Number.isSafeInteger(request.pageStart) || request.pageStart < 0) {
+      throw new Error("Session replay checkpoint page start must be a non-negative integer");
+    }
+    const selection = this.childSegmentSelection(runId, request.segmentKey, request.attemptId);
+    if (selection === null) return null;
+    const first = this.childEventSeqAt(selection, 0);
+    if (first === null) return null;
+    const base = first > 1 ? first - 1 : 0;
+    const target =
+      request.pageStart === 0
+        ? base
+        : (this.childEventSeqAt(selection, request.pageStart - 1) ?? 0);
+    if (target === 0) return null;
+    let checkpoint =
+      base > 0
+        ? {
+            throughSeq: base,
+            messages: [],
+            tools: [],
+            settledEntryIds: [],
+            diagnostics: [],
+          }
+        : reduceSessionEvents([], [], 0);
+    if (target > checkpoint.throughSeq) {
+      const events = this.childEventRecordsBetween(selection, checkpoint.throughSeq, target);
+      checkpoint = reduceSessionEventsFromCheckpoint([], events, target, checkpoint);
+    }
+    checkpoint = boundedTemporalCheckpoint(checkpoint);
+    return parseJson(canonicalJson(checkpoint));
+  }
+
+  private childSegmentRow(runId: string, segmentKey: string): SegmentRow | undefined {
+    const ref = decodeSessionSegmentKey(segmentKey);
+    if (ref.kind !== "child" && ref.kind !== "childSession") return undefined;
+    const row = this.segmentRow(segmentIdFor(runId, segmentKey));
+    if (
+      row === undefined ||
+      row.runId !== runId ||
+      row.kind !== "child" ||
+      row.captureKey !== segmentKey
+    ) {
+      return undefined;
+    }
+    return row;
+  }
+
+  private childSegmentSelection(
+    runId: string,
+    segmentKey: string,
+    attemptId: string | undefined,
+  ): ChildSegmentPageSelection | null {
+    const segment = this.childSegmentRow(runId, segmentKey);
+    if (segment === undefined) return null;
+    const status = this.readRunRow(runId)?.status ?? "running";
+    const summary = this.segmentSummary(segment, status);
+    if (attemptId !== undefined) {
+      const linked =
+        segment.attemptId === attemptId ||
+        summary.attempts.some((attempt) => attempt.attemptId === attemptId);
+      if (!linked) {
+        throw new Error(
+          `Attempt ${attemptId} is not linked to child conversation segment ${segmentKey}`,
+        );
+      }
+    }
+    return { segment, summary, attemptId };
+  }
+
+  private childAttemptEntryRange(
+    segment: SegmentRow,
+    attemptId: string,
+  ): { low: number; high: number } | null {
+    const rows = this.state.connection
+      .prepare(
+        `SELECT role, entry_id AS entryId FROM attempt_entries
+         WHERE attempt_id = ? AND segment_id = ? AND role IN ('first', 'last')`,
+      )
+      .all(attemptId, segment.segmentId)
+      .filter(
+        (row): row is { role: string; entryId: string } =>
+          isRecord(row) && typeof row.role === "string" && typeof row.entryId === "string",
+      );
+    const firstId = rows.find((row) => row.role === "first")?.entryId;
+    const lastId = rows.find((row) => row.role === "last")?.entryId;
+    if (firstId === undefined || lastId === undefined) return null;
+    const seqOf = (entryId: string): number | undefined => {
+      const row = this.state.connection
+        .prepare(
+          `SELECT entry_seq AS seq FROM session_entries
+           WHERE segment_id = ? AND entry_id = ? AND owner_kind = 'step' AND owner_attempt_id = ?`,
+        )
+        .get(segment.segmentId, entryId, attemptId);
+      return isRecord(row) && typeof row.seq === "number" ? row.seq : undefined;
+    };
+    const first = seqOf(firstId);
+    const last = seqOf(lastId);
+    if (first === undefined || last === undefined) return null;
+    return { low: Math.min(first, last), high: Math.max(first, last) };
+  }
+
+  private childEntryPredicate(selection: ChildSegmentPageSelection): {
+    where: string;
+    params: unknown[];
+  } {
+    if (selection.attemptId === undefined) {
+      return { where: "segment_id = ?", params: [selection.segment.segmentId] };
+    }
+    const range = this.childAttemptEntryRange(selection.segment, selection.attemptId);
+    if (range === null) {
+      return {
+        where: "segment_id = ? AND 1 = 0",
+        params: [selection.segment.segmentId],
+      };
+    }
+    return {
+      where:
+        "segment_id = ? AND owner_kind = 'step' AND owner_attempt_id = ? AND entry_seq BETWEEN ? AND ?",
+      params: [selection.segment.segmentId, selection.attemptId, range.low, range.high],
+    };
+  }
+
+  private childEventPredicate(selection: ChildSegmentPageSelection): {
+    where: string;
+    params: unknown[];
+  } {
+    if (selection.attemptId === undefined) {
+      return { where: "segment_id = ?", params: [selection.segment.segmentId] };
+    }
+    return {
+      where: "segment_id = ? AND owner_kind = 'step' AND owner_attempt_id = ?",
+      params: [selection.segment.segmentId, selection.attemptId],
+    };
+  }
+
+  private childEntryCount(selection: ChildSegmentPageSelection): number {
+    const predicate = this.childEntryPredicate(selection);
+    const row = this.state.connection
+      .prepare(`SELECT count(*) AS count FROM session_entries WHERE ${predicate.where}`)
+      .get(...predicate.params);
+    return isCountRow(row) ? row.count : 0;
+  }
+
+  private childEventCount(selection: ChildSegmentPageSelection): number {
+    const predicate = this.childEventPredicate(selection);
+    const row = this.state.connection
+      .prepare(`SELECT count(*) AS count FROM session_events WHERE ${predicate.where}`)
+      .get(...predicate.params);
+    return isCountRow(row) ? row.count : 0;
+  }
+
+  private childEventSeqAt(selection: ChildSegmentPageSelection, offset: number): number | null {
+    const predicate = this.childEventPredicate(selection);
+    const row = this.state.connection
+      .prepare(
+        `SELECT event_seq AS seq FROM session_events
+         WHERE ${predicate.where} ORDER BY event_seq LIMIT 1 OFFSET ?`,
+      )
+      .get(...predicate.params, offset);
+    return isRecord(row) && typeof row.seq === "number" ? row.seq : null;
+  }
+
+  private childEntryRecords(
+    selection: ChildSegmentPageSelection,
+    range: WorkflowRunViewRange,
+  ): WorkflowSessionEntryRecord[] {
+    if (range.limit <= 0) return [];
+    const predicate = this.childEntryPredicate(selection);
+    return this.state.connection
+      .prepare(
+        `SELECT entry_seq AS entrySeq, entry_hash AS entryHash,
+                owner_kind AS ownerKind, owner_node_id AS ownerNodeId,
+                owner_attempt_id AS ownerAttemptId, recorded_at AS recordedAt
+         FROM session_entries WHERE ${predicate.where}
+         ORDER BY entry_seq LIMIT ? OFFSET ?`,
+      )
+      .all(...predicate.params, range.limit, range.start)
+      .filter(isSessionEntryRow)
+      .map((row) => ({
+        seq: row.entrySeq,
+        at: new Date(row.recordedAt).toISOString(),
+        entry: this.state.readJson(row.entryHash) as Record<string, unknown>,
+        owner: sessionOwnerFromColumns(row.ownerKind, row.ownerNodeId, row.ownerAttemptId),
+      }));
+  }
+
+  private childEventRecords(
+    selection: ChildSegmentPageSelection,
+    range: WorkflowRunViewRange,
+  ): WorkflowSessionEventRecord[] {
+    if (range.limit <= 0) return [];
+    const predicate = this.childEventPredicate(selection);
+    return this.state.connection
+      .prepare(
+        `SELECT event_seq AS eventSeq, event_type AS eventType,
+                owner_kind AS ownerKind, owner_node_id AS ownerNodeId,
+                owner_attempt_id AS ownerAttemptId, turn_id AS turnId, message_id AS messageId,
+                tool_call_id AS toolCallId, payload_hash AS payloadHash,
+                recorded_at AS recordedAt
+         FROM session_events WHERE ${predicate.where}
+         ORDER BY event_seq LIMIT ? OFFSET ?`,
+      )
+      .all(...predicate.params, range.limit, range.start)
+      .filter(isSessionEventRow)
+      .map((row) => ({
+        seq: row.eventSeq,
+        at: new Date(row.recordedAt).toISOString(),
+        owner: sessionOwnerFromColumns(row.ownerKind, row.ownerNodeId, row.ownerAttemptId),
+        ...(row.turnId === null ? {} : { turnId: row.turnId }),
+        ...(row.messageId === null ? {} : { messageId: row.messageId }),
+        ...(row.toolCallId === null ? {} : { toolCallId: row.toolCallId }),
+        type: row.eventType,
+        payload: this.state.readJson(row.payloadHash) as Record<string, unknown>,
+      }));
+  }
+
+  private childEventRecordsBetween(
+    selection: ChildSegmentPageSelection,
+    afterSequence: number,
+    throughSequence: number,
+  ): WorkflowSessionEventRecord[] {
+    const predicate = this.childEventPredicate(selection);
+    return this.state.connection
+      .prepare(
+        `SELECT event_seq AS eventSeq, event_type AS eventType,
+                owner_kind AS ownerKind, owner_node_id AS ownerNodeId,
+                owner_attempt_id AS ownerAttemptId, turn_id AS turnId, message_id AS messageId,
+                tool_call_id AS toolCallId, payload_hash AS payloadHash,
+                recorded_at AS recordedAt
+         FROM session_events
+         WHERE ${predicate.where} AND event_seq > ? AND event_seq <= ?
+         ORDER BY event_seq`,
+      )
+      .all(...predicate.params, afterSequence, throughSequence)
+      .filter(isSessionEventRow)
+      .map((row) => ({
+        seq: row.eventSeq,
+        at: new Date(row.recordedAt).toISOString(),
+        owner: sessionOwnerFromColumns(row.ownerKind, row.ownerNodeId, row.ownerAttemptId),
+        ...(row.turnId === null ? {} : { turnId: row.turnId }),
+        ...(row.messageId === null ? {} : { messageId: row.messageId }),
+        ...(row.toolCallId === null ? {} : { toolCallId: row.toolCallId }),
+        type: row.eventType,
+        payload: this.state.readJson(row.payloadHash) as Record<string, unknown>,
+      }));
+  }
+
   listRuns(options: ReadWorkflowRunOptions = {}): LoadedWorkflowRun[] {
     const rows = this.state.connection
       .prepare("SELECT run_id AS runId FROM runs ORDER BY created_at DESC, run_id DESC")
@@ -6222,18 +6542,49 @@ export class WorkflowRunStore {
   }
 
   private captureFromSegmentRow(segment: SegmentRow): WorkflowSessionCapture {
-    const failure =
-      segment.failureHash === null
-        ? undefined
-        : (this.state.readJson(segment.failureHash) as WorkflowSessionCapture["failure"]);
+    return this.captureProjectionFromSegmentRow(segment).capture;
+  }
+
+  /**
+   * Project one segment capture without trusting its stored failure blob. A
+   * missing or malformed failure record degrades to a bounded failed status so
+   * one corrupt segment cannot break the whole viewer.
+   */
+  private captureProjectionFromSegmentRow(segment: SegmentRow): {
+    capture: WorkflowSessionCapture;
+    corruptFailure: boolean;
+  } {
+    let failure: WorkflowSessionCaptureFailure | undefined;
+    let corruptFailure = false;
+    if (segment.failureHash !== null) {
+      let parsed: JsonValue | undefined;
+      try {
+        parsed = this.state.readJson(segment.failureHash);
+      } catch {
+        parsed = undefined;
+      }
+      if (isCaptureFailureValue(parsed)) {
+        failure = parsed;
+      } else {
+        corruptFailure = true;
+        failure = {
+          failedAt: new Date(segment.finishedAt ?? segment.createdAt).toISOString(),
+          code: "capture_corrupt",
+          message: "session capture failure details are unavailable",
+        };
+      }
+    }
     return {
-      schema: SESSION_CAPTURE_SCHEMA,
-      eventSchema: SESSION_EVENT_SCHEMA,
-      status: segment.status,
-      eventCount: segment.eventCount,
-      entryCount: segment.entryCount,
-      lastEventSeq: segment.eventCount,
-      ...(failure === undefined ? {} : { failure }),
+      capture: {
+        schema: SESSION_CAPTURE_SCHEMA,
+        eventSchema: SESSION_EVENT_SCHEMA,
+        status: corruptFailure ? "failed" : segment.status,
+        eventCount: segment.eventCount,
+        entryCount: segment.entryCount,
+        lastEventSeq: segment.eventCount,
+        ...(failure === undefined ? {} : { failure }),
+      },
+      corruptFailure,
     };
   }
 
@@ -6242,8 +6593,10 @@ export class WorkflowRunStore {
     capture: WorkflowSessionCapture,
     durableCounts: { entries: number; events: number },
     runStatus: string,
+    corruptFailure = false,
   ): SessionCaptureIntegrity {
     const diagnostics: string[] = [];
+    if (corruptFailure) diagnostics.push("session capture failure details are corrupt");
     if (
       durableCounts.entries !== segment.entryCount ||
       durableCounts.events !== segment.eventCount
@@ -6254,17 +6607,17 @@ export class WorkflowRunStore {
       diagnostics.push("terminal run still reports recording capture");
     }
     if (diagnostics.length > 0) return { status: "invalid", diagnostics };
-    if (segment.status === "failed") {
+    if (capture.status === "failed") {
       return {
         status: "failed",
         diagnostics: [capture.failure?.message ?? "session capture failed"],
       };
     }
-    return { status: segment.status, diagnostics: [] };
+    return { status: capture.status, diagnostics: [] };
   }
 
   private segmentSummary(segment: SegmentRow, runStatus: string): SessionSegmentSummary {
-    const capture = this.captureFromSegmentRow(segment);
+    const { capture, corruptFailure } = this.captureProjectionFromSegmentRow(segment);
     const kind = assertSessionSegmentKind(segment.kind);
     const integrity = this.segmentIntegrity(
       segment,
@@ -6274,6 +6627,7 @@ export class WorkflowRunStore {
         events: sessionRecordCount(this.state, "session_events", segment.segmentId),
       },
       runStatus,
+      corruptFailure,
     );
     return {
       kind,
@@ -6284,7 +6638,70 @@ export class WorkflowRunStore {
       ...this.segmentSessionProjection(segment),
       session: capture,
       integrity,
+      attempts: this.segmentAttemptLinks(segment, kind),
     };
+  }
+
+  /** Child attempt link ranges in node attempt order; non-child segments carry none. */
+  private segmentAttemptLinks(
+    segment: SegmentRow,
+    kind: SessionSegmentSummary["kind"],
+  ): SessionSegmentAttemptLink[] {
+    if (kind !== "child") return [];
+    const sessionKey = segment.captureKey?.startsWith("child-session:")
+      ? segment.captureKey.slice("child-session:".length)
+      : null;
+    const rows = this.state.connection
+      .prepare(
+        `SELECT na.attempt_id AS attemptId, na.node_id AS nodeId,
+                (SELECT ae.entry_id FROM attempt_entries ae
+                  WHERE ae.attempt_id = na.attempt_id AND ae.segment_id = ?
+                    AND ae.role = 'first') AS firstEntryId,
+                (SELECT ae.entry_id FROM attempt_entries ae
+                  WHERE ae.attempt_id = na.attempt_id AND ae.segment_id = ?
+                    AND ae.role = 'last') AS lastEntryId,
+                (SELECT ae.entry_id FROM attempt_entries ae
+                  WHERE ae.attempt_id = na.attempt_id AND ae.segment_id = ?
+                    AND ae.role = 'prompt') AS promptEntryId,
+                (SELECT ae.entry_id FROM attempt_entries ae
+                  WHERE ae.attempt_id = na.attempt_id AND ae.segment_id = ?
+                    AND ae.role = 'response') AS responseEntryId
+         FROM node_attempts na
+         WHERE na.run_id = ?
+           AND (
+             na.attempt_id = ?
+             OR (
+               ? IS NOT NULL AND na.attempt_id IN (
+                 SELECT ca.attempt_id FROM co_agent_attempts ca
+                 WHERE ca.run_id = ? AND ca.session_key = ?
+               )
+             )
+             OR na.attempt_id IN (
+               SELECT ae.attempt_id FROM attempt_entries ae WHERE ae.segment_id = ?
+             )
+           )
+         ORDER BY na.attempt_number, na.created_at, na.attempt_id`,
+      )
+      .all(
+        segment.segmentId,
+        segment.segmentId,
+        segment.segmentId,
+        segment.segmentId,
+        segment.runId,
+        segment.attemptId,
+        sessionKey,
+        segment.runId,
+        sessionKey,
+        segment.segmentId,
+      );
+    return rows.filter(isSegmentAttemptRow).map((row) => ({
+      attemptId: row.attemptId,
+      nodeId: row.nodeId,
+      firstEntryId: row.firstEntryId,
+      lastEntryId: row.lastEntryId,
+      promptEntryId: row.promptEntryId,
+      responseEntryId: row.responseEntryId,
+    }));
   }
 
   /** Persistent key, saved file, and resume command for a child segment. */
@@ -6365,7 +6782,7 @@ export class WorkflowRunStore {
         type: row.eventType,
         payload: this.state.readJson(row.payloadHash) as Record<string, unknown>,
       }));
-    const capture = this.captureFromSegmentRow(segment);
+    const { capture, corruptFailure } = this.captureProjectionFromSegmentRow(segment);
     const durableCounts =
       ranges === undefined
         ? { entries: entries.length, events: events.length }
@@ -6373,7 +6790,13 @@ export class WorkflowRunStore {
             entries: sessionRecordCount(this.state, "session_entries", segment.segmentId),
             events: sessionRecordCount(this.state, "session_events", segment.segmentId),
           };
-    const integrity = this.segmentIntegrity(segment, capture, durableCounts, runState.status);
+    const integrity = this.segmentIntegrity(
+      segment,
+      capture,
+      durableCounts,
+      runState.status,
+      corruptFailure,
+    );
     return {
       kind: assertSessionSegmentKind(segment.kind),
       captureKey: segment.captureKey,
@@ -7407,6 +7830,30 @@ function isEventRow(value: unknown): value is EventRow {
 
 function isSegmentRow(value: unknown): value is SegmentRow {
   return isRecord(value);
+}
+
+function isSegmentAttemptRow(value: unknown): value is SegmentAttemptRow {
+  return (
+    isRecord(value) &&
+    typeof value.attemptId === "string" &&
+    typeof value.nodeId === "string" &&
+    (typeof value.firstEntryId === "string" || value.firstEntryId === null) &&
+    (typeof value.lastEntryId === "string" || value.lastEntryId === null) &&
+    (typeof value.promptEntryId === "string" || value.promptEntryId === null) &&
+    (typeof value.responseEntryId === "string" || value.responseEntryId === null)
+  );
+}
+
+function isCaptureFailureValue(value: unknown): value is WorkflowSessionCaptureFailure {
+  return (
+    isRecord(value) &&
+    typeof value.failedAt === "string" &&
+    value.failedAt.length > 0 &&
+    typeof value.code === "string" &&
+    value.code.length > 0 &&
+    typeof value.message === "string" &&
+    value.message.length > 0
+  );
 }
 
 function isNodeIdRow(value: unknown): value is { nodeId: string } {

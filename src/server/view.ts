@@ -76,6 +76,25 @@ type RunPageRequest = {
   cursor: number;
 };
 
+export type ChildSessionPageRequest = RunPageRequest & {
+  segmentKey: string;
+  attemptId?: string;
+};
+
+export type ChildSessionPageResult = {
+  runId: string;
+  revision: number;
+  segmentKey: string;
+  attemptId?: string;
+  page: { start: number; total: number; items: JsonValue[] };
+  replayCheckpoint?: JsonValue;
+};
+
+export type ChildSessionPageReceipt = ChildSessionPageResult & {
+  kind: WorkflowPageKind;
+  cursor: number;
+};
+
 type ContentRecord = {
   runId: string;
   path: string;
@@ -219,6 +238,85 @@ export class ServerViewStore {
 
   page(runId: string, request: RunPageRequest): WorkflowRunView | null {
     return this.state.readTransaction(() => this.readRun(runId, request));
+  }
+
+  /**
+   * Read one bounded child conversation page from SQLite through the existing
+   * session entry/event projections. Origin entry/event/replay fields stay
+   * untouched; selector validation happens here against the stored segment.
+   */
+  childPage(runId: string, request: ChildSessionPageRequest): ChildSessionPageReceipt | null {
+    return this.state.readTransaction(() => {
+      if (request.kind !== "session_entries" && request.kind !== "session_events") {
+        throw new Error("view.page segmentKey is only valid for session pages");
+      }
+      const summary = this.runs.readChildSessionSegmentSummary(runId, request.segmentKey);
+      if (summary === null) return null;
+      if (
+        request.attemptId !== undefined &&
+        summary.attemptId !== request.attemptId &&
+        !summary.attempts.some((attempt) => attempt.attemptId === request.attemptId)
+      ) {
+        throw new Error(
+          `view.page attemptId is not linked to child conversation segment ${request.segmentKey}`,
+        );
+      }
+      const counts = this.runs.readChildSessionSegmentCounts(
+        runId,
+        request.segmentKey,
+        request.attemptId,
+      );
+      if (counts === null) return null;
+      const base = {
+        runId,
+        revision: this.presentationRevision(runId),
+        kind: request.kind,
+        cursor: request.cursor,
+        segmentKey: request.segmentKey,
+        ...(request.attemptId === undefined ? {} : { attemptId: request.attemptId }),
+      };
+      if (request.kind === "session_entries") {
+        const range = viewRange(counts.entries, request.cursor);
+        const entries = this.runs.readChildSessionSegmentEntries(
+          runId,
+          request.segmentKey,
+          request.attemptId,
+          range,
+        );
+        const page = byteBoundedCandidatePage(
+          entries,
+          range.start,
+          counts.entries,
+          request.cursor,
+          (entry) => this.projectSessionEntry(runId, entry),
+        );
+        return { ...base, page };
+      }
+      const range = viewRange(counts.events, request.cursor);
+      const events = this.runs.readChildSessionSegmentEvents(
+        runId,
+        request.segmentKey,
+        request.attemptId,
+        range,
+      );
+      const page = byteBoundedCandidatePage(
+        events,
+        range.start,
+        counts.events,
+        request.cursor,
+        (event) => this.projectSessionEvent(runId, event),
+      );
+      const checkpoint = this.runs.readChildSessionReplayCheckpoint(runId, {
+        segmentKey: request.segmentKey,
+        ...(request.attemptId === undefined ? {} : { attemptId: request.attemptId }),
+        pageStart: page.start,
+      });
+      return {
+        ...base,
+        page,
+        replayCheckpoint: this.projectReplayCheckpoint(runId, checkpoint),
+      };
+    });
   }
 
   private readRun(runId: string, page?: RunPageRequest): WorkflowRunView | null {

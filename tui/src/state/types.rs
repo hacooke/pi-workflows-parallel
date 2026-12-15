@@ -516,6 +516,89 @@ pub struct SessionCaptureFailure {
     pub message: String,
 }
 
+/// One co-agent attempt's entry links inside a child conversation segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSegmentAttemptLink {
+    pub attempt_id: String,
+    pub node_id: String,
+    pub first_entry_id: Option<String>,
+    pub last_entry_id: Option<String>,
+    pub prompt_entry_id: Option<String>,
+    pub response_entry_id: Option<String>,
+}
+
+/// Compact, degraded-safe view of one `session.segments` summary. Capture and
+/// integrity problems stay display data instead of failing the whole run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSegmentSummary {
+    pub kind: String,
+    pub capture_key: Option<String>,
+    pub attempt_id: Option<String>,
+    pub node_id: Option<String>,
+    pub session_id: String,
+    pub session_key: Option<String>,
+    pub session_file: Option<String>,
+    pub session_resume_command: Option<String>,
+    pub capture_status: String,
+    pub capture_failure_code: Option<String>,
+    pub capture_failure_message: Option<String>,
+    pub integrity_status: String,
+    pub integrity_diagnostics: Vec<String>,
+    pub attempts: Vec<SessionSegmentAttemptLink>,
+}
+
+impl SessionSegmentSummary {
+    pub fn is_child(&self) -> bool {
+        self.kind == "child"
+    }
+
+    pub fn selector(&self) -> Option<ChildConversationSelector> {
+        let segment_key = self.capture_key.clone()?;
+        Some(ChildConversationSelector {
+            segment_key,
+            attempt_id: None,
+        })
+    }
+
+    pub fn session_file_label(&self) -> &str {
+        self.session_file.as_deref().unwrap_or("unavailable")
+    }
+
+    pub fn resume_label(&self) -> &str {
+        self.session_resume_command
+            .as_deref()
+            .unwrap_or("unavailable")
+    }
+}
+
+/// Selector for one child conversation segment or one attempt inside it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChildConversationSelector {
+    pub segment_key: String,
+    pub attempt_id: Option<String>,
+}
+
+impl ChildConversationSelector {
+    pub fn segment(segment_key: impl Into<String>) -> Self {
+        Self {
+            segment_key: segment_key.into(),
+            attempt_id: None,
+        }
+    }
+
+    pub fn attempt(segment_key: impl Into<String>, attempt_id: impl Into<String>) -> Self {
+        Self {
+            segment_key: segment_key.into(),
+            attempt_id: Some(attempt_id.into()),
+        }
+    }
+
+    pub fn cache_key(&self) -> String {
+        serde_json::to_string(&(&self.segment_key, &self.attempt_id))
+            .unwrap_or_else(|_| self.segment_key.clone())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionCapture {
     pub schema: String,
