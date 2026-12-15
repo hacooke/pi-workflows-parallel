@@ -649,7 +649,7 @@ describe("WorkflowMessageCoordinator", () => {
     ).toHaveLength(2);
   });
 
-  it("blocks every tool while a lost subscription leaves the turn unconfirmed", async () => {
+  it("blocks every tool in a running owned turn while a lost subscription leaves it unconfirmed", async () => {
     const coordinator = new WorkflowMessageCoordinator();
     const message = followUpMessage();
     message.kind = "step";
@@ -689,6 +689,15 @@ describe("WorkflowMessageCoordinator", () => {
     coordinator.updateView(view(message));
     expect(coordinator.toolCallBlockReason("read", {})).toBeUndefined();
     expect(coordinator.toolCallBlockReason("bash", {})).toContain("not allowed");
+  });
+
+  it("keeps ordinary chat tools available when the workflow server subscription is lost", () => {
+    const coordinator = new WorkflowMessageCoordinator();
+    coordinator.updateView(view(followUpMessage()));
+    coordinator.fence();
+    expect(coordinator.toolCallBlockReason("read", {})).toBeUndefined();
+    expect(coordinator.toolCallBlockReason("bash", {})).toBeUndefined();
+    expect(coordinator.toolCallBlockReason("edit", {})).toBeUndefined();
   });
 
   it("enforces the owned turn allowlist before acknowledgment without restricting ordinary chat", async () => {
