@@ -5,6 +5,23 @@ export const STATE_SCHEMA_NAME = "pi-workflows-state";
 export const STATE_SCHEMA_VERSION = 1;
 export const STATE_APP_VERSION = "0.14.0";
 
+/** Persisted session event types. The workflow journal shares this closed vocabulary. */
+export const SESSION_EVENT_TYPES = [
+  "turn_started",
+  "turn_finished",
+  "message_started",
+  "assistant_event",
+  "message_finished",
+  "tool_execution_started",
+  "tool_execution_finished",
+] as const;
+export type SessionEventType = (typeof SESSION_EVENT_TYPES)[number];
+
+/** Guard for a persisted session event type. */
+export function isSessionEventType(value: unknown): value is SessionEventType {
+  return (SESSION_EVENT_TYPES as readonly unknown[]).includes(value);
+}
+
 /** Persisted session segment kinds. The DDL CHECK constraint pins this list. */
 export const SESSION_SEGMENT_KINDS = ["origin", "child", "postWorkflow"] as const;
 export type SessionSegmentKind = (typeof SESSION_SEGMENT_KINDS)[number];
@@ -558,7 +575,10 @@ CREATE TABLE session_events (
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
   event_seq INTEGER NOT NULL CHECK (event_seq > 0),
   run_seq INTEGER NOT NULL CHECK (run_seq > 0),
-  event_type TEXT NOT NULL,
+  event_type TEXT NOT NULL CHECK (event_type IN (
+    'turn_started', 'turn_finished', 'message_started', 'assistant_event',
+    'message_finished', 'tool_execution_started', 'tool_execution_finished'
+  )),
   owner_kind TEXT NOT NULL CHECK (owner_kind IN ('step', 'postWorkflow', 'operator')),
   owner_node_id TEXT,
   owner_attempt_id TEXT,

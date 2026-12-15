@@ -1153,14 +1153,7 @@ export type WorkflowSessionEntryEnvelope = {
   owner: WorkflowSessionOwner;
 };
 
-export type WorkflowSessionEventType =
-  | "turn_started"
-  | "turn_finished"
-  | "message_started"
-  | "assistant_event"
-  | "message_finished"
-  | "tool_execution_started"
-  | "tool_execution_finished";
+export type WorkflowSessionEventType = import("../state/schema.js").SessionEventType;
 
 /** One normalized temporal Pi event in `session/events.ndjson`. */
 export type WorkflowSessionEventRecord = {

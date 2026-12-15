@@ -63,6 +63,7 @@ import type {
   CoAgentReportRequest,
   CoAgentReportResult,
   CoAgentSessionIdentityRequest,
+  CoAgentSessionImportRequest,
 } from "../src/workflows/store.js";
 import {
   CO_AGENT_COMMS_TOOLS,
@@ -179,6 +180,7 @@ type StoreCalls = {
   adopted: CoAgentAdoptRequest[];
   ambiguous: CoAgentAmbiguousRequest[];
   openLookups: string[];
+  imports: CoAgentSessionImportRequest[];
 };
 
 /**
@@ -199,6 +201,8 @@ function createFakeStore(
     open?: CoAgentAttemptRecord[];
     /** Refuse the session identity write, as the durable store does on a rebind. */
     identityThrow?: Error;
+    /** Make the child capture import throw, to prove it never fails the node. */
+    importThrow?: Error;
   } = {},
 ) {
   const calls: StoreCalls = {
@@ -211,6 +215,7 @@ function createFakeStore(
     adopted: [],
     ambiguous: [],
     openLookups: [],
+    imports: [],
   };
   let row: CoAgentAttemptRecord | undefined = options.existing;
   // The real store read: every non-closed row of the run. A close removes the
@@ -250,6 +255,19 @@ function createFakeStore(
         ...(request.sessionFile === undefined ? {} : { sessionFile: request.sessionFile }),
       };
       return row;
+    },
+    importCoAgentSession: (_runId, request) => {
+      calls.imports.push(request);
+      if (options.importThrow !== undefined) throw options.importThrow;
+      return {
+        attemptId: request.attemptId,
+        segmentKey: request.segmentKey,
+        status: "complete",
+        importedEntries: 0,
+        importedEvents: 0,
+        entryCount: 0,
+        eventCount: 0,
+      };
     },
     recordCoAgentReport: (_runId, request): CoAgentReportResult => {
       calls.reports.push(request);
@@ -538,6 +556,7 @@ async function scenario(
     ambiguousThrow?: Error;
     open?: CoAgentAttemptRecord[];
     identityThrow?: Error;
+    importThrow?: Error;
   } = {},
 ): Promise<Scenario> {
   const scripted = await createScriptedClient(options.scripted);
@@ -549,6 +568,7 @@ async function scenario(
     ...(options.ambiguousThrow === undefined ? {} : { ambiguousThrow: options.ambiguousThrow }),
     ...(options.open === undefined ? {} : { open: options.open }),
     ...(options.identityThrow === undefined ? {} : { identityThrow: options.identityThrow }),
+    ...(options.importThrow === undefined ? {} : { importThrow: options.importThrow }),
   });
   return {
     inbox: scripted.inbox,
@@ -673,6 +693,28 @@ describe("runCoAgentNode spawn", () => {
     expect(state.calls.interrupts).toEqual(["be-1"]);
     expect(state.calls.closes).toEqual([{ backendId: "be-1", inboxKey: CHILD_KEY }]);
     expect(state.storeCalls.closes).toEqual([{ attemptId: ATTEMPT_ID }]);
+    expect(state.storeCalls.imports).toEqual([
+      { attemptId: ATTEMPT_ID, segmentKey: `child:${ATTEMPT_ID}` },
+    ]);
+  });
+
+  it("keeps a child capture import failure observational", async () => {
+    const state = await scenario({ importThrow: new Error("capture spool failed") });
+    await deliver(state.inbox, reportBody("completed", "looks good"));
+    const result = await run(state);
+    expect(result.state).toBe("completed");
+    expect(state.storeCalls.imports).toEqual([
+      { attemptId: ATTEMPT_ID, segmentKey: `child:${ATTEMPT_ID}` },
+    ]);
+  });
+
+  it("propagates a lost claim from the child capture import", async () => {
+    const state = await scenario({ importThrow: new ClaimLostError(RUN_ID, "expired") });
+    await deliver(state.inbox, reportBody("completed", "looks good"));
+    await expect(run(state)).rejects.toBeInstanceOf(ClaimLostError);
+    expect(state.storeCalls.imports).toEqual([
+      { attemptId: ATTEMPT_ID, segmentKey: `child:${ATTEMPT_ID}` },
+    ]);
   });
 
   it("spawns with no skill when the node passes none", async () => {
@@ -851,6 +893,10 @@ describe("runCoAgentNode spawn", () => {
     ]);
     expect(state.storeCalls.closes).toEqual([{ attemptId: "attempt-0" }]);
     expect(state.calls.closes).toEqual([{ backendId: "be-0", inboxKey: "abc123-review" }]);
+    // Capture import uses the bound attempt row that owns the adopted worker.
+    expect(state.storeCalls.imports).toEqual([
+      { attemptId: "attempt-0", segmentKey: "child:attempt-0" },
+    ]);
     // The decision is durable and names the earlier attempt.
     const note = state.updates.find((entry) => entry.update.type === CO_AGENT_RECOVERY_UPDATE_TYPE);
     expect(note?.update).toMatchObject({

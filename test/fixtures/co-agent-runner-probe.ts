@@ -46,6 +46,7 @@ type ProbeResults = {
   begin?: unknown;
   complete?: unknown;
   sessionIdentity?: unknown;
+  import?: unknown;
   adopted?: unknown;
   foundAfterLaunch?: unknown;
   openAfterLaunch?: unknown;
@@ -59,6 +60,7 @@ type ProbeResults = {
   staleRevision?: { error?: string; ok?: boolean };
   claimLost?: { error?: string; isClaimLost?: boolean; name?: string };
   foreignWrite?: { attemptId?: string; error?: string; ok?: boolean };
+  foreignImport?: { attemptId?: string; error?: string; ok?: boolean };
   engineError?: string;
 };
 
@@ -126,6 +128,15 @@ class ProbeExecutor implements AgentStepExecutor {
       } catch (error) {
         this.results.foreignWrite = { attemptId: foreignAttemptId, error: errorMessage(error) };
       }
+      try {
+        await this.store.importCoAgentSession(runId, {
+          attemptId: foreignAttemptId,
+          segmentKey: `child:${foreignAttemptId}`,
+        });
+        this.results.foreignImport = { attemptId: foreignAttemptId, ok: true };
+      } catch (error) {
+        this.results.foreignImport = { attemptId: foreignAttemptId, error: errorMessage(error) };
+      }
       this.results.stage = "isolated";
       this.flush();
       throw new Error("Probe stopped after the cross-run isolation assertion");
@@ -147,6 +158,10 @@ class ProbeExecutor implements AgentStepExecutor {
       sessionId: "piw-co-agent-probe",
       sessionDir: "/tmp/piw-co-agent-probe-sessions",
       sessionFile: "/tmp/piw-co-agent-probe-sessions/child.jsonl",
+    });
+    this.results.import = await this.store.importCoAgentSession(runId, {
+      attemptId,
+      segmentKey: `child:${attemptId}`,
     });
     this.results.stage = "identified";
     this.flush();

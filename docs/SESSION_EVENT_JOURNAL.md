@@ -131,6 +131,72 @@ A `message_finished` event can refer to the Pi entry ID that settled the message
 
 Agent workflow steps also store their first and last Pi entry IDs. This makes the conversation slice for each step explicit without changing Pi session data. The link is made only for `step`-owned entries whose owner attempt matches the step attempt.
 
+## Child conversation capture
+
+A co-agent worker captures its own Pi conversation into a spool file under the
+workflow-owned child session directory prepared by the workflow runtime. The
+child bridge loads `src/extension/co-agent-capture.ts`, which reuses the same
+`SessionEventShaper` event shaping as the origin recorder and writes bounded
+JSONL batches to `<sessionDir>/capture/<sessionId>.jsonl` (the directory named
+by `PI_WORKFLOWS_CO_AGENT_SESSION_SPOOL`). When that environment variable is
+absent or blank, child capture is a no-op.
+
+The spool line schema is `pi-workflows.co-agent-capture-batch.v1`:
+
+- `{ schema, seq, at, entries: [{ seq, at, entry }], events: [{ seq, at,
+turnId?, messageId?, toolCallId?, type, payload }] }`, with no owner field;
+- batch, entry, and event sequences each start at 1 and increase contiguously;
+- one encoded line, and one encoded event, is at most 1 MiB; one captured entry
+  or event payload is at most 64 KiB;
+- only turn, message, assistant, and tool start/finish facts are stored; token
+  deltas and incremental tool progress are dropped;
+- each complete batch is appended as one serialized write with fsync, and a
+  terminal failure marker line (`pi-workflows.co-agent-capture-failure.v1`)
+  records a bounded child-side capture failure when the spool is still writable.
+
+On startup the child inspects an existing spool, drops a torn trailing line
+(one without a trailing newline), truncates the file to the valid prefix, and
+resumes the contiguous batch, entry, and event sequences. Existing entry ids
+from the valid prefix are skipped so resumed capture never duplicates them,
+and turn/message correlation ids resume past the prefix so a retried process
+never collides with an earlier attempt's `turnId` or `messageId`.
+Corrupt content, sequence gaps, oversized items, unreadable or missing spools
+stop capture or import with a bounded failure message (at most 4 KiB) and one of
+the shared capture failure codes (`spool_missing`, `spool_unreadable`,
+`spool_corrupt`, `sequence_gap`, `data_too_large`, `event_too_large`,
+`import_failed`). A torn trailing line alone is dropped without failing capture.
+
+The workflow store imports the recorded attempt's spool after the co-agent node
+attempt settles, through `importCoAgentSession(runId, { attemptId, segmentKey })`.
+The store derives the spool path from the recorded
+`co_agent_attempts.session_dir` and `session_id`, never from a caller path, and
+creates or extends the child segment named by `segmentKey` (today
+`child:<nodeAttemptId>`). Each valid batch entry and event is appended with the
+next contiguous segment sequence and run-wide `run_seq`, preserving captured
+timestamps and stamping the owner `{ kind: "step", nodeId, attemptId }` from the
+requested attempt. Already-imported sequence prefixes are skipped idempotently by
+comparing entry id/hash and event payload hash; a conflicting replay is rejected.
+The imported attempt's `attempt_entries` links are derived from its own imported
+entry range inside the segment: `first`/`last` are the range edges, `prompt` is
+the first user-role entry, and `response` is the last assistant-role entry.
+Existing links are preserved and another attempt's entries are never linked.
+
+A valid or empty spool finalizes the segment capture as `complete`. A missing,
+unreadable, corrupt, gapped, or oversized spool imports the valid prefix first
+and finalizes the segment capture as `failed` with bounded failure details.
+Capture failure is segment state only: it never changes node or run status, and
+a capture import error never fails the workflow run. Only the child segment's
+entries/events/capture and the viewer `session.segments` summaries are written;
+origin tail, capture, checkpoint, and timeline deltas are untouched. Replay
+reads the child segment from the workflow database (`readRun` segment entries and
+events through `reduceSessionEvents`) without reading a terminal or Pi session
+file live.
+
+Persistent-session reuse (future HCO-110) keeps `segmentKey` and `attemptId`
+separate in the import contract: one child segment can be keyed per
+run+sessionKey while each attempt imports its own later entry range and links
+that range inside the shared segment.
+
 ## Read and replay rules
 
 A run's conversation is readable per segment. `readRun` exposes every segment

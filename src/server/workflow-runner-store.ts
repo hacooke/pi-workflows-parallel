@@ -13,6 +13,8 @@ import {
   type CoAgentReportRequest,
   type CoAgentReportResult,
   type CoAgentSessionIdentityRequest,
+  type CoAgentSessionImportRequest,
+  type CoAgentSessionImportResult,
   type InitializeWorkflowRunOptions,
   type WorkflowExecutionStore,
 } from "../workflows/store.js";
@@ -233,6 +235,18 @@ export class ServerBackedWorkflowStore implements WorkflowExecutionStore {
   ): Promise<CoAgentAttemptRecord> {
     return await this.coAgentCall<CoAgentAttemptRecord>(
       "store.recordCoAgentSessionIdentity",
+      runId,
+      { request },
+      request.attemptId,
+    );
+  }
+
+  async importCoAgentSession(
+    runId: string,
+    request: CoAgentSessionImportRequest,
+  ): Promise<CoAgentSessionImportResult> {
+    return await this.coAgentCall<CoAgentSessionImportResult>(
+      "store.importCoAgentSession",
       runId,
       { request },
       request.attemptId,

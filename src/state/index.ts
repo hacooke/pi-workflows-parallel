@@ -10,6 +10,7 @@ export {
   CO_AGENT_ADOPT_RECEIPT_SCHEMA,
   CO_AGENT_ATTEMPT_LAUNCH_STATUSES,
   CO_AGENT_ATTEMPT_LIST_SCHEMA,
+  CO_AGENT_CAPTURE_FAILURE_CODES,
   CO_AGENT_ATTEMPT_REPORT_STATES,
   CO_AGENT_CLOSE_OUTPUT_SCHEMA,
   CO_AGENT_CLOSE_RECEIPT_SCHEMA,
@@ -34,6 +35,7 @@ export {
   coAgentTerminalMatchesAttempt,
   isCoAgentAdoptReceipt,
   isCoAgentAttemptLaunchStatus,
+  isCoAgentCaptureFailureCode,
   isCoAgentAttemptList,
   isCoAgentAttemptReportState,
   isCoAgentCloseReceipt,
@@ -48,6 +50,7 @@ export {
   type CoAgentAttemptList,
   type CoAgentAttemptReportState,
   type CoAgentAttemptRowInput,
+  type CoAgentCaptureFailureCode,
   type CoAgentAttemptSummary,
   type CoAgentAttemptSummaryInput,
   type CoAgentCloseOutput,
@@ -89,6 +92,7 @@ export {
   type ViewerTargetType,
 } from "./viewer.js";
 export {
+  SESSION_EVENT_TYPES,
   SESSION_OWNER_KINDS,
   SESSION_SEGMENT_KINDS,
   STATE_APPLICATION_ID,
@@ -97,8 +101,10 @@ export {
   STATE_SCHEMA_NAME,
   STATE_SCHEMA_SQL,
   STATE_SCHEMA_VERSION,
+  isSessionEventType,
   isSessionOwnerKind,
   isSessionSegmentKind,
+  type SessionEventType,
   type SessionOwnerKind,
   type SessionSegmentKind,
 } from "./schema.js";

@@ -32,8 +32,16 @@ import {
   type ViewerDeltaDraft,
 } from "../state/viewer.js";
 import { WorkflowMessageStore, workflowMessageIdFor } from "../state/workflow-messages.js";
+import {
+  deriveCoAgentAttemptEntryLinks,
+  readCoAgentCaptureSpoolFile,
+  type CoAgentCaptureBatch,
+  type CoAgentCaptureEntry,
+  type CoAgentCaptureEvent,
+  type CoAgentCaptureLinkEntry,
+} from "./co-agent/capture.js";
 import { coAgentReportContract } from "./co-agent/report-contract.js";
-import { normalizeSessionIdentity } from "./co-agent/session.js";
+import { coAgentSessionSpoolFile, normalizeSessionIdentity } from "./co-agent/session.js";
 import { compileWorkflowDefinition, compositionMetadata } from "./composition.js";
 import { ClaimLostError } from "./errors.js";
 import { HumanDecisionStore } from "./human-decision.js";
@@ -77,6 +85,7 @@ import type {
   SessionSegmentSummary,
   WorkflowSessionBinding,
   WorkflowSessionCapture,
+  WorkflowSessionCaptureFailure,
   WorkflowSessionEntryRecord,
   WorkflowSessionEventRecord,
   WorkflowSessionEventType,
@@ -292,6 +301,29 @@ export type CoAgentSessionIdentityRequest = {
   sessionFile?: string;
 };
 
+/**
+ * Import one co-agent child conversation (HCO-100). `segmentKey` and
+ * `attemptId` are separate so persistent-session capture (HCO-110) can keep one
+ * child segment per run+sessionKey while each attempt links its own entry range.
+ * Today `segmentKey` is `child:<attemptId>`.
+ */
+export type CoAgentSessionImportRequest = {
+  attemptId: string;
+  segmentKey: string;
+};
+
+/** Bounded outcome of one child capture import. */
+export type CoAgentSessionImportResult = {
+  attemptId: string;
+  segmentKey: string;
+  status: "complete" | "failed";
+  importedEntries: number;
+  importedEvents: number;
+  entryCount: number;
+  eventCount: number;
+  failure?: WorkflowSessionCaptureFailure;
+};
+
 /** Backend identity returned by a successful co-agent spawn. */
 export type CoAgentCompleteLaunchRequest = {
   attemptId: string;
@@ -499,6 +531,11 @@ export interface WorkflowExecutionStore {
     runId: string,
     request: CoAgentSessionIdentityRequest,
   ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Imports a worker's captured child conversation from its spool (HCO-100). */
+  importCoAgentSession(
+    runId: string,
+    request: CoAgentSessionImportRequest,
+  ): CoAgentSessionImportResult | Promise<CoAgentSessionImportResult>;
   /** Records that an existing co-agent worker was adopted instead of spawned. */
   markCoAgentAdopted(
     runId: string,
@@ -759,6 +796,18 @@ type SessionEventRow = {
   toolCallId: string | null;
   payloadHash: Buffer;
   recordedAt: number;
+};
+
+type CaptureEntryRow = {
+  entrySeq: number;
+  entryId: string;
+  entryHash: Buffer;
+};
+
+type CaptureEventRow = {
+  eventSeq: number;
+  eventType: string;
+  payloadHash: Buffer;
 };
 
 export type { SessionCaptureIntegrity } from "./types.js";
@@ -1376,6 +1425,363 @@ export class WorkflowRunStore {
       });
       return this.requireCoAgentAttempt(request.attemptId);
     });
+  }
+
+  /**
+   * Import a worker's spooled child conversation into its child segment
+   * (HCO-100). Runs under the same session write authority as origin recording;
+   * the spool path is derived only from the recorded attempt identity. Valid
+   * batches import before any capture failure is finalized, and capture failure
+   * is recorded on the segment without touching run status.
+   */
+  async importCoAgentSession(
+    runId: string,
+    request: CoAgentSessionImportRequest,
+  ): Promise<CoAgentSessionImportResult> {
+    assertValidRunId(runId);
+    assertCoAgentText(request.attemptId, "co-agent import attempt id");
+    assertCoAgentText(request.segmentKey, "co-agent import segment key");
+    const ref = decodeSessionSegmentKey(request.segmentKey);
+    if (ref.kind !== "child") {
+      throw new Error(
+        `Co-agent session import requires a child segment key, got ${JSON.stringify(request.segmentKey)}`,
+      );
+    }
+    if (ref.attemptId !== request.attemptId) {
+      throw new Error(
+        `Co-agent session segment ${request.segmentKey} does not belong to attempt ${request.attemptId}`,
+      );
+    }
+    return await this.withRunLock(runId, async () => {
+      const attempt = this.requireCoAgentAttemptInRun(runId, request.attemptId);
+      if (attempt.sessionId === undefined || attempt.sessionDir === undefined) {
+        throw new Error(
+          `Co-agent attempt ${request.attemptId} has no recorded child Pi session identity`,
+        );
+      }
+      const nodeId = this.nodeIdForAttempt(runId, request.attemptId);
+      const spool = readCoAgentCaptureSpoolFile(
+        coAgentSessionSpoolFile({
+          sessionId: attempt.sessionId,
+          sessionDir: attempt.sessionDir,
+        }),
+      );
+      const imported = this.state.transaction(() => {
+        this.assertSessionWriteAuthority(runId);
+        const segment = this.ensureSegment(runId, request.segmentKey);
+        if (
+          segment.kind !== "child" ||
+          segment.attemptId !== request.attemptId ||
+          segment.sessionId !== attempt.sessionId
+        ) {
+          throw new Error(
+            `Co-agent session segment ${request.segmentKey} does not match attempt ${request.attemptId}`,
+          );
+        }
+        return this.applyCoAgentCaptureBatches({
+          runId,
+          segment,
+          nodeId,
+          attemptId: request.attemptId,
+          batches: spool.batches,
+        });
+      });
+      await this.writeSessionCapture(
+        runId,
+        {
+          schema: SESSION_CAPTURE_SCHEMA,
+          eventSchema: SESSION_EVENT_SCHEMA,
+          status: spool.ok ? "complete" : "failed",
+          eventCount: imported.eventCount,
+          entryCount: imported.entryCount,
+          lastEventSeq: imported.eventCount,
+          ...(spool.ok ? {} : { failure: spool.failure }),
+        },
+        request.segmentKey,
+      );
+      const finalRow = this.segmentRow(segmentIdFor(runId, request.segmentKey));
+      const capture =
+        finalRow === undefined
+          ? {
+              schema: SESSION_CAPTURE_SCHEMA,
+              eventSchema: SESSION_EVENT_SCHEMA,
+              status: spool.ok ? ("complete" as const) : ("failed" as const),
+              eventCount: imported.eventCount,
+              entryCount: imported.entryCount,
+              lastEventSeq: imported.eventCount,
+              ...(spool.ok ? {} : { failure: spool.failure }),
+            }
+          : this.captureFromSegmentRow(finalRow);
+      return {
+        attemptId: request.attemptId,
+        segmentKey: request.segmentKey,
+        status: capture.status === "failed" ? "failed" : "complete",
+        importedEntries: imported.importedEntries,
+        importedEvents: imported.importedEvents,
+        entryCount: capture.entryCount,
+        eventCount: capture.eventCount,
+        ...(capture.failure === undefined ? {} : { failure: capture.failure }),
+      };
+    });
+  }
+
+  private nodeIdForAttempt(runId: string, attemptId: string): string {
+    const row = this.state.connection
+      .prepare("SELECT node_id AS nodeId FROM node_attempts WHERE attempt_id = ? AND run_id = ?")
+      .get(attemptId, runId);
+    if (!isRecord(row) || typeof row.nodeId !== "string") {
+      throw new Error(
+        `Co-agent attempt ${attemptId} does not name a node attempt of workflow run ${runId}`,
+      );
+    }
+    return row.nodeId;
+  }
+
+  private applyCoAgentCaptureBatches(input: {
+    runId: string;
+    segment: SegmentRow;
+    nodeId: string;
+    attemptId: string;
+    batches: CoAgentCaptureBatch[];
+  }): {
+    importedEntries: number;
+    importedEvents: number;
+    entryCount: number;
+    eventCount: number;
+  } {
+    const incomingEntries = input.batches.flatMap((batch) => batch.entries);
+    const incomingEvents = input.batches.flatMap((batch) => batch.events);
+    const existingEntries = this.captureEntryRows(input.segment.segmentId);
+    const existingEvents = this.captureEventRows(input.segment.segmentId);
+    const entries = this.importCaptureEntries({
+      runId: input.runId,
+      segment: input.segment,
+      nodeId: input.nodeId,
+      attemptId: input.attemptId,
+      existing: existingEntries,
+      incoming: incomingEntries,
+    });
+    const events = this.importCaptureEvents({
+      runId: input.runId,
+      segment: input.segment,
+      nodeId: input.nodeId,
+      attemptId: input.attemptId,
+      existing: existingEvents,
+      incoming: incomingEvents,
+    });
+    this.state.connection
+      .prepare("UPDATE session_segments SET entry_count = ?, event_count = ? WHERE segment_id = ?")
+      .run(entries.entryCount, events.eventCount, input.segment.segmentId);
+    this.linkCoAgentAttemptEntries({
+      segment: input.segment,
+      nodeId: input.nodeId,
+      attemptId: input.attemptId,
+    });
+    return {
+      importedEntries: entries.imported,
+      importedEvents: events.imported,
+      entryCount: entries.entryCount,
+      eventCount: events.eventCount,
+    };
+  }
+
+  private captureEntryRows(segmentId: string): CaptureEntryRow[] {
+    const rows = this.state.connection
+      .prepare(
+        `SELECT entry_seq AS entrySeq, entry_id AS entryId, entry_hash AS entryHash
+         FROM session_entries WHERE segment_id = ? ORDER BY entry_seq`,
+      )
+      .all(segmentId);
+    return rows.filter(
+      (row): row is CaptureEntryRow =>
+        isRecord(row) &&
+        typeof row.entrySeq === "number" &&
+        typeof row.entryId === "string" &&
+        Buffer.isBuffer(row.entryHash),
+    );
+  }
+
+  private captureEventRows(segmentId: string): CaptureEventRow[] {
+    const rows = this.state.connection
+      .prepare(
+        `SELECT event_seq AS eventSeq, event_type AS eventType, payload_hash AS payloadHash
+         FROM session_events WHERE segment_id = ? ORDER BY event_seq`,
+      )
+      .all(segmentId);
+    return rows.filter(
+      (row): row is CaptureEventRow =>
+        isRecord(row) &&
+        typeof row.eventSeq === "number" &&
+        typeof row.eventType === "string" &&
+        Buffer.isBuffer(row.payloadHash),
+    );
+  }
+
+  private importCaptureEntries(input: {
+    runId: string;
+    segment: SegmentRow;
+    nodeId: string;
+    attemptId: string;
+    existing: CaptureEntryRow[];
+    incoming: CoAgentCaptureEntry[];
+  }): { imported: number; entryCount: number } {
+    let nextSeq = (input.existing.at(-1)?.entrySeq ?? 0) + 1;
+    let runSeq = this.nextSessionRunSequence("session_entries", input.runId);
+    let imported = 0;
+    for (const item of input.incoming) {
+      const at = Date.parse(item.at);
+      const entryHash = this.state.putJson(item.entry, at);
+      const entryId = item.entry.id as string;
+      if (item.seq < nextSeq) {
+        const existing = input.existing[item.seq - 1];
+        if (
+          existing === undefined ||
+          existing.entrySeq !== item.seq ||
+          existing.entryId !== entryId ||
+          !existing.entryHash.equals(entryHash)
+        ) {
+          throw new Error(
+            `Co-agent capture replay conflicts with imported entry ${item.seq} in ${input.segment.segmentId}`,
+          );
+        }
+        continue;
+      }
+      if (item.seq !== nextSeq) {
+        throw new Error(
+          `Co-agent capture entry sequence gap: expected ${nextSeq}, got ${item.seq}`,
+        );
+      }
+      this.state.connection
+        .prepare(
+          `INSERT INTO session_entries(
+             segment_id, run_id, entry_seq, run_seq, entry_id, entry_hash,
+             owner_kind, owner_node_id, owner_attempt_id, recorded_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 'step', ?, ?, ?)`,
+        )
+        .run(
+          input.segment.segmentId,
+          input.runId,
+          item.seq,
+          runSeq,
+          entryId,
+          entryHash,
+          input.nodeId,
+          input.attemptId,
+          at,
+        );
+      nextSeq += 1;
+      runSeq += 1;
+      imported += 1;
+    }
+    return { imported, entryCount: nextSeq - 1 };
+  }
+
+  private importCaptureEvents(input: {
+    runId: string;
+    segment: SegmentRow;
+    nodeId: string;
+    attemptId: string;
+    existing: CaptureEventRow[];
+    incoming: CoAgentCaptureEvent[];
+  }): { imported: number; eventCount: number } {
+    let nextSeq = (input.existing.at(-1)?.eventSeq ?? 0) + 1;
+    let runSeq = this.nextSessionRunSequence("session_events", input.runId);
+    let imported = 0;
+    for (const item of input.incoming) {
+      const at = Date.parse(item.at);
+      const payloadHash = this.state.putJson(item.payload, at);
+      if (item.seq < nextSeq) {
+        const existing = input.existing[item.seq - 1];
+        if (
+          existing === undefined ||
+          existing.eventSeq !== item.seq ||
+          existing.eventType !== item.type ||
+          !existing.payloadHash.equals(payloadHash)
+        ) {
+          throw new Error(
+            `Co-agent capture replay conflicts with imported event ${item.seq} in ${input.segment.segmentId}`,
+          );
+        }
+        continue;
+      }
+      if (item.seq !== nextSeq) {
+        throw new Error(
+          `Co-agent capture event sequence gap: expected ${nextSeq}, got ${item.seq}`,
+        );
+      }
+      this.state.connection
+        .prepare(
+          `INSERT INTO session_events(
+             segment_id, run_id, event_seq, run_seq, event_type,
+             owner_kind, owner_node_id, owner_attempt_id,
+             turn_id, message_id, tool_call_id, payload_hash, recorded_at
+           ) VALUES (?, ?, ?, ?, ?, 'step', ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.segment.segmentId,
+          input.runId,
+          item.seq,
+          runSeq,
+          item.type,
+          input.nodeId,
+          input.attemptId,
+          item.turnId ?? null,
+          item.messageId ?? null,
+          item.toolCallId ?? null,
+          payloadHash,
+          at,
+        );
+      nextSeq += 1;
+      runSeq += 1;
+      imported += 1;
+    }
+    return { imported, eventCount: nextSeq - 1 };
+  }
+
+  private nextSessionRunSequence(
+    table: "session_entries" | "session_events",
+    runId: string,
+  ): number {
+    const row = this.state.connection
+      .prepare(`SELECT COALESCE(MAX(run_seq), 0) + 1 AS count FROM ${table} WHERE run_id = ?`)
+      .get(runId);
+    if (!isCountRow(row)) throw new Error(`Workflow ${table} sequence is unavailable`);
+    return row.count;
+  }
+
+  private linkCoAgentAttemptEntries(input: {
+    segment: SegmentRow;
+    nodeId: string;
+    attemptId: string;
+  }): void {
+    const rows = this.state.connection
+      .prepare(
+        `SELECT entry_id AS entryId, entry_hash AS entryHash
+         FROM session_entries
+         WHERE segment_id = ? AND owner_kind = 'step'
+           AND owner_node_id = ? AND owner_attempt_id = ?
+         ORDER BY entry_seq`,
+      )
+      .all(input.segment.segmentId, input.nodeId, input.attemptId);
+    const entries: CoAgentCaptureLinkEntry[] = rows.flatMap((row) => {
+      if (!isRecord(row) || typeof row.entryId !== "string" || !Buffer.isBuffer(row.entryHash)) {
+        return [];
+      }
+      const entry = this.state.readJson(row.entryHash);
+      return isRecord(entry) ? [{ entryId: row.entryId, entry }] : [];
+    });
+    const links = deriveCoAgentAttemptEntryLinks(entries);
+    const insert = this.state.connection.prepare(
+      `INSERT INTO attempt_entries(attempt_id, role, segment_id, entry_id)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(attempt_id, role) DO NOTHING`,
+    );
+    for (const role of ["first", "last", "prompt", "response"] as const) {
+      const entryId = links[role];
+      if (entryId !== undefined) {
+        insert.run(input.attemptId, role, input.segment.segmentId, entryId);
+      }
+    }
   }
 
   /** Records that an existing worker was adopted instead of spawned again. */

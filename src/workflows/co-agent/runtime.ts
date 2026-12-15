@@ -18,6 +18,8 @@ import type {
   CoAgentReportReminderRequest,
   CoAgentReportRequest,
   CoAgentReportResult,
+  CoAgentSessionImportRequest,
+  CoAgentSessionImportResult,
 } from "../store.js";
 import {
   CO_AGENT_COMMS_TOOLS,
@@ -171,6 +173,11 @@ export type CoAgentRuntimeStore = CoAgentRecoveryStore & {
       sessionFile?: string;
     },
   ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Imports the child conversation captured in its spool (HCO-100). */
+  importCoAgentSession(
+    runId: string,
+    request: CoAgentSessionImportRequest,
+  ): CoAgentSessionImportResult | Promise<CoAgentSessionImportResult>;
   recordCoAgentReport(
     runId: string,
     request: CoAgentReportRequest,
@@ -317,6 +324,7 @@ export async function runCoAgentNode(
   // reminders, and the close write belong to that row, while the node result
   // still belongs to this attempt.
   const boundAttemptId = recovered.action === "spawn" ? attemptId : recovered.attemptId;
+  let captureAttemptId: string | undefined;
   const boundRow = open.find((row) => row.attemptId === boundAttemptId);
   const initialReminders = boundRow?.reminderCount ?? 0;
   if (boundAttemptId !== attemptId) {
@@ -329,6 +337,7 @@ export async function runCoAgentNode(
     );
   }
 
+  captureAttemptId = boundAttemptId;
   let stopped = false;
   const stop = async (outcome: CoAgentWorkerOutcome, error?: string): Promise<void> => {
     if (stopped) return;
@@ -474,6 +483,30 @@ export async function runCoAgentNode(
     }
     await stop("failed", errorMessage(error));
     throw error;
+  } finally {
+    if (captureAttemptId !== undefined) {
+      await importCoAgentSessionBestEffort(store, runId, captureAttemptId);
+    }
+  }
+}
+
+/**
+ * Best-effort child capture import after the attempt settles. A capture failure
+ * is segment state, never a node or run failure; only a lost claim propagates
+ * as the existing fencing signal.
+ */
+async function importCoAgentSessionBestEffort(
+  store: CoAgentRuntimeStore,
+  runId: string,
+  attemptId: string,
+): Promise<void> {
+  try {
+    await store.importCoAgentSession(runId, {
+      attemptId,
+      segmentKey: `child:${attemptId}`,
+    });
+  } catch (error) {
+    if (isClaimLostError(error)) throw error;
   }
 }
 
