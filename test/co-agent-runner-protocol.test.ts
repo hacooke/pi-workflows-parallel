@@ -26,6 +26,8 @@ type ProbeResults = {
   begin?: Record<string, unknown>;
   complete?: Record<string, unknown>;
   sessionIdentity?: Record<string, unknown>;
+  sessionEnsured?: Record<string, unknown>;
+  sessionFound?: Record<string, unknown>;
   import?: Record<string, unknown>;
   adopted?: Record<string, unknown>;
   foundAfterLaunch?: Record<string, unknown> | null;
@@ -208,6 +210,8 @@ describe("co-agent runner protocol", () => {
       "store.completeCoAgentLaunch",
       "store.recordCoAgentSessionIdentity",
       "store.importCoAgentSession",
+      "store.findCoAgentSession",
+      "store.ensureCoAgentSession",
       "store.markCoAgentAdopted",
       "store.markCoAgentAmbiguous",
       "store.recordCoAgentReport",
@@ -259,6 +263,16 @@ describe("co-agent runner protocol", () => {
         sessionId: "piw-co-agent-probe",
         sessionDir: "/tmp/piw-co-agent-probe-sessions",
       });
+      // New persistent-session store operations travel the same allowlisted,
+      // claim-fenced runner protocol path.
+      expect(results.sessionEnsured).toMatchObject({
+        runId,
+        sessionKey: "probe-role",
+        nodeId: "probe",
+        piSessionId: "piw-co-agent-probe",
+        sessionDir: "/tmp/piw-co-agent-probe-sessions",
+      });
+      expect(results.sessionFound).toEqual(results.sessionEnsured);
       expect(results.complete).toMatchObject({
         launchStatus: "launched",
         backendId: "backend-1",
@@ -355,6 +369,7 @@ describe("co-agent runner protocol", () => {
       ]);
       expect(stored.events).toEqual([
         { type: "co_agent_launch_requested", adopted: undefined },
+        { type: "co_agent_session", adopted: undefined },
         { type: "co_agent_launched", adopted: false },
         { type: "co_agent_session", adopted: undefined },
         { type: "co_agent_launched", adopted: true },

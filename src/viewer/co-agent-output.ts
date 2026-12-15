@@ -44,14 +44,19 @@ export function renderCoAgentAttemptList(receipt: CoAgentAttemptList): string {
     if (attempt.lastReminderAt !== null) {
       lines.push(`  lastReminder=${attempt.lastReminderAt}`);
     }
-    if (attempt.sessionId !== null) {
+    if (attempt.sessionId !== null || attempt.sessionKey !== null) {
       // The child Pi session the workflow owns: id, directory, and the exact
       // file once the worker reported it. A missing file is stated, never
-      // implied, because it means the bridge did not report (HCO-99).
+      // implied, because it means the bridge did not report (HCO-99). A
+      // persistent role session also states its key and resume command (HCO-110).
+      const key = attempt.sessionKey === null ? "" : ` key=${attempt.sessionKey}`;
       lines.push(
-        `  session=${attempt.sessionId} dir=${attempt.sessionDir ?? "unknown"} ` +
-          `file=${attempt.sessionFile ?? "not reported"}`,
+        `  session=${attempt.sessionId ?? "unknown"} dir=${attempt.sessionDir ?? "unknown"} ` +
+          `file=${attempt.sessionFile ?? "not reported"}${key}`,
       );
+      if (attempt.sessionResumeCommand !== null) {
+        lines.push(`  resume=${attempt.sessionResumeCommand}`);
+      }
     }
     if (attempt.error !== null) lines.push(`  error=${oneLine(attempt.error)}`);
     if (attempt.closeRefusal !== null) lines.push(`  blocked=${oneLine(attempt.closeRefusal)}`);

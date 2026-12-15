@@ -782,10 +782,22 @@ export type CoAgentNodeDefinition = WorkflowNodeCommon & {
    */
   maxReportReminders?: number;
   /**
+   * Optional persistent child Pi session key (HCO-110). When set, one durable
+   * child Pi session is shared by every attempt of this node in one run: the
+   * first attempt spawns a fresh Pi session, later attempts get a fresh worker
+   * terminal/process that resumes the recorded child session file. Omission
+   * keeps HCO-99's per-attempt session identity and every existing behaviour.
+   * One node owns each sessionKey within a run; another node using the same
+   * run+sessionKey is rejected with a clear conflict.
+   */
+  sessionKey?: string;
+  /**
    * Worker retention while the run is active. Default `never`. The node closes
    * the worker when the node ends, unless this value keeps it for inspection for
    * the rest of the run. It never keeps a worker past the run: terminal-run
-   * cleanup closes every worker the run owns.
+   * cleanup closes every worker the run owns. A later attempt with the same
+   * sessionKey closes any retained predecessor worker before it resumes the
+   * session, so two live workers never share one Pi session.
    */
   workerRetention?: CoAgentWorkerRetention;
   /**
@@ -1082,6 +1094,8 @@ export type WorkflowNodeSnapshot = {
    */
   modelDynamic?: boolean;
   thinking?: AgentThinkingLevel;
+  /** Persistent child Pi session key authored on the node, when set (HCO-110). */
+  sessionKey?: string;
   workerRetention?: CoAgentWorkerRetention;
   recovery?: CoAgentRecovery;
   onMissingReport?: CoAgentMissingReportPolicy;
@@ -1176,6 +1190,7 @@ export type WorkflowSessionBinding = {
 export type WorkflowSessionSegmentRef =
   | { kind: "origin"; captureKey?: string }
   | { kind: "child"; attemptId: string }
+  | { kind: "childSession"; sessionKey: string }
   | { kind: "postWorkflow"; captureKey?: string };
 
 /**
@@ -1255,6 +1270,12 @@ export type SessionSegmentSummary = {
   attemptId: string | null;
   nodeId: string | null;
   sessionId: string;
+  /** Persistent role session key for a shared child session segment, else null. */
+  sessionKey: string | null;
+  /** Recorded Pi session file for the segment's child session, when known. */
+  sessionFile: string | null;
+  /** Exact `pi --session <file>` resume command, when the file is known. */
+  sessionResumeCommand: string | null;
   session: WorkflowSessionCapture;
   integrity: SessionCaptureIntegrity;
 };

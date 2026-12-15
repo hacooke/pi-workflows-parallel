@@ -13,7 +13,10 @@ import {
   type CoAgentAttemptRowInput,
 } from "../src/state/co-agent.js";
 import { canonicalJson } from "../src/state/json.js";
-import { coAgentSessionIdentity } from "../src/workflows/co-agent/session.js";
+import {
+  coAgentPersistentSessionIdentity,
+  coAgentSessionIdentity,
+} from "../src/workflows/co-agent/session.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
 import { agent, compute, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
@@ -266,6 +269,55 @@ describe("co-agent operator store surface", () => {
         attempts: [{ ...receipt.attempts[0], sessionId: 7 }],
       }),
     ).toBe(false);
+  });
+
+  it("exposes a persistent session key and resume command through the operator list", async () => {
+    const { store, runId } = await terminalRun("co-agent-operator-persistent");
+    insertNodeAttempt(store, runId, "attempt-1", "fixer", 1);
+    const root = await makeTempDir("co-agent-operator-persistent-sessions");
+    const identity = coAgentPersistentSessionIdentity({ runId, sessionKey: "fixer", root });
+    const sessionFile = path.join(identity.sessionDir, "saved.jsonl");
+    store.ensureCoAgentSession(runId, {
+      attemptId: "attempt-1",
+      nodeId: "fixer",
+      sessionKey: "fixer",
+      piSessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+    store.beginCoAgentLaunch(runId, {
+      attemptId: "attempt-1",
+      nodeId: "fixer",
+      terminalName: "co-agent-attempt-1",
+      orchestratorKey: `pi-workflows-run-${runId}`,
+      sessionKey: "fixer",
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+    store.completeCoAgentLaunch(runId, {
+      attemptId: "attempt-1",
+      backendId: "backend-1",
+      terminalName: "co-agent-attempt-1",
+      inboxKey: "co-agent-attempt-1",
+    });
+    store.recordCoAgentSessionIdentity(runId, {
+      attemptId: "attempt-1",
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+      sessionFile,
+    });
+    const receipt = coAgentAttemptList({
+      runId,
+      runStatus: "completed",
+      attempts: summaryInputs(store, runId),
+    });
+    expect(receipt.attempts[0]).toMatchObject({
+      sessionKey: "fixer",
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+      sessionFile,
+      sessionResumeCommand: `pi --session ${sessionFile}`,
+    });
+    expect(isCoAgentAttemptList(receipt, runId)).toBe(true);
   });
 
   it("closes a retained attempt and unblocks the open-attempt query", async () => {

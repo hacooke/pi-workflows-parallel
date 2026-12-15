@@ -309,6 +309,9 @@ describe("session attribution", () => {
       attemptId: "child-attempt",
       nodeId: "plan",
       sessionId: "child-session",
+      sessionKey: null,
+      sessionFile: null,
+      sessionResumeCommand: null,
       session: {
         schema: SESSION_CAPTURE_SCHEMA,
         eventSchema: SESSION_EVENT_SCHEMA,

@@ -9,12 +9,14 @@ import {
   type CoAgentBeginLaunchRequest,
   type CoAgentCloseRequest,
   type CoAgentCompleteLaunchRequest,
+  type CoAgentEnsureSessionRequest,
   type CoAgentReportReminderRequest,
   type CoAgentReportRequest,
   type CoAgentReportResult,
   type CoAgentSessionIdentityRequest,
   type CoAgentSessionImportRequest,
   type CoAgentSessionImportResult,
+  type CoAgentSessionRecord,
   type InitializeWorkflowRunOptions,
   type WorkflowExecutionStore,
 } from "../workflows/store.js";
@@ -247,6 +249,30 @@ export class ServerBackedWorkflowStore implements WorkflowExecutionStore {
   ): Promise<CoAgentSessionImportResult> {
     return await this.coAgentCall<CoAgentSessionImportResult>(
       "store.importCoAgentSession",
+      runId,
+      { request },
+      request.attemptId,
+    );
+  }
+
+  async findCoAgentSession(
+    runId: string,
+    sessionKey: string,
+  ): Promise<CoAgentSessionRecord | undefined> {
+    const value = await this.coAgentCall<CoAgentSessionRecord | null>(
+      "store.findCoAgentSession",
+      runId,
+      { sessionKey },
+    );
+    return value ?? undefined;
+  }
+
+  async ensureCoAgentSession(
+    runId: string,
+    request: CoAgentEnsureSessionRequest,
+  ): Promise<CoAgentSessionRecord> {
+    return await this.coAgentCall<CoAgentSessionRecord>(
+      "store.ensureCoAgentSession",
       runId,
       { request },
       request.attemptId,

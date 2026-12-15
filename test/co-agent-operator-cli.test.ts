@@ -167,6 +167,7 @@ describe("pi-workflows co-agent output", () => {
         attempts: [
           {
             ...attempt,
+            sessionKey: "build",
             sessionId: "piw-co-agent-0123456789abcdef0123456789abcdef",
             sessionDir: "/tmp/piw/co-agent-sessions/run-1",
             sessionFile: "/tmp/piw/co-agent-sessions/run-1/file.jsonl",
@@ -177,8 +178,10 @@ describe("pi-workflows co-agent output", () => {
     );
     expect(text).toContain(
       "session=piw-co-agent-0123456789abcdef0123456789abcdef " +
-        "dir=/tmp/piw/co-agent-sessions/run-1 file=/tmp/piw/co-agent-sessions/run-1/file.jsonl",
+        "dir=/tmp/piw/co-agent-sessions/run-1 file=/tmp/piw/co-agent-sessions/run-1/file.jsonl " +
+        "key=build",
     );
+    expect(text).toContain("resume=pi --session /tmp/piw/co-agent-sessions/run-1/file.jsonl");
     // Degraded identity: the id is printed, the missing file is stated.
     expect(text).toContain("session=piw-co-agent-feedface dir=unknown file=not reported");
   });

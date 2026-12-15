@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { assertCoAgentSessionKey } from "../../state/co-agent.js";
 import { canonicalJson } from "../../state/json.js";
 
 /**
@@ -86,6 +88,15 @@ export type CoAgentSessionInput = {
   attemptId: string;
 };
 
+/** Durable identity of one persistent role session before spawn (HCO-110). */
+export type CoAgentPersistentSessionInput = {
+  runId: string;
+  sessionKey: string;
+};
+
+/** Upper bound on bytes read while probing the first line of a session file. */
+export const CO_AGENT_SESSION_FILE_PROBE_MAX_BYTES = 1024 * 1024;
+
 /** Parse outcome of one control-message body. */
 export type CoAgentSessionIdentityParse =
   | { kind: "other" }
@@ -104,6 +115,38 @@ export function coAgentSessionId(input: CoAgentSessionInput): string {
   const sessionId = `${CO_AGENT_SESSION_ID_PREFIX}${digest}`;
   assertCoAgentSessionId(sessionId, "derived child session id");
   return sessionId;
+}
+
+/**
+ * Deterministic Pi session id of one persistent role session (`runId +
+ * sessionKey`). The hash input is canonical JSON with a domain tag, so it can
+ * never collide with the HCO-99 attempt identity even when the raw fields look
+ * alike.
+ */
+export function coAgentPersistentSessionId(input: CoAgentPersistentSessionInput): string {
+  const sessionKey = assertCoAgentSessionKey(input.sessionKey, "session key");
+  const digest = createHash("sha256")
+    .update(canonicalJson(["co-agent-persistent-session", input.runId, sessionKey]))
+    .digest("hex")
+    .slice(0, CO_AGENT_SESSION_HASH_LENGTH);
+  const sessionId = `${CO_AGENT_SESSION_ID_PREFIX}${digest}`;
+  assertCoAgentSessionId(sessionId, "derived persistent child session id");
+  return sessionId;
+}
+
+/**
+ * Deterministic identity of one persistent role session under a session root.
+ * It shares the run directory with attempt sessions, so one run's child
+ * sessions remain one removable tree, while its id never equals an attempt id.
+ */
+export function coAgentPersistentSessionIdentity(
+  input: CoAgentPersistentSessionInput & { root: string },
+): CoAgentSessionIdentity {
+  const runSegment = assertCoAgentSessionSegment(input.runId, "run id");
+  return {
+    sessionId: coAgentPersistentSessionId(input),
+    sessionDir: join(assertCoAgentSessionPath(input.root, "session root"), runSegment),
+  };
 }
 
 /** Throw unless `value` is a session id Pi would accept. */
@@ -207,6 +250,119 @@ export function coAgentSessionSpoolFile(identity: CoAgentSessionIdentity): strin
 /** Child Pi CLI arguments that pin the session directory and id. */
 export function coAgentSessionPiArgs(identity: CoAgentSessionIdentity): string[] {
   return ["--session-dir", identity.sessionDir, "--session-id", identity.sessionId];
+}
+
+/**
+ * Child Pi CLI arguments for one spawn. A first attempt pins the deterministic
+ * session directory and id; a later persistent attempt resumes the recorded
+ * session file with `--session <file>` while keeping the same session directory.
+ */
+export function coAgentSessionResumePiArgs(input: {
+  sessionId: string;
+  sessionDir: string;
+  sessionFile?: string | undefined;
+}): string[] {
+  const sessionId = assertCoAgentSessionId(input.sessionId);
+  const sessionDir = assertCoAgentSessionPath(input.sessionDir, "session dir");
+  if (input.sessionFile === undefined) {
+    return coAgentSessionPiArgs({ sessionId, sessionDir });
+  }
+  const sessionFile = assertCoAgentSessionPath(input.sessionFile, "session file");
+  const containment = sessionFileContainmentError(sessionDir, sessionFile);
+  if (containment !== undefined) throw new Error(containment);
+  return ["--session", sessionFile, "--session-dir", sessionDir];
+}
+
+/**
+ * Probe a saved Pi session file before a later attempt resumes it. Returns
+ * `undefined` when the file is an absolute contained regular non-empty file
+ * whose first line parses as a JSON object, otherwise a bounded reason naming
+ * the missing or corrupt fact. Nothing here creates or repairs a session.
+ */
+export function coAgentSessionFileIssue(
+  sessionFile: string,
+  sessionDir?: string,
+): string | undefined {
+  let file: string;
+  try {
+    file = assertCoAgentSessionPath(sessionFile, "session file");
+  } catch (error) {
+    return `invalid session file path: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (sessionDir !== undefined) {
+    let dir: string;
+    try {
+      dir = assertCoAgentSessionPath(sessionDir, "session dir");
+    } catch (error) {
+      return `invalid session directory: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    const containment = sessionFileContainmentError(dir, file);
+    if (containment !== undefined) return containment;
+  }
+  let stat: ReturnType<typeof statSync>;
+  try {
+    stat = statSync(file);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return `session file is missing: ${file}`;
+    const detail = error instanceof Error ? error.message : String(error);
+    return `session file is unreadable: ${detail}`;
+  }
+  if (!stat.isFile()) return `session file is not a regular file: ${file}`;
+  if (stat.size <= 0) return `session file is empty: ${file}`;
+  const firstLine = readFirstLineBounded(file);
+  if (!firstLine.ok) return `session file is corrupt: ${firstLine.error}: ${file}`;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(firstLine.line) as unknown;
+  } catch {
+    return `session file is corrupt: first line is not valid JSON: ${file}`;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return `session file is corrupt: first line is not a JSON object: ${file}`;
+  }
+  return undefined;
+}
+
+type FirstLineRead = { ok: true; line: string } | { ok: false; error: string };
+
+/** Read up to the first newline, bounded so a corrupt huge line cannot exhaust memory. */
+function readFirstLineBounded(file: string): FirstLineRead {
+  let fd: number;
+  try {
+    fd = openSync(file, "r");
+  } catch (error) {
+    return {
+      ok: false,
+      error: `cannot open: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  try {
+    const size = fstatSync(fd).size;
+    const limit = Math.min(size, CO_AGENT_SESSION_FILE_PROBE_MAX_BYTES);
+    const buffer = Buffer.alloc(limit);
+    let offset = 0;
+    while (offset < limit) {
+      const read = readSync(fd, buffer, offset, limit - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    const chunk = buffer.subarray(0, offset);
+    const newline = chunk.indexOf(0x0a);
+    const line = (newline === -1 ? chunk : chunk.subarray(0, newline)).toString("utf8");
+    if (newline === -1 && size > CO_AGENT_SESSION_FILE_PROBE_MAX_BYTES) {
+      return { ok: false, error: "first line exceeds the probe bound" };
+    }
+    if (line.trim().length === 0) return { ok: false, error: "first line is empty" };
+    return { ok: true, line };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `cannot read: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**

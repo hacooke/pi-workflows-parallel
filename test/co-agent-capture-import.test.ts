@@ -11,7 +11,11 @@ import {
 } from "../src/workflows/co-agent/capture.js";
 import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
 import { coAgentOrchestratorKey } from "../src/workflows/co-agent/naming.js";
-import { coAgentSessionId, coAgentSessionSpoolFile } from "../src/workflows/co-agent/session.js";
+import {
+  coAgentPersistentSessionId,
+  coAgentSessionId,
+  coAgentSessionSpoolFile,
+} from "../src/workflows/co-agent/session.js";
 import { coAgent, compute, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { reduceSessionEvents } from "../src/workflows/session-reducer.js";
@@ -84,16 +88,46 @@ async function seedAttempt(
     attemptNumber?: number;
     sessionDir?: string;
     closed?: boolean;
+    sessionKey?: string;
+    sessionId?: string;
+    sessionFile?: string;
   },
 ): Promise<AttemptFixture> {
   const nodeId = input.nodeId ?? "work";
-  const sessionId = coAgentSessionId({
-    runId: input.runId,
-    nodeId,
-    attemptId: input.attemptId,
-  });
+  const sessionId =
+    input.sessionId ??
+    (input.sessionKey === undefined
+      ? coAgentSessionId({
+          runId: input.runId,
+          nodeId,
+          attemptId: input.attemptId,
+        })
+      : coAgentPersistentSessionId({
+          runId: input.runId,
+          sessionKey: input.sessionKey,
+        }));
   const sessionDir = input.sessionDir ?? (await tempDir("capture-session"));
   const now = Date.now();
+  if (input.sessionKey !== undefined) {
+    store.state.connection
+      .prepare(
+        `INSERT INTO co_agent_sessions(
+           run_id, session_key, node_id, pi_session_id, pi_session_file, session_dir,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(run_id, session_key) DO NOTHING`,
+      )
+      .run(
+        input.runId,
+        input.sessionKey,
+        nodeId,
+        sessionId,
+        input.sessionFile ?? null,
+        sessionDir,
+        now,
+        now,
+      );
+  }
   store.state.connection
     .prepare(
       `INSERT INTO node_attempts(
@@ -105,18 +139,20 @@ async function seedAttempt(
   store.state.connection
     .prepare(
       `INSERT INTO co_agent_attempts(
-         attempt_id, run_id, node_id, terminal_name, orchestrator_key,
-         session_id, session_dir, launch_status, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         attempt_id, run_id, node_id, session_key, terminal_name, orchestrator_key,
+         session_id, session_dir, session_file, launch_status, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.attemptId,
       input.runId,
       nodeId,
+      input.sessionKey ?? null,
       `co-agent-${input.attemptId}`,
       `pi-workflows-run-${input.runId}`,
       sessionId,
       sessionDir,
+      input.sessionFile ?? null,
       input.closed === true ? "closed" : "launched",
       now,
     );
@@ -156,7 +192,15 @@ function encode(batches: CoAgentCaptureBatch[]): string {
     .join("");
 }
 
-function conversationSpool(prefix: string): string {
+function conversationSpool(
+  prefix: string,
+  offset: { batch?: number; entry?: number; event?: number; turn?: string; message?: string } = {},
+): string {
+  const batchSeq = offset.batch ?? 1;
+  const entrySeq = offset.entry ?? 1;
+  const eventSeq = offset.event ?? 1;
+  const turnId = offset.turn ?? "t1";
+  const messageId = offset.message ?? "m1";
   const prompt = {
     id: `${prefix}-prompt`,
     type: "message",
@@ -169,54 +213,54 @@ function conversationSpool(prefix: string): string {
   };
   return encode([
     batch({
-      seq: 1,
-      entries: [{ seq: 1, at: NOW, entry: prompt }],
+      seq: batchSeq,
+      entries: [{ seq: entrySeq, at: NOW, entry: prompt }],
       events: [
-        { seq: 1, at: NOW, turnId: "t1", type: "turn_started", payload: { turnIndex: 1 } },
+        { seq: eventSeq, at: NOW, turnId, type: "turn_started", payload: { turnIndex: 1 } },
         {
-          seq: 2,
+          seq: eventSeq + 1,
           at: NOW,
-          turnId: "t1",
-          messageId: "m1",
+          turnId,
+          messageId,
           type: "message_started",
           payload: { role: "assistant" },
         },
         {
-          seq: 3,
+          seq: eventSeq + 2,
           at: NOW,
-          turnId: "t1",
-          messageId: "m1",
+          turnId,
+          messageId,
           type: "assistant_event",
           payload: { type: "text_start", contentIndex: 0 },
         },
       ],
     }),
     batch({
-      seq: 2,
-      entries: [{ seq: 2, at: NOW, entry: response }],
+      seq: batchSeq + 1,
+      entries: [{ seq: entrySeq + 1, at: NOW, entry: response }],
       events: [
         {
-          seq: 4,
+          seq: eventSeq + 3,
           at: NOW,
-          turnId: "t1",
-          messageId: "m1",
+          turnId,
+          messageId,
           type: "assistant_event",
           payload: { type: "text_end", contentIndex: 0, content: "done" },
         },
         {
-          seq: 5,
+          seq: eventSeq + 4,
           at: NOW,
-          turnId: "t1",
-          messageId: "m1",
+          turnId,
+          messageId,
           type: "message_finished",
           payload: { role: "assistant", settled: true, entryId: `${prefix}-response` },
         },
         {
-          seq: 6,
+          seq: eventSeq + 5,
           at: NOW,
-          turnId: "t1",
+          turnId,
           type: "turn_finished",
-          payload: { turnIndex: 1, messageId: "m1", toolCallIds: [] },
+          payload: { turnIndex: 1, messageId, toolCallIds: [] },
         },
       ],
     }),
@@ -629,6 +673,217 @@ describe("co-agent child capture import", () => {
         segmentKey: "child:other-attempt",
       }),
     ).rejects.toThrow(/does not belong to attempt/u);
+  });
+
+  it("keeps one shared child-session segment across attempts with separate ranges and sticky failure", async () => {
+    const store = await newStore("import-persistent");
+    const runId = "run-persistent";
+    await seedRun(store, runId);
+    const sessionDir = await tempDir("capture-persistent-session");
+    const sessionKey = "build";
+    const sessionId = coAgentPersistentSessionId({ runId, sessionKey });
+    const sessionFile = path.join(sessionDir, `${sessionId}.jsonl`);
+    const first = await seedAttempt(store, {
+      runId,
+      attemptId: "attempt-build-1",
+      nodeId: sessionKey,
+      attemptNumber: 1,
+      sessionDir,
+      sessionKey,
+      sessionId,
+      sessionFile,
+      closed: true,
+    });
+    const second = await seedAttempt(store, {
+      runId,
+      attemptId: "attempt-build-2",
+      nodeId: sessionKey,
+      attemptNumber: 2,
+      sessionDir,
+      sessionKey,
+      sessionId,
+      sessionFile,
+      closed: true,
+    });
+    const third = await seedAttempt(store, {
+      runId,
+      attemptId: "attempt-build-3",
+      nodeId: sessionKey,
+      attemptNumber: 3,
+      sessionDir,
+      sessionKey,
+      sessionId,
+      sessionFile,
+      closed: true,
+    });
+
+    writeSpool(first, conversationSpool("a"));
+    const firstResult = await store.importCoAgentSession(runId, {
+      attemptId: first.attemptId,
+      segmentKey: `child-session:${sessionKey}`,
+    });
+    expect(firstResult).toMatchObject({
+      attemptId: first.attemptId,
+      segmentKey: `child-session:${sessionKey}`,
+      status: "complete",
+      importedEntries: 2,
+      entryCount: 2,
+    });
+    await expect(
+      store.importCoAgentSession(runId, {
+        attemptId: first.attemptId,
+        segmentKey: `child:${first.attemptId}`,
+      }),
+    ).rejects.toThrow(/requires segment child-session:build/u);
+
+    // The resumed attempt appends to the same spool; the shared segment keeps
+    // both attempts' entries and their own link ranges.
+    writeSpool(
+      second,
+      `${conversationSpool("a")}${conversationSpool("b", {
+        batch: 3,
+        entry: 3,
+        event: 7,
+        turn: "t-b",
+        message: "m-b",
+      })}`,
+    );
+    const secondResult = await store.importCoAgentSession(runId, {
+      attemptId: second.attemptId,
+      segmentKey: `child-session:${sessionKey}`,
+    });
+    expect(secondResult).toMatchObject({
+      status: "complete",
+      importedEntries: 2,
+      importedEvents: 6,
+      entryCount: 4,
+      eventCount: 12,
+    });
+    expect(attemptLinks(store, first.attemptId)).toEqual({
+      first: "a-prompt",
+      last: "a-response",
+      prompt: "a-prompt",
+      response: "a-response",
+    });
+    expect(attemptLinks(store, second.attemptId)).toEqual({
+      first: "b-prompt",
+      last: "b-response",
+      prompt: "b-prompt",
+      response: "b-response",
+    });
+    const shared = store
+      .readRun(runId)
+      ?.sessionSegments.find((segment) => segment.captureKey === `child-session:${sessionKey}`);
+    expect(shared).toMatchObject({
+      kind: "child",
+      captureKey: `child-session:${sessionKey}`,
+      attemptId: null,
+      nodeId: sessionKey,
+      sessionId,
+      sessionKey,
+      sessionFile,
+      sessionResumeCommand: `pi --session ${sessionFile}`,
+      capture: { status: "complete", entryCount: 4, eventCount: 12 },
+      integrity: { status: "complete", diagnostics: [] },
+    });
+    expect(shared?.entries.map((item) => item.entry.id)).toEqual([
+      "a-prompt",
+      "a-response",
+      "b-prompt",
+      "b-response",
+    ]);
+    expect(shared?.entries.map((item) => item.owner)).toEqual([
+      { kind: "step", nodeId: sessionKey, attemptId: first.attemptId },
+      { kind: "step", nodeId: sessionKey, attemptId: first.attemptId },
+      { kind: "step", nodeId: sessionKey, attemptId: second.attemptId },
+      { kind: "step", nodeId: sessionKey, attemptId: second.attemptId },
+    ]);
+    const view = store.readRunView(runId, {
+      steps: { start: 0, limit: 10 },
+      trace: { start: 0, limit: 10 },
+      sessionEntries: { start: 0, limit: 10 },
+      sessionEvents: { start: 0, limit: 10 },
+      settings: { start: 0, limit: 10 },
+      followUps: { start: 0, limit: 10 },
+      updates: { start: 0, limit: 10 },
+      graphCursor: 0,
+    });
+    expect(
+      view?.sessionSegments.find((segment) => segment.captureKey === `child-session:${sessionKey}`),
+    ).toMatchObject({
+      sessionKey,
+      sessionFile,
+      sessionResumeCommand: `pi --session ${sessionFile}`,
+    });
+
+    // A later failed import can move the shared segment complete -> failed
+    // without touching prior entries or ranges, and failure stays sticky.
+    writeSpool(
+      third,
+      `${conversationSpool("a")}${conversationSpool("b", {
+        batch: 3,
+        entry: 3,
+        event: 7,
+        turn: "t-b",
+        message: "m-b",
+      })}not-json\n`,
+    );
+    const failed = await store.importCoAgentSession(runId, {
+      attemptId: third.attemptId,
+      segmentKey: `child-session:${sessionKey}`,
+    });
+    expect(failed).toMatchObject({
+      status: "failed",
+      importedEntries: 0,
+      failure: { code: "spool_corrupt" },
+    });
+    expect(attemptLinks(store, first.attemptId)).toEqual({
+      first: "a-prompt",
+      last: "a-response",
+      prompt: "a-prompt",
+      response: "a-response",
+    });
+    expect(attemptLinks(store, second.attemptId)).toEqual({
+      first: "b-prompt",
+      last: "b-response",
+      prompt: "b-prompt",
+      response: "b-response",
+    });
+    const failedSegment = store
+      .readRun(runId)
+      ?.sessionSegments.find((segment) => segment.captureKey === `child-session:${sessionKey}`);
+    expect(failedSegment?.capture?.status).toBe("failed");
+    expect(failedSegment?.entries).toHaveLength(4);
+
+    // A later valid spool imports its own data but never clears the failure.
+    writeSpool(
+      third,
+      `${conversationSpool("a")}${conversationSpool("b", {
+        batch: 3,
+        entry: 3,
+        event: 7,
+        turn: "t-b",
+        message: "m-b",
+      })}${conversationSpool("c", {
+        batch: 5,
+        entry: 5,
+        event: 13,
+        turn: "t-c",
+        message: "m-c",
+      })}`,
+    );
+    const afterValid = await store.importCoAgentSession(runId, {
+      attemptId: third.attemptId,
+      segmentKey: `child-session:${sessionKey}`,
+    });
+    expect(afterValid.status).toBe("failed");
+    expect(afterValid.importedEntries).toBe(2);
+    expect(attemptLinks(store, third.attemptId)).toEqual({
+      first: "c-prompt",
+      last: "c-response",
+      prompt: "c-prompt",
+      response: "c-response",
+    });
   });
 
   it("records a failed child segment without failing a real WorkflowEngine run", async () => {

@@ -677,6 +677,7 @@ function wrapNode(
         ...(node.maxReportReminders === undefined
           ? {}
           : { maxReportReminders: node.maxReportReminders }),
+        ...(node.sessionKey === undefined ? {} : { sessionKey: node.sessionKey }),
         ...(node.workerRetention === undefined ? {} : { workerRetention: node.workerRetention }),
         ...(node.recovery === undefined ? {} : { recovery: node.recovery }),
         ...(node.backendOptions === undefined
