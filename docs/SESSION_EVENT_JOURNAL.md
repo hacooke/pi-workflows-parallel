@@ -44,7 +44,13 @@ shapes: either a non-null attempt with a `child:` key or a null attempt with a
 first event, or capture write. A child segment with zero entries is a present row
 with `entry_count = 0`; a run with no child segment has no row, so the two are
 distinguishable from the database alone. Segment summaries project
-`sessionKey`, `sessionFile`, and `sessionResumeCommand` when known.
+`sessionKey`, `sessionFile`, and `sessionResumeCommand` when known, and child
+summaries project an ordered `attempts` list of attempt link ranges
+(`attemptId`, `nodeId`, nullable `firstEntryId`, `lastEntryId`,
+`promptEntryId`, and `responseEntryId`); a zero-link child attempt remains
+listed with null links. A corrupt or missing stored failure record degrades to
+a bounded failed capture with a generic failure code and an integrity
+diagnostic instead of breaking the summary read.
 
 A `postWorkflow` segment requires a terminal run and records the post-workflow
 model turn, supervisor cleanup, and operator follow-up separately from the
@@ -226,9 +232,22 @@ and integrity. `readRunView` and the live run view expose only the primary
 origin segment as `session.entries`, `session.events`, and `session.capture`
 (the execution conversation view) and carry a `session.segments` summary list
 with each segment's kind, keys, session ID, persistent session key/file/resume
-command when known, capture status and counts, and integrity. The post-workflow
-and child segments remain present and readable in that list and in `readRun`;
-they are excluded from the execution view by attribution, not deleted.
+command when known, capture status and counts, integrity, and child attempt
+entry links. The post-workflow and child segments remain present and readable
+in that list and in `readRun`; they are excluded from the execution view by
+attribution, not deleted.
+
+`piw` reads a child conversation per segment or per attempt through `view.page`
+with the strict `segmentKey` and optional `attemptId` selector. A shared
+persistent child segment keeps one entry range per attempt from `attempt_entries`
+and filters events by the owning step attempt, so selecting one attempt never
+mixes another attempt's entries or events and origin entries stay separate. An
+attempt with no entry links has an empty entry total. Child event pages compute
+a replay checkpoint before the selected page; an attempt range seeds its
+sequence base before the attempt's first event so the reducer does not report a
+false gap across the shared segment. Child pages read SQLite rows only, never a
+terminal or Pi session file, and child events remain outside the run-wide
+timeline and replay checkpoint table.
 
 Readers order events within a segment by `event_seq`, not by wall-clock time. The `recorded_at` value controls playback timing only.
 
@@ -240,9 +259,9 @@ A capture is invalid when:
 - a terminal run still reports a recording origin segment
 - a settled event refers to an entry that does not exist
 
-The TypeScript viewers read the same committed rows. They do not repair capture
-state. The Rust TUI viewer still expects the removed `nodeId`/`attemptId`
-session-event fields and needs a follow-up change to read owner-tagged events.
+The TypeScript and Rust viewers read the same committed rows and owner-tagged
+events. They do not repair capture state; `piw` shows missing or corrupt child
+capture as a degraded status and diagnostic instead of failing the run view.
 
 ## Privacy
 

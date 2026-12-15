@@ -5,15 +5,15 @@ use crate::protocol::{
     encode_request, parse_server_message, ClientRequest, PageKind, ServerMessage, PROTOCOL_ID,
 };
 use crate::state::types::{
-    as_artifact_ref, ArtifactRef, DefinitionSnapshot, Manifest, RunState, StepRecord,
-    WorkflowDisplay,
+    as_artifact_ref, ArtifactRef, ChildConversationSelector, DefinitionSnapshot, Manifest,
+    RunState, SessionSegmentAttemptLink, SessionSegmentSummary, StepRecord, WorkflowDisplay,
 };
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -25,6 +25,21 @@ use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemotePageData {
+    pub start: u64,
+    pub total: u64,
+    pub items: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChildConversationPages {
+    pub entries: Option<RemotePageData>,
+    pub events: Option<RemotePageData>,
+    pub replay_checkpoint: Option<Value>,
+    pub unavailable: Option<String>,
+}
 
 pub struct RemoteView {
     pub revision: u64,
@@ -54,6 +69,8 @@ pub struct RemoteView {
     pub session_events_torn_tail: bool,
     pub session_capture: Option<Value>,
     pub session_replay_checkpoint: Option<Value>,
+    pub session_segments: Vec<SessionSegmentSummary>,
+    pub child_pages: BTreeMap<ChildConversationSelector, ChildConversationPages>,
     pub settings_scopes: Vec<Value>,
     pub settings_start: u64,
     pub settings_total: u64,
@@ -217,6 +234,13 @@ fn decode_view(
         .cloned()
         .unwrap_or_default();
     let follow_up_queue = raw.get("followUpQueue").cloned().filter(|v| !v.is_null());
+    let session_segments = match decode_session_segments(raw.pointer("/session/segments")) {
+        Ok(segments) => segments,
+        Err(()) => {
+            return DecodeOutcome::Invalid("session segments are invalid".to_string());
+        }
+    };
+    let child_pages = decode_child_pages(raw.get("childPages"));
     let update_total = raw
         .get("updateTotal")
         .and_then(Value::as_u64)
@@ -266,6 +290,8 @@ fn decode_view(
             .pointer("/session/replayCheckpoint")
             .cloned()
             .filter(|v| !v.is_null()),
+        session_segments,
+        child_pages,
         settings_start: raw
             .get("settingsStart")
             .and_then(Value::as_u64)
@@ -292,6 +318,283 @@ fn decode_view(
             .and_then(Value::as_bool)
             .unwrap_or(false),
     }))
+}
+
+fn decode_session_segments(value: Option<&Value>) -> Result<Vec<SessionSegmentSummary>, ()> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err(());
+    };
+    items.iter().map(decode_session_segment).collect()
+}
+
+fn decode_session_segment(value: &Value) -> Result<SessionSegmentSummary, ()> {
+    let object = value.as_object().ok_or(())?;
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|kind| matches!(*kind, "origin" | "child" | "postWorkflow"))
+        .ok_or(())?
+        .to_string();
+    let capture_key = optional_string_field(object, "captureKey")?;
+    if kind == "child"
+        && !capture_key
+            .as_deref()
+            .is_some_and(valid_child_capture_key)
+    {
+        return Err(());
+    }
+    let attempt_id = optional_string_field(object, "attemptId")?;
+    let node_id = optional_string_field(object, "nodeId")?;
+    let session_id = object
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let session_key = string_field(object, "sessionKey");
+    let session_file = string_field(object, "sessionFile");
+    let session_resume_command = string_field(object, "sessionResumeCommand");
+    let (capture_status, capture_failure_code, capture_failure_message) =
+        decode_segment_capture(object.get("session").or_else(|| object.get("capture")));
+    let (integrity_status, integrity_diagnostics) =
+        decode_segment_integrity(object.get("integrity"), &capture_status);
+    let attempts = decode_segment_attempts(object.get("attempts"))?;
+    Ok(SessionSegmentSummary {
+        kind,
+        capture_key,
+        attempt_id,
+        node_id,
+        session_id,
+        session_key,
+        session_file,
+        session_resume_command,
+        capture_status,
+        capture_failure_code,
+        capture_failure_message,
+        integrity_status,
+        integrity_diagnostics,
+        attempts,
+    })
+}
+
+fn valid_child_capture_key(key: &str) -> bool {
+    if let Some(session_key) = key.strip_prefix("child-session:") {
+        return valid_session_key(session_key);
+    }
+    key.strip_prefix("child:")
+        .is_some_and(|attempt_id| !attempt_id.is_empty() && !attempt_id.chars().any(char::is_whitespace))
+}
+
+fn valid_session_key(value: &str) -> bool {
+    if value.is_empty() || value.len() > 200 || value == "." || value == ".." {
+        return false;
+    }
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn optional_string_field(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ()> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
+        Some(Value::String(_)) => Err(()),
+        Some(_) => Err(()),
+    }
+}
+
+fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn decode_segment_capture(value: Option<&Value>) -> (String, Option<String>, Option<String>) {
+    let Some(value) = value else {
+        return ("unavailable".to_string(), None, None);
+    };
+    if value.is_null() {
+        return ("unavailable".to_string(), None, None);
+    }
+    let Some(object) = value.as_object() else {
+        return ("invalid".to_string(), None, None);
+    };
+    let status = match object.get("status").and_then(Value::as_str) {
+        Some("recording") => "recording",
+        Some("complete") => "complete",
+        Some("failed") => "failed",
+        _ => "invalid",
+    };
+    let failure = object.get("failure").and_then(Value::as_object);
+    let code = failure
+        .and_then(|failure| failure.get("code"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let message = failure
+        .and_then(|failure| failure.get("message"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    (status.to_string(), code, message)
+}
+
+fn decode_segment_integrity(value: Option<&Value>, capture_status: &str) -> (String, Vec<String>) {
+    let Some(value) = value else {
+        return (
+            if capture_status == "failed" {
+                "failed"
+            } else {
+                "unavailable"
+            }
+            .to_string(),
+            Vec::new(),
+        );
+    };
+    if value.is_null() {
+        return (
+            if capture_status == "failed" {
+                "failed"
+            } else {
+                "unavailable"
+            }
+            .to_string(),
+            Vec::new(),
+        );
+    }
+    let Some(object) = value.as_object() else {
+        return (
+            "invalid".to_string(),
+            vec!["session integrity summary is malformed".to_string()],
+        );
+    };
+    let status = match object.get("status").and_then(Value::as_str) {
+        Some("unavailable" | "recording" | "complete" | "failed" | "invalid") => object
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("invalid"),
+        _ => "invalid",
+    };
+    let diagnostics = match object.get("diagnostics").and_then(Value::as_array) {
+        Some(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        None => Vec::new(),
+    };
+    (status.to_string(), diagnostics)
+}
+
+fn decode_segment_attempts(value: Option<&Value>) -> Result<Vec<SessionSegmentAttemptLink>, ()> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err(());
+    };
+    items
+        .iter()
+        .map(|item| {
+            let object = item.as_object().ok_or(())?;
+            let attempt_id = object
+                .get("attemptId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or(())?
+                .to_string();
+            let node_id = object
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or(())?
+                .to_string();
+            Ok(SessionSegmentAttemptLink {
+                attempt_id,
+                node_id,
+                first_entry_id: optional_string_field(object, "firstEntryId")?,
+                last_entry_id: optional_string_field(object, "lastEntryId")?,
+                prompt_entry_id: optional_string_field(object, "promptEntryId")?,
+                response_entry_id: optional_string_field(object, "responseEntryId")?,
+            })
+        })
+        .collect()
+}
+
+fn decode_page_data(value: Option<&Value>) -> Option<RemotePageData> {
+    let object = value?.as_object()?;
+    let start = object.get("start")?.as_u64()?;
+    let total = object.get("total")?.as_u64()?;
+    let items = object.get("items")?.as_array()?.clone();
+    Some(RemotePageData {
+        start,
+        total,
+        items,
+    })
+}
+
+fn decode_child_pages(
+    value: Option<&Value>,
+) -> BTreeMap<ChildConversationSelector, ChildConversationPages> {
+    let mut pages = BTreeMap::new();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return pages;
+    };
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let Some(segment_key) = object
+            .get("segmentKey")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let attempt_id = match object.get("attemptId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+            Some(_) => continue,
+        };
+        let selector = ChildConversationSelector {
+            segment_key: segment_key.to_string(),
+            attempt_id,
+        };
+        pages.insert(
+            selector,
+            ChildConversationPages {
+                entries: decode_page_data(object.get("entries")),
+                events: decode_page_data(object.get("events")),
+                replay_checkpoint: object
+                    .get("replayCheckpoint")
+                    .cloned()
+                    .filter(|value| !value.is_null()),
+                unavailable: object
+                    .get("unavailable")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
+            },
+        );
+    }
+    pages
 }
 
 fn page_items(raw: &Value, pointer: &str) -> Vec<Value> {
@@ -443,6 +746,15 @@ struct RunListAssembly {
     items: Vec<Value>,
 }
 
+#[derive(Debug, Clone)]
+struct PageRequestMeta {
+    run_id: String,
+    kind: PageKind,
+    cursor: u64,
+    segment_key: Option<String>,
+    attempt_id: Option<String>,
+}
+
 #[derive(Default)]
 struct Shared {
     connected: bool,
@@ -456,6 +768,8 @@ struct Shared {
     next_view_generation: u64,
     watched: HashSet<String>,
     page_requests: HashMap<(String, PageKind), u64>,
+    child_page_requests: HashMap<(String, String, Option<String>, PageKind), u64>,
+    page_request_ids: HashMap<String, PageRequestMeta>,
     content_requests: HashMap<(String, String), u64>,
     artifacts: HashMap<(String, String), ArtifactEntry>,
 }
@@ -471,6 +785,12 @@ fn discard_run_state(shared: &mut Shared, run_id: &str) {
     shared
         .page_requests
         .retain(|(candidate, _), _| candidate != run_id);
+    shared
+        .child_page_requests
+        .retain(|(candidate, _, _, _), _| candidate != run_id);
+    shared
+        .page_request_ids
+        .retain(|_, meta| meta.run_id != run_id);
     shared
         .content_requests
         .retain(|(candidate, _), _| candidate != run_id);
@@ -572,6 +892,31 @@ impl RemoteRuns {
             .unwrap()
             .page_requests
             .insert((run_id.to_string(), kind), cursor);
+        self.wake();
+    }
+
+    pub fn request_child_page(
+        &self,
+        run_id: &str,
+        selector: &ChildConversationSelector,
+        kind: PageKind,
+        cursor: u64,
+    ) {
+        let mut state = self.shared.lock().unwrap();
+        state.child_page_requests.retain(|(candidate_run, segment, attempt, _), _| {
+            candidate_run != run_id
+                || (segment == &selector.segment_key && attempt == &selector.attempt_id)
+        });
+        state.child_page_requests.insert(
+            (
+                run_id.to_string(),
+                selector.segment_key.clone(),
+                selector.attempt_id.clone(),
+                kind,
+            ),
+            cursor,
+        );
+        drop(state);
         self.wake();
     }
 
@@ -837,11 +1182,12 @@ fn reconcile_requests(
     sent: &mut HashSet<String>,
     counter: &mut u64,
 ) -> Vec<ClientRequest> {
-    let (watched, pages, contents, revisions, run_list_request) = {
+    let (watched, pages, child_pages, contents, revisions, run_list_request) = {
         let state = shared.lock().unwrap();
         (
             state.watched.clone(),
             state.page_requests.clone(),
+            state.child_page_requests.clone(),
             state.content_requests.clone(),
             state
                 .raw_views
@@ -852,6 +1198,7 @@ fn reconcile_requests(
         )
     };
     let mut requests = Vec::new();
+    let mut page_metas: Vec<(String, PageRequestMeta)> = Vec::new();
     if !sent.contains("runs") {
         requests.push(request(
             counter,
@@ -915,12 +1262,71 @@ fn reconcile_requests(
         let revision = revisions.get(&run_id).copied().unwrap_or(0);
         let key = format!("page:{run_id}:{}:{cursor}:{revision}", page_name(kind));
         if sent.insert(key) {
-            requests.push(request(
+            let page_request = request(
                 counter,
                 "view.page",
                 Some(&run_id),
                 json!({"kind":page_name(kind),"cursor":cursor}),
+            );
+            page_metas.push((
+                page_request.request_id.clone(),
+                PageRequestMeta {
+                    run_id: run_id.clone(),
+                    kind,
+                    cursor,
+                    segment_key: None,
+                    attempt_id: None,
+                },
             ));
+            requests.push(page_request);
+        }
+    }
+    let desired_child_page_keys = child_pages
+        .iter()
+        .map(|((run_id, segment, attempt, kind), cursor)| {
+            let revision = revisions.get(run_id).copied().unwrap_or(0);
+            format!(
+                "child-page:{run_id}:{segment}:{}:{}:{cursor}:{revision}",
+                attempt.as_deref().unwrap_or(""),
+                page_name(*kind)
+            )
+        })
+        .collect::<HashSet<_>>();
+    sent.retain(|key| !key.starts_with("child-page:") || desired_child_page_keys.contains(key));
+    for ((run_id, segment, attempt, kind), cursor) in child_pages {
+        let revision = revisions.get(&run_id).copied().unwrap_or(0);
+        let key = format!(
+            "child-page:{run_id}:{segment}:{}:{}:{cursor}:{revision}",
+            attempt.as_deref().unwrap_or(""),
+            page_name(kind)
+        );
+        if sent.insert(key) {
+            let mut payload = json!({
+                "kind": page_name(kind),
+                "cursor": cursor,
+                "segmentKey": segment
+            });
+            if let Some(attempt_id) = attempt.as_ref() {
+                payload["attemptId"] = json!(attempt_id);
+            }
+            let page_request = request(counter, "view.page", Some(&run_id), payload);
+            page_metas.push((
+                page_request.request_id.clone(),
+                PageRequestMeta {
+                    run_id: run_id.clone(),
+                    kind,
+                    cursor,
+                    segment_key: Some(segment),
+                    attempt_id: attempt,
+                },
+            ));
+            requests.push(page_request);
+        }
+    }
+    if !page_metas.is_empty() {
+        let mut state = shared.lock().unwrap();
+        for (request_id, meta) in page_metas {
+            state.page_request_ids.insert(request_id, meta);
         }
     }
     let desired_content_keys = contents
@@ -993,15 +1399,29 @@ fn handle_server_message(text: &str, shared: &Arc<Mutex<Shared>>) -> Result<()> 
             _ => {}
         },
         ServerMessage::Response(response) => {
+            let page_meta = shared
+                .lock()
+                .unwrap()
+                .page_request_ids
+                .remove(&response.request_id);
             if response.outcome == "unavailable"
                 || response.outcome == "rejected"
                 || response.outcome == "notFound"
             {
-                shared.lock().unwrap().error = Some(
-                    response
-                        .error
-                        .unwrap_or_else(|| format!("workflow request was {}", response.outcome)),
-                );
+                let message = response
+                    .error
+                    .unwrap_or_else(|| format!("workflow request was {}", response.outcome));
+                let child_page = page_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.segment_key.is_some());
+                if child_page {
+                    if let Some(meta) = page_meta.as_ref() {
+                        let mut state = shared.lock().unwrap();
+                        mark_child_page_unavailable(&mut state, meta, message);
+                    }
+                } else {
+                    shared.lock().unwrap().error = Some(message);
+                }
             } else if let Some(receipt) = response.receipt {
                 match receipt.get("schema").and_then(Value::as_str) {
                     Some("pi-workflows.run-list-page.v1") => {
@@ -1013,7 +1433,11 @@ fn handle_server_message(text: &str, shared: &Arc<Mutex<Shared>>) -> Result<()> 
                     }
                     Some("pi-workflows.run-page.v1") => {
                         if response.outcome == "accepted" {
-                            merge_page(&mut shared.lock().unwrap(), &receipt)?;
+                            merge_page_with_request(
+                                &mut shared.lock().unwrap(),
+                                &receipt,
+                                page_meta.as_ref(),
+                            )?;
                         }
                     }
                     Some("pi-workflows.content-chunk.v1") => {
@@ -1212,7 +1636,20 @@ fn hex_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[cfg(test)]
 fn merge_page(state: &mut Shared, receipt: &Value) -> Result<()> {
+    merge_page_with_request(state, receipt, None)
+}
+
+fn merge_page_with_request(
+    state: &mut Shared,
+    receipt: &Value,
+    meta: Option<&PageRequestMeta>,
+) -> Result<()> {
+    anyhow::ensure!(
+        receipt.get("schema").and_then(Value::as_str) == Some("pi-workflows.run-page.v1"),
+        "run page schema is invalid"
+    );
     let run_id = receipt
         .get("runId")
         .and_then(Value::as_str)
@@ -1221,13 +1658,6 @@ fn merge_page(state: &mut Shared, receipt: &Value) -> Result<()> {
         .get("kind")
         .and_then(Value::as_str)
         .context("run page has no kind")?;
-    let start = receipt.get("start").and_then(Value::as_u64).unwrap_or(0);
-    let total = receipt.get("total").and_then(Value::as_u64).unwrap_or(0);
-    let items = receipt
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .context("run page items are not an array")?;
     let page_kind = page_kind(kind).context("run page kind is invalid")?;
     let cursor = receipt
         .get("cursor")
@@ -1237,6 +1667,83 @@ fn merge_page(state: &mut Shared, receipt: &Value) -> Result<()> {
         .get("revision")
         .and_then(Value::as_u64)
         .context("run page has no revision")?;
+    let start = receipt
+        .get("start")
+        .and_then(Value::as_u64)
+        .context("run page has no start")?;
+    let total = receipt
+        .get("total")
+        .and_then(Value::as_u64)
+        .context("run page has no total")?;
+    let items = receipt
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .context("run page items are not an array")?;
+    anyhow::ensure!(
+        start.saturating_add(items.len() as u64) <= total,
+        "run page items are outside its total"
+    );
+    let selector = receipt_selector(receipt, page_kind)?;
+    if let Some(meta) = meta {
+        anyhow::ensure!(
+            meta.run_id == run_id && meta.kind == page_kind && meta.cursor == cursor,
+            "run page response does not match its request"
+        );
+        let expected = meta
+            .segment_key
+            .as_ref()
+            .map(|segment| (segment.clone(), meta.attempt_id.clone()));
+        anyhow::ensure!(
+            selector == expected,
+            "run page selector echo does not match its request"
+        );
+        if meta.segment_key.is_some() {
+            let selector = selector.context("child run page has no selector")?;
+            let key = (
+                run_id.to_string(),
+                selector.0.clone(),
+                selector.1.clone(),
+                page_kind,
+            );
+            if state.child_page_requests.get(&key) != Some(&cursor) {
+                return Ok(());
+            }
+            let Some((_, view_revision, generation, view)) = state.raw_views.get_mut(run_id) else {
+                return Ok(());
+            };
+            if *view_revision != revision {
+                return Ok(());
+            }
+            merge_child_page_in_view(
+                view,
+                &selector,
+                kind,
+                start,
+                total,
+                items,
+                receipt.get("replayCheckpoint"),
+            )?;
+            *generation = generation.wrapping_add(1);
+            return Ok(());
+        }
+        if state.page_requests.get(&(run_id.to_string(), page_kind)) != Some(&cursor) {
+            return Ok(());
+        }
+        let Some((_, view_revision, generation, view)) = state.raw_views.get_mut(run_id) else {
+            return Ok(());
+        };
+        if *view_revision != revision {
+            return Ok(());
+        }
+        apply_origin_page(view, kind, start, total, items, receipt)?;
+        *generation = generation.wrapping_add(1);
+        return Ok(());
+    }
+    anyhow::ensure!(
+        selector.is_none(),
+        "run page selector echo has no matching request"
+    );
     if state.page_requests.get(&(run_id.to_string(), page_kind)) != Some(&cursor) {
         return Ok(());
     }
@@ -1246,7 +1753,42 @@ fn merge_page(state: &mut Shared, receipt: &Value) -> Result<()> {
     if *view_revision != revision {
         return Ok(());
     }
+    apply_origin_page(view, kind, start, total, items, receipt)?;
+    *generation = generation.wrapping_add(1);
+    Ok(())
+}
 
+fn receipt_selector(receipt: &Value, kind: PageKind) -> Result<Option<(String, Option<String>)>> {
+    let segment = match receipt.get("segmentKey") {
+        None => None,
+        Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+        Some(_) => anyhow::bail!("run page segmentKey is invalid"),
+    };
+    let attempt = match receipt.get("attemptId") {
+        None => None,
+        Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+        Some(_) => anyhow::bail!("run page attemptId is invalid"),
+    };
+    if attempt.is_some() && segment.is_none() {
+        anyhow::bail!("run page attemptId requires segmentKey");
+    }
+    if (segment.is_some() || attempt.is_some())
+        && kind != PageKind::SessionEntries
+        && kind != PageKind::SessionEvents
+    {
+        anyhow::bail!("run page selector is only valid for session pages");
+    }
+    Ok(segment.map(|segment| (segment, attempt)))
+}
+
+fn apply_origin_page(
+    view: &mut Value,
+    kind: &str,
+    start: u64,
+    total: u64,
+    items: Vec<Value>,
+    receipt: &Value,
+) -> Result<()> {
     match kind {
         "steps" => {
             view["graphSteps"] = receipt
@@ -1315,8 +1857,117 @@ fn merge_page(state: &mut Shared, receipt: &Value) -> Result<()> {
         }
         _ => anyhow::bail!("unsupported run page kind {kind}"),
     }
-    *generation = generation.wrapping_add(1);
     Ok(())
+}
+
+fn merge_child_page_in_view(
+    view: &mut Value,
+    selector: &(String, Option<String>),
+    kind: &str,
+    start: u64,
+    total: u64,
+    items: Vec<Value>,
+    replay_checkpoint: Option<&Value>,
+) -> Result<()> {
+    let root = view
+        .as_object_mut()
+        .context("run view is not an object for child pages")?;
+    if !root.get("childPages").is_some_and(Value::is_array) {
+        root.insert("childPages".to_string(), json!([]));
+    }
+    let pages = root
+        .get_mut("childPages")
+        .and_then(Value::as_array_mut)
+        .context("run view child page cache is invalid")?;
+    let index = pages.iter().position(|entry| {
+        let Some(object) = entry.as_object() else {
+            return false;
+        };
+        object.get("segmentKey").and_then(Value::as_str) == Some(selector.0.as_str())
+            && match (&selector.1, object.get("attemptId")) {
+                (None, None | Some(Value::Null)) => true,
+                (Some(expected), Some(Value::String(actual))) => expected == actual,
+                _ => false,
+            }
+    });
+    let entry_index = match index {
+        Some(index) => index,
+        None => {
+            pages.push(json!({
+                "segmentKey":selector.0,
+                "attemptId":selector.1
+            }));
+            pages.len() - 1
+        }
+    };
+    let entry = pages
+        .get_mut(entry_index)
+        .and_then(Value::as_object_mut)
+        .context("run view child page cache entry is invalid")?;
+    entry.insert("unavailable".to_string(), Value::Null);
+    if kind == "session_entries" {
+        entry.insert(
+            "entries".to_string(),
+            json!({"start":start,"total":total,"items":items}),
+        );
+    } else if kind == "session_events" {
+        entry.insert(
+            "events".to_string(),
+            json!({"start":start,"total":total,"items":items}),
+        );
+        entry.insert(
+            "replayCheckpoint".to_string(),
+            replay_checkpoint.cloned().unwrap_or(Value::Null),
+        );
+    } else {
+        anyhow::bail!("unsupported child run page kind {kind}");
+    }
+    Ok(())
+}
+
+fn mark_child_page_unavailable(state: &mut Shared, meta: &PageRequestMeta, message: String) {
+    let Some(segment_key) = meta.segment_key.as_ref() else {
+        return;
+    };
+    let Some((_, _, generation, view)) = state.raw_views.get_mut(&meta.run_id) else {
+        return;
+    };
+    let Some(root) = view.as_object_mut() else {
+        return;
+    };
+    if !root.get("childPages").is_some_and(Value::is_array) {
+        root.insert("childPages".to_string(), json!([]));
+    }
+    let Some(pages) = root.get_mut("childPages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let index = pages.iter().position(|entry| {
+        let Some(object) = entry.as_object() else {
+            return false;
+        };
+        object.get("segmentKey").and_then(Value::as_str) == Some(segment_key.as_str())
+            && match (&meta.attempt_id, object.get("attemptId")) {
+                (None, None | Some(Value::Null)) => true,
+                (Some(expected), Some(Value::String(actual))) => expected == actual,
+                _ => false,
+            }
+    });
+    let entry_index = match index {
+        Some(index) => index,
+        None => {
+            pages.push(json!({
+                "segmentKey":segment_key,
+                "attemptId":meta.attempt_id
+            }));
+            pages.len() - 1
+        }
+    };
+    let Some(entry) = pages.get_mut(entry_index).and_then(Value::as_object_mut) else {
+        return;
+    };
+    let bounded: String = message.chars().take(300).collect();
+    entry.insert("unavailable".to_string(), json!(bounded));
+    *generation = generation.wrapping_add(1);
 }
 
 fn bump_view_generation(state: &mut Shared, run_id: &str) {
@@ -2393,5 +3044,228 @@ mod tests {
             assert!(!requested);
             assert!(state.error.is_none());
         }
+    }
+
+    #[test]
+    fn decodes_child_segment_summaries_and_degrades_bad_capture_metadata() {
+        let mut raw = agent_snapshot();
+        raw["session"]["segments"] = json!([
+            {
+                "kind":"child",
+                "captureKey":"child-session:build",
+                "attemptId":null,
+                "nodeId":"build",
+                "sessionId":"child-session-id",
+                "sessionKey":"build",
+                "sessionFile":"/tmp/child.jsonl",
+                "sessionResumeCommand":"pi --session /tmp/child.jsonl",
+                "session":{"schema":"pi-workflows.session-capture.v1","eventSchema":"pi-workflows.session-event.v1","status":"failed","eventCount":4,"entryCount":2,"lastEventSeq":4,"failure":"corrupt"},
+                "integrity":"not-an-object",
+                "attempts":[
+                    {
+                        "attemptId":"attempt-a",
+                        "nodeId":"build",
+                        "firstEntryId":"a-prompt",
+                        "lastEntryId":"a-response",
+                        "promptEntryId":"a-prompt",
+                        "responseEntryId":"a-response"
+                    },
+                    {
+                        "attemptId":"attempt-b",
+                        "nodeId":"build",
+                        "firstEntryId":null,
+                        "lastEntryId":null,
+                        "promptEntryId":null,
+                        "responseEntryId":null
+                    }
+                ]
+            },
+            {
+                "kind":"child",
+                "captureKey":"child:attempt-missing",
+                "attemptId":"attempt-missing",
+                "nodeId":"review",
+                "sessionId":"other-session",
+                "session":null
+            }
+        ]);
+        let view = ready(decode_view(4, 1, &raw, &ViewContent::default()));
+        assert_eq!(view.session_segments.len(), 2);
+        let first = &view.session_segments[0];
+        assert_eq!(first.capture_status, "failed");
+        assert_eq!(first.capture_failure_code, None);
+        assert_eq!(first.integrity_status, "invalid");
+        assert!(!first.integrity_diagnostics.is_empty());
+        assert_eq!(first.attempts.len(), 2);
+        assert_eq!(
+            first.attempts[0].first_entry_id.as_deref(),
+            Some("a-prompt")
+        );
+        assert_eq!(first.attempts[1].first_entry_id, None);
+        assert_eq!(first.session_file_label(), "/tmp/child.jsonl");
+        assert_eq!(first.resume_label(), "pi --session /tmp/child.jsonl");
+        assert_eq!(view.session_segments[1].capture_status, "unavailable");
+        assert_eq!(view.session_segments[1].session_file_label(), "unavailable");
+
+        raw["session"]["segments"] = json!({"not":"an-array"});
+        assert!(matches!(
+            decode_view(4, 1, &raw, &ViewContent::default()),
+            DecodeOutcome::Invalid(error) if error == "session segments are invalid"
+        ));
+        raw["session"]["segments"] = json!([{"kind":"child","captureKey":null,"sessionId":"bad"}]);
+        assert!(matches!(
+            decode_view(4, 1, &raw, &ViewContent::default()),
+            DecodeOutcome::Invalid(error) if error == "session segments are invalid"
+        ));
+    }
+
+    #[test]
+    fn child_page_receipts_merge_only_into_their_selector_cache_with_exact_echo() {
+        let mut state = Shared::default();
+        state.raw_views.insert(
+            "run-1".to_string(),
+            (
+                3,
+                3,
+                1,
+                json!({
+                    "state":{"steps":[]},
+                    "session":{
+                        "entryPage":{"start":0,"total":1,"items":[{"seq":1,"origin":true}]},
+                        "eventPage":{"start":0,"total":1,"items":[{"seq":1,"origin":true}]},
+                        "replayCheckpoint":{"throughSeq":0}
+                    }
+                }),
+            ),
+        );
+        state.child_page_requests.insert(
+            (
+                "run-1".to_string(),
+                "child-session:build".to_string(),
+                Some("attempt-a".to_string()),
+                PageKind::SessionEvents,
+            ),
+            0,
+        );
+        let meta = PageRequestMeta {
+            run_id: "run-1".to_string(),
+            kind: PageKind::SessionEvents,
+            cursor: 0,
+            segment_key: Some("child-session:build".to_string()),
+            attempt_id: Some("attempt-a".to_string()),
+        };
+        let receipt = |segment: &str, attempt: Option<&str>, checkpoint: u64| {
+            let mut value = json!({
+                "schema":"pi-workflows.run-page.v1",
+                "runId":"run-1",
+                "revision":3,
+                "kind":"session_events",
+                "cursor":0,
+                "segmentKey":segment,
+                "start":0,
+                "total":1,
+                "items":[{"seq":7,"owner":{"kind":"step","nodeId":"build","attemptId":"attempt-a"}}],
+                "replayCheckpoint":{"throughSeq":checkpoint}
+            });
+            if let Some(attempt) = attempt {
+                value["attemptId"] = json!(attempt);
+            }
+            value
+        };
+        merge_page_with_request(
+            &mut state,
+            &receipt("child-session:build", Some("attempt-a"), 6),
+            Some(&meta),
+        )
+        .unwrap();
+        let view = &state.raw_views["run-1"].3;
+        assert_eq!(view["session"]["eventPage"]["items"][0]["origin"], true);
+        assert_eq!(view["session"]["replayCheckpoint"]["throughSeq"], 0);
+        assert_eq!(view["childPages"][0]["events"]["items"][0]["seq"], 7);
+        assert_eq!(view["childPages"][0]["replayCheckpoint"]["throughSeq"], 6);
+
+        let mut missing_echo = receipt("child-session:build", Some("attempt-a"), 6);
+        missing_echo.as_object_mut().unwrap().remove("segmentKey");
+        missing_echo.as_object_mut().unwrap().remove("attemptId");
+        let error = merge_page_with_request(&mut state, &missing_echo, Some(&meta)).unwrap_err();
+        assert!(error.to_string().contains("selector echo"));
+        let error = merge_page_with_request(
+            &mut state,
+            &receipt("child-session:build", Some("attempt-b"), 6),
+            Some(&meta),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("selector echo"));
+        let mut origin_state = Shared::default();
+        origin_state.raw_views.insert(
+            "run-1".to_string(),
+            (
+                3,
+                3,
+                1,
+                json!({"state":{"steps":[]},"session":{"entryPage":{"items":[]}}}),
+            ),
+        );
+        origin_state
+            .page_requests
+            .insert(("run-1".to_string(), PageKind::SessionEntries), 0);
+        let origin_meta = PageRequestMeta {
+            run_id: "run-1".to_string(),
+            kind: PageKind::SessionEntries,
+            cursor: 0,
+            segment_key: None,
+            attempt_id: None,
+        };
+        let mut stray = receipt("child-session:build", None, 0);
+        stray["kind"] = json!("session_entries");
+        stray.as_object_mut().unwrap().remove("replayCheckpoint");
+        let error =
+            merge_page_with_request(&mut origin_state, &stray, Some(&origin_meta)).unwrap_err();
+        assert!(error.to_string().contains("selector echo"));
+    }
+
+    #[test]
+    fn child_page_requests_carry_the_selector_and_register_the_request_meta() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        {
+            let mut state = shared.lock().unwrap();
+            state
+                .raw_views
+                .insert("run-1".to_string(), (7, 7, 1, json!({})));
+            state.child_page_requests.insert(
+                (
+                    "run-1".to_string(),
+                    "child-session:build".to_string(),
+                    Some("attempt-b".to_string()),
+                    PageKind::SessionEvents,
+                ),
+                12,
+            );
+        }
+        let mut sent = HashSet::new();
+        let mut counter = 0;
+        let requests = reconcile_requests(&shared, &mut sent, &mut counter);
+        let page = requests
+            .iter()
+            .find(|request| request.operation == "view.page")
+            .unwrap();
+        assert_eq!(
+            page.payload,
+            json!({
+                "kind":"session_events",
+                "cursor":12,
+                "segmentKey":"child-session:build",
+                "attemptId":"attempt-b"
+            })
+        );
+        let meta = shared
+            .lock()
+            .unwrap()
+            .page_request_ids
+            .get(&page.request_id)
+            .cloned()
+            .unwrap();
+        assert_eq!(meta.segment_key.as_deref(), Some("child-session:build"));
+        assert_eq!(meta.attempt_id.as_deref(), Some("attempt-b"));
     }
 }

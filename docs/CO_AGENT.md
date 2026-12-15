@@ -885,8 +885,10 @@ per-attempt identity above unchanged.
   capture failure remains segment state only.
 - `pi-workflows co-agent list` shows the session key, session file, and the
   exact resume command `pi --session <file>`; the run's `sessionSegments`
-  summaries carry the same fields. Projecting child sessions in `piw` and
-  resuming a reviewed child session remain later work.
+  summaries carry the same fields. The child conversation projection contract
+  in `piw` lives in
+  [TUI_VIEWER.md](TUI_VIEWER.md#child-conversations); resuming a reviewed child
+  session remains later work.
 
 ### Child conversation capture (HCO-100)
 
@@ -920,8 +922,9 @@ Capture failure is recorded only on the segment and never fails the run. The
 full spool/import contract lives in
 [SESSION_EVENT_JOURNAL.md](SESSION_EVENT_JOURNAL.md#child-conversation-capture).
 
-Projecting child sessions in `piw` and resuming a reviewed child session remain
-later work.
+The child conversation projection contract in `piw` lives in
+[TUI_VIEWER.md](TUI_VIEWER.md#child-conversations); resuming a reviewed child
+session remains later work.
 
 ## Recovery, adoption, and ambiguity
 

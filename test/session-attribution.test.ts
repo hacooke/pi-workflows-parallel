@@ -321,6 +321,16 @@ describe("session attribution", () => {
         lastEventSeq: 0,
       },
       integrity: { status: "complete", diagnostics: [] },
+      attempts: [
+        {
+          attemptId: "child-attempt",
+          nodeId: "plan",
+          firstEntryId: null,
+          lastEntryId: null,
+          promptEntryId: null,
+          responseEntryId: null,
+        },
+      ],
     });
     expect(
       store.readRun(withChild)?.sessionSegments.find((segment) => segment.kind === "child")

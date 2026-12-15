@@ -1263,6 +1263,20 @@ export type SessionCaptureIntegrity = {
   diagnostics: string[];
 };
 
+/**
+ * One co-agent node attempt's entry links inside a child conversation segment.
+ * A shared persistent child-session segment carries one link range per attempt;
+ * absent roles are null so a zero-link attempt stays selectable.
+ */
+export type SessionSegmentAttemptLink = {
+  attemptId: string;
+  nodeId: string;
+  firstEntryId: string | null;
+  lastEntryId: string | null;
+  promptEntryId: string | null;
+  responseEntryId: string | null;
+};
+
 /** Compact status of one conversation segment without loading its entries. */
 export type SessionSegmentSummary = {
   kind: SessionSegmentKind;
@@ -1278,6 +1292,8 @@ export type SessionSegmentSummary = {
   sessionResumeCommand: string | null;
   session: WorkflowSessionCapture;
   integrity: SessionCaptureIntegrity;
+  /** Child attempt link ranges and selectable attempts; empty for non-child segments. */
+  attempts: SessionSegmentAttemptLink[];
 };
 
 export type WorkflowTraceEventDraft = Omit<WorkflowTraceEvent, "seq" | "at" | "runId">;
