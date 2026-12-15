@@ -129,11 +129,11 @@ describe("WorkflowRunStore branch behavior", () => {
     await store.writeSessionBinding(
       "run-3",
       { ...binding, piSessionId: "session-b", boundAt: new Date().toISOString() },
-      "capture-b",
+      "origin:capture-b",
     );
     expect(await store.hasSessionBinding("run-3")).toBe(true);
-    expect(await store.listSessionSegments("run-3")).toEqual(["capture-b"]);
-    expect(store.readRun("run-3")?.sessionSegments).toHaveLength(1);
+    expect(await store.listSessionSegments("run-3")).toEqual(["origin:capture-b"]);
+    expect(store.readRun("run-3")?.sessionSegments).toHaveLength(2);
     const observer = new StateDatabase({ filePath: databasePath });
     const revisionRow = observer.connection
       .prepare("SELECT presentation_revision AS revision FROM viewer_runs WHERE run_id = ?")
@@ -156,11 +156,32 @@ describe("WorkflowRunStore branch behavior", () => {
       expect(graph?.patch).not.toContainEqual(
         expect.objectContaining({ op: "add", path: "/session" }),
       );
+      expect(graph?.patch).not.toContainEqual(expect.objectContaining({ path: "/segments" }));
+      const segments = deltas.deltas.find(
+        (delta) => delta.targetType === "conversation" && delta.targetKey === "segments",
+      );
+      expect(segments?.patch).toContainEqual(
+        expect.objectContaining({
+          op: "replace",
+          path: "/segments",
+          value: expect.arrayContaining([
+            expect.objectContaining({ kind: "origin", captureKey: null }),
+            expect.objectContaining({ kind: "origin", captureKey: "origin:capture-b" }),
+          ]),
+        }),
+      );
     }
     observer.close();
 
-    await store.appendSessionEntry("run-3", { id: "entry-a", type: "message" });
-    await store.appendSessionEntry("run-3", { id: "entry-b", type: "message" }, "capture-b");
+    await store.appendSessionEntry("run-3", {
+      entry: { id: "entry-a", type: "message" },
+      owner: { kind: "operator" },
+    });
+    await store.appendSessionEntry(
+      "run-3",
+      { entry: { id: "entry-b", type: "message" }, owner: { kind: "operator" } },
+      "origin:capture-b",
+    );
     await store.writeSessionCapture(
       "run-3",
       {
@@ -171,7 +192,7 @@ describe("WorkflowRunStore branch behavior", () => {
         entryCount: 1,
         lastEventSeq: 0,
       },
-      "capture-b",
+      "origin:capture-b",
     );
     const captureObserver = new StateDatabase({ filePath: databasePath });
     const captureRevision = captureObserver.connection
@@ -191,11 +212,27 @@ describe("WorkflowRunStore branch behavior", () => {
       const captureTarget = captureDeltas.deltas.find(
         (delta) => delta.targetType === "conversation" && delta.targetKey === "capture",
       );
-      expect(captureTarget?.patch).toContainEqual(
+      // A non-primary segment never changes the origin execution capture.
+      expect(captureTarget).toBeUndefined();
+      const segmentsTarget = captureDeltas.deltas.find(
+        (delta) => delta.targetType === "conversation" && delta.targetKey === "segments",
+      );
+      expect(segmentsTarget?.patch).toContainEqual(
         expect.objectContaining({
-          op: "add",
-          path: "/capture",
-          value: expect.objectContaining({ entryCount: 2 }),
+          op: "replace",
+          path: "/segments",
+          value: expect.arrayContaining([
+            expect.objectContaining({
+              kind: "origin",
+              captureKey: null,
+              session: expect.objectContaining({ entryCount: 1 }),
+            }),
+            expect.objectContaining({
+              kind: "origin",
+              captureKey: "origin:capture-b",
+              session: expect.objectContaining({ entryCount: 1, status: "complete" }),
+            }),
+          ]),
         }),
       );
     }
@@ -219,8 +256,7 @@ describe("WorkflowRunStore branch behavior", () => {
       Array.from({ length: 300 }, (_, index) => ({
         seq: index + 1,
         at: new Date(index + 1).toISOString(),
-        nodeId: "work",
-        attemptId: "attempt",
+        owner: { kind: "step", nodeId: "work", attemptId: "attempt" },
         turnId: `turn-${index + 1}`,
         type: "turn_started" as const,
         payload: {},
@@ -281,8 +317,7 @@ describe("WorkflowRunStore branch behavior", () => {
         {
           seq: 2,
           at: new Date().toISOString(),
-          nodeId: "work",
-          attemptId: "attempt",
+          owner: { kind: "step", nodeId: "work", attemptId: "attempt" },
           type: "future_event" as never,
           payload: {},
         },
@@ -293,8 +328,7 @@ describe("WorkflowRunStore branch behavior", () => {
         {
           seq: 1,
           at: new Date().toISOString(),
-          nodeId: "work",
-          attemptId: "attempt",
+          owner: { kind: "step", nodeId: "work", attemptId: "attempt" },
           type: "future_event" as never,
           payload: { text: "x".repeat(SESSION_EVENT_MAX_BYTES) },
         },
@@ -343,9 +377,12 @@ describe("WorkflowRunStore branch behavior", () => {
     });
     for (let index = 0; index < 17; index += 1) {
       await store.appendSessionEntry("run-large-resume", {
-        id: `entry-${index}`,
-        type: "message",
-        content: "x".repeat(128 * 1024),
+        entry: {
+          id: `entry-${index}`,
+          type: "message",
+          content: "x".repeat(128 * 1024),
+        },
+        owner: { kind: "operator" },
       });
     }
 

@@ -8,9 +8,11 @@ All records live in the canonical [SQLite state](SQLITE_STATE.md) database.
 
 ### `session_segments`
 
-A segment is one capture owner tenure for one run. It stores:
+A segment is one capture owner tenure or child worker conversation for one run.
+It stores:
 
-- the run and optional node attempt
+- the run, segment kind (`origin`, `child`, or `postWorkflow`), and capture key
+- the child node ID and node attempt ID for `child` segments
 - the Pi session ID
 - the content-addressed binding record
 - recording, complete, or failed status
@@ -18,22 +20,56 @@ A segment is one capture owner tenure for one run. It stores:
 - failure details when capture fails
 - start and finish times
 
-A later owner writes another segment. It does not rewrite the earlier segment.
+A segment key travels in the existing opaque `session.record` `attemptId` field:
+absent means the primary origin execution segment, `origin:<captureKey>` is a
+later origin owner tenure, `child:<nodeAttemptId>` is a child worker segment, and
+`postWorkflow` is the post-workflow supervisor segment. A later separate
+post-workflow/post-turn tenure uses `postWorkflow:<captureKey>`. Any other key is
+rejected with an error that names the grammar. The primary origin segment has a
+null capture key and a partial unique index permits only one per run; every
+other segment has a unique non-null key per run.
+
+A `child` segment names the node attempt it belongs to. Its node ID comes from
+`node_attempts` and its Pi session ID comes from the recorded
+`co_agent_attempts.session_id`, so a child conversation cannot exist without a
+recorded child session identity. The segment may be created by its binding,
+first entry, first event, or capture write. A child segment with zero entries is
+a present row with `entry_count = 0`; a run with no child segment has no row, so
+the two are distinguishable from the database alone.
+
+A `postWorkflow` segment requires a terminal run and records the post-workflow
+model turn, supervisor cleanup, and operator follow-up separately from the
+origin execution conversation. Its capture status becomes terminal (complete or
+failed) like every other segment. A later owner writes another segment; it does
+not rewrite an earlier segment.
 
 ### `session_entries`
 
-Each row stores one settled Pi session entry with a contiguous sequence, Pi entry ID, recorded time, and blob hash for the verbatim entry JSON.
+Each row stores one settled Pi session entry with a contiguous sequence, Pi entry
+ID, recorded time, blob hash for the verbatim entry JSON, and an owner:
+
+- `owner_kind`: `step`, `postWorkflow`, or `operator`
+- `owner_node_id` and `owner_attempt_id`: present together only for `step`
+
+The CHECK constraint requires both node and attempt for a `step` row and forbids
+both for `postWorkflow` or `operator`. An entry no step owns is therefore never
+stored as a step. `attempt_entries` links only `step`-owned entries whose
+`owner_attempt_id` is that exact attempt.
 
 ### `session_events`
 
-Each row stores one normalized temporal event with a contiguous sequence and these references when applicable:
+Each row stores one normalized temporal event with a contiguous sequence and
+these references when applicable:
 
-- node and attempt ID
+- owner kind (`step`, `postWorkflow`, or `operator`) with node and attempt IDs
+  only for a `step` owner
 - turn ID
 - message ID
 - tool-call ID
 - event payload blob
 - receipt time
+
+The event owner uses the same all-or-nothing CHECK rule as entries.
 
 ## Event types
 
@@ -53,10 +89,25 @@ Unknown future event types remain visible to generic readers.
 
 The recorder stores lifecycle boundaries and settled content. It does not store token deltas or incremental tool progress. It queues these bounded records in memory. One transaction writes each complete batch and updates the segment count. The session-event rows are the audit journal; the store does not add one generic event for each flush.
 
+The recorder resolves each entry's owner from its workflow message ID or the owner
+boundary that precedes it on the branch. The initial owner is `operator` for an
+origin segment and `postWorkflow` for a post-workflow segment; settling a turn
+moves the current owner to `operator`. An entry with no matching boundary keeps
+the segment's initial owner — `operator` for the origin segment, `postWorkflow`
+for the post-workflow segment — and is never a step. Events use the owner that
+was current when the turn started.
+
+A recorder captures entries only inside its own workflow-message ranges on the
+branch. In a session shared by several runs, another run's workflow message
+starts a foreign range that the recorder skips and advances past without writing
+into its own segment. A post-workflow recorder also skips entries appended after
+it binds but before its terminal or follow-up workflow message is delivered, so
+unrelated entries never enter the post-workflow segment as supervisor work.
+
 The writer checks:
 
 - positive contiguous event sequence numbers
-- required event envelope fields
+- required event envelope fields and a valid owner
 - the 1 MiB per-event limit
 - current segment state
 - current owner authority when ownership is required
@@ -65,25 +116,46 @@ A failed batch writes a failed capture status. Failed and complete capture state
 
 Workflow execution does not fail because temporal capture failed. The run and the capture report their states separately.
 
+Only the primary origin segment writes the execution conversation view: its
+entry tail, capture patches, replay checkpoints, and run-wide timeline deltas.
+Those tail deltas, checkpoint positions, and counts use the origin segment's own
+entry and event sequence numbers, not the run-wide unique `run_seq` allocated in
+the database. Child and post-workflow writes update only the per-segment status
+list, so their entries and events are retained and attributed without extending
+the run's execution conversation. Post-workflow and child events are excluded
+from the run-wide replay timeline.
+
 ## Settled entries
 
 A `message_finished` event can refer to the Pi entry ID that settled the message. Replay uses settled assistant content and switches to the verbatim entry when that link is available.
 
-Agent workflow steps also store their first and last Pi entry IDs. This makes the conversation slice for each step explicit without changing Pi session data.
+Agent workflow steps also store their first and last Pi entry IDs. This makes the conversation slice for each step explicit without changing Pi session data. The link is made only for `step`-owned entries whose owner attempt matches the step attempt.
 
 ## Read and replay rules
 
-Readers order events by `event_seq`, not by wall-clock time. The `recorded_at` value controls playback timing only.
+A run's conversation is readable per segment. `readRun` exposes every segment
+with its kind, capture key, child node and attempt IDs, Pi session ID, entries,
+events, capture counts, and integrity. `readRunView` and the live run view expose
+only the primary origin segment as `session.entries`, `session.events`, and
+`session.capture` (the execution conversation view) and carry a `session.segments`
+summary list with each segment's kind, keys, session ID, capture status and
+counts, and integrity. The post-workflow and child segments remain present and
+readable in that list and in `readRun`; they are excluded from the execution
+view by attribution, not deleted.
+
+Readers order events within a segment by `event_seq`, not by wall-clock time. The `recorded_at` value controls playback timing only.
 
 A capture is invalid when:
 
 - sequences have a gap
 - required references are missing
 - row counts differ from the segment counters
-- a terminal run still reports recording
+- a terminal run still reports a recording origin segment
 - a settled event refers to an entry that does not exist
 
-The TypeScript and Rust viewers read the same committed rows. They do not repair capture state.
+The TypeScript viewers read the same committed rows. They do not repair capture
+state. The Rust TUI viewer still expects the removed `nodeId`/`attemptId`
+session-event fields and needs a follow-up change to read owner-tagged events.
 
 ## Privacy
 

@@ -81,6 +81,23 @@ let sessionWindowRunId: string | null = null;
 // Shortcut configuration problems wait for the first session so the user sees them once.
 let pendingShortcutNotices: string[] = [];
 
+/**
+ * Which conversation segment a delivered workflow message belongs to. A terminal
+ * handoff opens the post-workflow segment; a later follow-up on a run whose
+ * terminal was delivered stays there, because the execution conversation ended
+ * when the run went terminal. Everything else is the origin execution segment.
+ */
+export function workflowRecorderKind(
+  message: { kind: WorkflowSessionMessage["kind"]; runId: string },
+  terminalDeliveredRuns: ReadonlySet<string>,
+): "origin" | "postWorkflow" {
+  if (message.kind === "terminal") return "postWorkflow";
+  if (message.kind === "followUp" && terminalDeliveredRuns.has(message.runId)) {
+    return "postWorkflow";
+  }
+  return "origin";
+}
+
 export type ParsedWorkflowArgs =
   | { kind: "list"; offset?: number }
   | { kind: "cancel"; runId?: string }
@@ -223,27 +240,85 @@ export default function piWorkflows(pi: ExtensionAPI): void {
   pendingShortcutNotices = [...shortcutConfiguration.notices];
   const sessionView = new SessionWorkflowView(scrollShortcutHint(shortcutConfiguration.shortcuts));
   const sessionRecorders = new Map<string, SessionRecorder>();
+  const terminalDeliveredRuns = new Set<string>();
+  const terminalPreparedMessages = new Set<string>();
+  const terminalPreparing = new Map<string, Promise<void>>();
   let agentRunning = false;
   let lastStopReason: ReturnType<typeof workflowTurnStopReason> = "completed";
   let activeRecorder: SessionRecorder | null = null;
   let activeRecorderMessageId: string | null = null;
 
+  const recorderKey = (runId: string, kind: "origin" | "postWorkflow"): string =>
+    `${runId}\0${kind}`;
+
+  const recorderKindForMessage = (message: WorkflowSessionMessage): "origin" | "postWorkflow" =>
+    workflowRecorderKind(message, terminalDeliveredRuns);
+
   const ensureRecorder = async (
     message: WorkflowSessionMessage,
     ctx: ExtensionContext,
   ): Promise<SessionRecorder> => {
-    let recorder = sessionRecorders.get(message.runId);
+    const kind = recorderKindForMessage(message);
+    const key = recorderKey(message.runId, kind);
+    let recorder = sessionRecorders.get(key);
     if (recorder === undefined) {
+      const segment =
+        kind === "postWorkflow"
+          ? message.kind === "terminal"
+            ? ({ kind: "postWorkflow" } as const)
+            : ({ kind: "postWorkflow", captureKey: randomUUID() } as const)
+          : ({ kind: "origin" } as const);
       recorder = new SessionRecorder(
         new RemoteSessionRecordingStore(client, () => sessionCommandPayload(ctx)),
         message.runId,
+        segment,
       );
-      sessionRecorders.set(message.runId, recorder);
+      sessionRecorders.set(key, recorder);
       await recorder.bind(ctx).catch((error) => {
         ctx.ui.notify(`Workflow conversation recording failed: ${errorMessage(error)}`, "warning");
       });
     }
     return recorder;
+  };
+
+  const finalizeRecorder = async (
+    runId: string,
+    kind: "origin" | "postWorkflow",
+    ctx: ExtensionContext,
+  ): Promise<void> => {
+    const key = recorderKey(runId, kind);
+    const recorder = sessionRecorders.get(key);
+    if (recorder === undefined) return;
+    await recorder.record(ctx).catch((error) => {
+      ctx.ui.notify(`Workflow conversation recording failed: ${errorMessage(error)}`, "warning");
+    });
+    await recorder.finish();
+    sessionRecorders.delete(key);
+    if (activeRecorder === recorder) activeRecorder = null;
+  };
+
+  const prepareTerminalRecording = async (
+    message: WorkflowSessionMessage,
+    ctx: ExtensionContext,
+  ): Promise<void> => {
+    if (terminalPreparedMessages.has(message.workflowMessageId)) return;
+    const pending = terminalPreparing.get(message.workflowMessageId);
+    if (pending !== undefined) return await pending;
+    const task = (async () => {
+      // The origin execution conversation ends before Pi appends the terminal
+      // message entry, so that entry lands in the post-workflow segment.
+      await finalizeRecorder(message.runId, "origin", ctx);
+      const recorder = await ensureRecorder(message, ctx);
+      recorder.setOwner({ kind: "postWorkflow" }, ctx, message.workflowMessageId);
+      terminalDeliveredRuns.add(message.runId);
+      terminalPreparedMessages.add(message.workflowMessageId);
+    })();
+    terminalPreparing.set(message.workflowMessageId, task);
+    try {
+      await task;
+    } finally {
+      terminalPreparing.delete(message.workflowMessageId);
+    }
   };
 
   const activateRecorder = async (ctx: ExtensionContext): Promise<void> => {
@@ -265,11 +340,13 @@ export default function piWorkflows(pi: ExtensionAPI): void {
       return;
     }
     if (message.kind === "terminal") {
-      recorder.beginTerminal(message.workflowMessageId);
-    } else if (contract === undefined) {
-      recorder.beginFollowUp(message.workflowMessageId);
+      recorder.beginPostWorkflow(ctx, message.workflowMessageId);
+    } else if (message.kind === "followUp") {
+      recorder.beginOperatorTurn(ctx, message.workflowMessageId);
+    } else if (contract !== undefined) {
+      recorder.beginAttempt(contract, ctx, message.workflowMessageId);
     } else {
-      recorder.beginAttempt(contract);
+      recorder.beginOperatorTurn(ctx, message.workflowMessageId);
     }
     activeRecorder = recorder;
     activeRecorderMessageId = message.workflowMessageId;
@@ -285,18 +362,21 @@ export default function piWorkflows(pi: ExtensionAPI): void {
     await prior;
     try {
       const finishRecording = async (message: WorkflowSessionMessage): Promise<void> => {
-        const recorder = sessionRecorders.get(message.runId);
-        if (recorder === undefined) return;
-        await recorder.record(ctx).catch((error) => {
-          ctx.ui.notify(
-            `Workflow conversation recording failed: ${errorMessage(error)}`,
-            "warning",
-          );
-        });
-        await recorder.finish();
-        sessionRecorders.delete(message.runId);
-        if (activeRecorder === recorder) activeRecorder = null;
+        await finalizeRecorder(message.runId, recorderKindForMessage(message), ctx);
       };
+      const snapshotMessage = sessionSnapshots.get(
+        ctx.sessionManager.getSessionId(),
+      )?.workflowMessage;
+      const activeMessage = workflowMessages.activeTurnMessage();
+      const terminalMessage =
+        activeMessage?.kind === "terminal"
+          ? activeMessage
+          : snapshotMessage?.kind === "terminal"
+            ? snapshotMessage
+            : undefined;
+      if (terminalMessage !== undefined) {
+        await prepareTerminalRecording(terminalMessage, ctx);
+      }
       await workflowMessages.synchronize(pi, client, ctx, {
         beforeTurnEnd: async (message, end) => {
           if (end.stopReason === "completed") {
@@ -785,12 +865,12 @@ export default function piWorkflows(pi: ExtensionAPI): void {
               sessionView.update(session, ctx);
               const ownedMessage = session.workflowMessage;
               const prepare =
-                ownedMessage !== null &&
-                (ownedMessage.kind === "step" ||
-                  ownedMessage.kind === "terminal" ||
-                  ownedMessage.kind === "followUp")
-                  ? ensureRecorder(ownedMessage, ctx)
-                  : Promise.resolve();
+                ownedMessage !== null && ownedMessage.kind === "terminal"
+                  ? prepareTerminalRecording(ownedMessage, ctx)
+                  : ownedMessage !== null &&
+                      (ownedMessage.kind === "step" || ownedMessage.kind === "followUp")
+                    ? ensureRecorder(ownedMessage, ctx)
+                    : Promise.resolve();
               void prepare.then(async () => await presentInOrder(ctx)).catch(() => undefined);
             },
             {
@@ -856,8 +936,8 @@ export default function piWorkflows(pi: ExtensionAPI): void {
     // Pi can retry after agent_end. Only agent_settled completes the owned turn.
   });
 
-  pi.on("turn_start", (event) => {
-    activeRecorder?.handleTurnStart(event);
+  pi.on("turn_start", (event, ctx) => {
+    activeRecorder?.handleTurnStart(event, ctx);
   });
 
   pi.on("turn_end", async (event, ctx) => {
@@ -894,7 +974,7 @@ export default function piWorkflows(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", async (_event, ctx) => {
-    activeRecorder?.settleAttempt();
+    activeRecorder?.settleAttempt(ctx);
     workflowMessages.endTurn(lastStopReason, responseEntryId(ctx.sessionManager.getBranch()));
     activeRecorderMessageId = null;
     await presentInOrder(ctx).catch((error) => {
@@ -913,6 +993,9 @@ export default function piWorkflows(pi: ExtensionAPI): void {
       [...sessionRecorders.values()].map(async (recorder) => recorder.stop()),
     );
     sessionRecorders.clear();
+    terminalDeliveredRuns.clear();
+    terminalPreparedMessages.clear();
+    terminalPreparing.clear();
     workflowMessages.clear();
     sessionView.clear(ctx);
     sessionSnapshots.delete(ctx.sessionManager.getSessionId());

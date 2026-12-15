@@ -53,14 +53,13 @@ describe("session event reducer fixtures", () => {
 
   it("reports sequence and reconciliation errors without discarding final content", () => {
     const entries: WorkflowSessionEntryRecord[] = [
-      { seq: 1, at: "now", entry: { id: "e1", type: "message" } },
+      { seq: 1, at: "now", entry: { id: "e1", type: "message" }, owner: { kind: "operator" } },
     ];
     const events: WorkflowSessionEventRecord[] = [
       {
         seq: 2,
         at: "now",
-        nodeId: "n",
-        attemptId: "a",
+        owner: { kind: "step", nodeId: "n", attemptId: "a" },
         turnId: "t",
         messageId: "m",
         type: "message_started",
@@ -69,8 +68,7 @@ describe("session event reducer fixtures", () => {
       {
         seq: 3,
         at: "now",
-        nodeId: "n",
-        attemptId: "a",
+        owner: { kind: "step", nodeId: "n", attemptId: "a" },
         turnId: "t",
         messageId: "m",
         type: "assistant_event",
@@ -79,8 +77,7 @@ describe("session event reducer fixtures", () => {
       {
         seq: 4,
         at: "now",
-        nodeId: "n",
-        attemptId: "a",
+        owner: { kind: "step", nodeId: "n", attemptId: "a" },
         turnId: "t",
         messageId: "m",
         type: "assistant_event",
@@ -89,8 +86,7 @@ describe("session event reducer fixtures", () => {
       {
         seq: 5,
         at: "now",
-        nodeId: "n",
-        attemptId: "a",
+        owner: { kind: "step", nodeId: "n", attemptId: "a" },
         turnId: "t",
         messageId: "m",
         type: "message_finished",

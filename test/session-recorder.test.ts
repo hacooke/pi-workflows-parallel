@@ -17,7 +17,10 @@ function memoryStore(
 ) {
   const bindings: Array<{ value: WorkflowSessionBinding; attemptId?: string }> = [];
   const captures: Array<{ value: WorkflowSessionCapture; attemptId?: string }> = [];
-  const entries: Array<Record<string, unknown>> = [];
+  const entries: Array<{
+    entry: Record<string, unknown>;
+    owner: Record<string, unknown>;
+  }> = [];
   const events: WorkflowSessionEventRecord[] = [];
   const store: SessionRecordingStore = {
     hasSessionBinding: vi.fn(async () => options.bound ?? false),
@@ -28,9 +31,9 @@ function memoryStore(
       if (options.captureError !== undefined) throw options.captureError;
       captures.push({ value, ...(attemptId === undefined ? {} : { attemptId }) });
     }),
-    appendSessionEntry: vi.fn(async (_runId, entry) => {
+    appendSessionEntry: vi.fn(async (_runId, record) => {
       if (options.entryError !== undefined) throw options.entryError;
-      entries.push(entry);
+      entries.push(record);
       return entries.length;
     }),
     appendSessionEventBatch: vi.fn(async (_runId, batch) => {
@@ -132,7 +135,12 @@ describe("SessionRecorder", () => {
     expect(state.bindings).toHaveLength(1);
     expect(state.captures[0]?.value.status).toBe("recording");
     expect(state.captures.at(-1)?.value.status).toBe("complete");
-    expect(state.entries.map((entry) => entry.id)).toEqual(["assistant-entry"]);
+    expect(state.entries.map((record) => record.entry.id)).toEqual(["assistant-entry"]);
+    expect(state.entries[0]?.owner).toEqual({
+      kind: "step",
+      nodeId: "step",
+      attemptId: "attempt-1",
+    });
     expect(state.events.map((event) => event.type)).toEqual([
       "turn_started",
       "message_started",
@@ -167,7 +175,7 @@ describe("SessionRecorder", () => {
     await recorder.bind(context(branch));
     await recorder.finish();
 
-    expect(state.bindings[0]?.attemptId).toMatch(/^[0-9a-f-]{36}$/u);
+    expect(state.bindings[0]?.attemptId).toMatch(/^origin:[0-9a-f-]{36}$/u);
     expect(state.captures.every((item) => item.attemptId === state.bindings[0]?.attemptId)).toBe(
       true,
     );
@@ -204,7 +212,7 @@ describe("SessionRecorder", () => {
     const state = memoryStore();
     const recorder = new SessionRecorder(state.store, "run-1");
     await recorder.bind(ctx);
-    recorder.beginFollowUp("follow-up-message");
+    recorder.beginOperatorTurn(undefined, "follow-up-message");
     recorder.handleTurnStart({ turnIndex: 1 });
     const message = { role: "assistant", timestamp: "time-1" };
     await recorder.handleMessageStart({ message }, ctx);

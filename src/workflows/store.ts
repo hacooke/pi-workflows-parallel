@@ -23,6 +23,7 @@ import {
   type MutationActor,
   type OwnerType,
 } from "../state/mutation.js";
+import { isSessionOwnerKind, isSessionSegmentKind } from "../state/schema.js";
 import {
   initializeViewerRun,
   recordViewerDeltas,
@@ -72,11 +73,15 @@ import type {
   WorkflowSource,
   WorkflowMountedSource,
   WorkflowStepRecord,
+  SessionCaptureIntegrity,
+  SessionSegmentSummary,
   WorkflowSessionBinding,
   WorkflowSessionCapture,
   WorkflowSessionEntryRecord,
   WorkflowSessionEventRecord,
   WorkflowSessionEventType,
+  WorkflowSessionOwner,
+  WorkflowSessionSegmentRef,
   WorkflowSettingsSnapshot,
   WorkflowTraceEvent,
   WorkflowTraceEventDraft,
@@ -92,6 +97,50 @@ export const SESSION_BINDING_SCHEMA = "pi-workflows.session-binding.v1" as const
 export const SESSION_EVENT_SCHEMA = "pi-workflows.session-event.v1" as const;
 export const SESSION_CAPTURE_SCHEMA = "pi-workflows.session-capture.v1" as const;
 export const SESSION_EVENT_MAX_BYTES = 1024 * 1024;
+
+/**
+ * Encode a segment reference into the opaque session.record attemptId string.
+ * The primary origin segment has no key.
+ */
+export function encodeSessionSegmentKey(ref: WorkflowSessionSegmentRef): string | undefined {
+  switch (ref.kind) {
+    case "origin":
+      if (ref.captureKey === undefined) return undefined;
+      if (ref.captureKey.length === 0) {
+        throw new Error("Origin session segment captureKey must be a non-empty string");
+      }
+      return `origin:${ref.captureKey}`;
+    case "postWorkflow":
+      if (ref.captureKey === undefined) return "postWorkflow";
+      if (ref.captureKey.length === 0) {
+        throw new Error("Post-workflow session segment captureKey must be a non-empty string");
+      }
+      return `postWorkflow:${ref.captureKey}`;
+    case "child":
+      if (ref.attemptId.length === 0) {
+        throw new Error("Child session segment requires a non-empty node attempt id");
+      }
+      return `child:${ref.attemptId}`;
+  }
+}
+
+/** Decode a session segment key from the session.record attemptId field. */
+export function decodeSessionSegmentKey(key: string | undefined): WorkflowSessionSegmentRef {
+  if (key === undefined) return { kind: "origin" };
+  if (key === "postWorkflow") return { kind: "postWorkflow" };
+  if (key.startsWith("postWorkflow:") && key.length > "postWorkflow:".length) {
+    return { kind: "postWorkflow", captureKey: key.slice("postWorkflow:".length) };
+  }
+  if (key.startsWith("origin:") && key.length > "origin:".length) {
+    return { kind: "origin", captureKey: key.slice("origin:".length) };
+  }
+  if (key.startsWith("child:") && key.length > "child:".length) {
+    return { kind: "child", attemptId: key.slice("child:".length) };
+  }
+  throw new Error(
+    `Invalid session segment key ${JSON.stringify(key)}: expected undefined, 'postWorkflow', 'postWorkflow:<captureKey>', 'origin:<captureKey>', or 'child:<nodeAttemptId>'`,
+  );
+}
 
 const STEP_ROW_SELECT = `
   SELECT s.step_index AS stepIndex, a.attempt_id AS attemptId, a.node_id AS nodeId,
@@ -602,10 +651,11 @@ type ViewerSessionCheckpointRow = {
 };
 
 type ViewerSessionEventRow = {
-  runSeq: number;
+  eventSeq: number;
   eventType: string;
-  nodeId: string;
-  attemptId: string;
+  ownerKind: string;
+  ownerNodeId: string | null;
+  ownerAttemptId: string | null;
   turnId: string | null;
   messageId: string | null;
   toolCallId: string | null;
@@ -675,6 +725,8 @@ type FollowUpRow = {
 type SegmentRow = {
   segmentId: string;
   runId: string;
+  kind: string;
+  nodeId: string | null;
   attemptId: string | null;
   captureKey: string | null;
   sessionId: string;
@@ -690,14 +742,18 @@ type SegmentRow = {
 type SessionEntryRow = {
   entrySeq: number;
   entryHash: Buffer;
+  ownerKind: string;
+  ownerNodeId: string | null;
+  ownerAttemptId: string | null;
   recordedAt: number;
 };
 
 type SessionEventRow = {
   eventSeq: number;
   eventType: WorkflowSessionEventRecord["type"];
-  nodeId: string;
-  attemptId: string;
+  ownerKind: string;
+  ownerNodeId: string | null;
+  ownerAttemptId: string | null;
   turnId: string | null;
   messageId: string | null;
   toolCallId: string | null;
@@ -705,13 +761,14 @@ type SessionEventRow = {
   recordedAt: number;
 };
 
-export type SessionCaptureIntegrity = {
-  status: "unavailable" | "recording" | "complete" | "failed" | "invalid";
-  diagnostics: string[];
-};
+export type { SessionCaptureIntegrity } from "./types.js";
 
 export type SessionCaptureSegment = {
-  attemptId: string;
+  kind: SessionSegmentSummary["kind"];
+  captureKey: string | null;
+  attemptId: string | null;
+  nodeId: string | null;
+  sessionId: string;
   binding: WorkflowSessionBinding | null;
   entries: WorkflowSessionEntryRecord[];
   events: WorkflowSessionEventRecord[];
@@ -760,6 +817,7 @@ export type WorkflowRunViewRead = {
   sessionEvents: WorkflowSessionEventRecord[];
   sessionCapture: WorkflowSessionCapture | null;
   sessionIntegrity: SessionCaptureIntegrity;
+  sessionSegments: SessionSegmentSummary[];
   settingsScopes: WorkflowSettingsScopeRecord[];
   followUpQueue: WorkflowFollowUpQueueRecord | null;
   graphSteps: WorkflowStepRecord[];
@@ -2876,7 +2934,10 @@ export class WorkflowRunStore {
   async hasSessionBinding(runId: string): Promise<boolean> {
     return (
       this.state.connection
-        .prepare("SELECT 1 AS present FROM session_segments WHERE run_id = ? LIMIT 1")
+        .prepare(
+          `SELECT 1 AS present FROM session_segments
+           WHERE run_id = ? AND kind = 'origin' AND capture_key IS NULL LIMIT 1`,
+        )
         .get(runId) !== undefined
     );
   }
@@ -2890,59 +2951,63 @@ export class WorkflowRunStore {
   async writeSessionBinding(
     runId: string,
     binding: WorkflowSessionBinding,
-    attemptId?: string,
+    segmentKey?: string,
   ): Promise<void> {
     assertValidRunId(runId);
     if (binding.runId !== runId || binding.schema !== SESSION_BINDING_SCHEMA) {
       throw new Error("Session binding does not match the workflow run");
     }
     await this.withRunLock(runId, async () => {
-      const segmentId = segmentIdFor(runId, attemptId);
-      if (this.segmentRow(segmentId) !== undefined) return;
+      const ref = decodeSessionSegmentKey(segmentKey);
+      const identity = this.segmentIdentity(runId, segmentKey, ref);
+      const existing = this.segmentRow(identity.segmentId);
+      if (existing !== undefined) {
+        if (existing.bindingHash !== null) return;
+        this.state.transaction(() => {
+          this.assertSessionWriteAuthority(runId);
+          const now = Date.parse(binding.boundAt);
+          const bindingHash = this.state.putJson(binding, now);
+          this.state.connection
+            .prepare("UPDATE session_segments SET binding_hash = ? WHERE segment_id = ?")
+            .run(bindingHash, identity.segmentId);
+          const revision = this.requireResourceRevision(segmentResourceId(existing));
+          this.bumpResource(segmentResourceId(existing), revision, now);
+          insertGenericEvent(
+            this.state,
+            segmentResourceId(existing),
+            revision + 1,
+            "session.created",
+            "session",
+            existing.sessionId,
+            bindingHash,
+            now,
+          );
+        });
+        return;
+      }
       const hasExistingSession = this.segmentRows(runId).length > 0;
       this.state.transaction(() => {
         const run = this.requireRunRow(runId);
         const context = this.contextFor(runId);
         this.assertSessionWriteAuthority(runId);
-        const now = Date.parse(binding.boundAt);
-        const resourceId = resourceIdFor("session", segmentId);
-        const bindingHash = this.state.putJson(binding, now);
-        this.state.connection
-          .prepare(
-            `INSERT INTO resources(
-               resource_id, resource_type, aggregate_key, revision, created_at, updated_at
-             ) VALUES (?, 'session', ?, 1, ?, ?)`,
-          )
-          .run(resourceId, segmentId, now, now);
-        this.state.connection
-          .prepare("INSERT INTO leases(resource_id, generation) VALUES (?, 0)")
-          .run(resourceId);
-        this.state.connection
-          .prepare(
-            `INSERT INTO session_segments(
-               segment_id, run_id, attempt_id, capture_key, session_id, resource_id, binding_hash,
-               status, entry_count, event_count, created_at
-             ) VALUES (?, ?, NULL, ?, ?, ?, ?, 'recording', 0, 0, ?)`,
-          )
-          .run(
-            segmentId,
-            runId,
-            attemptId ?? null,
-            binding.piSessionId,
-            resourceId,
-            bindingHash,
-            now,
+        if (ref.kind === "postWorkflow" && !isTerminalRunStatus(run.status)) {
+          throw new Error(
+            `Post-workflow session segment requires a terminal run; run ${runId} is ${run.status}`,
           );
-        insertGenericEvent(
-          this.state,
-          resourceId,
-          1,
-          "session.created",
-          "session",
-          binding.piSessionId,
-          bindingHash,
-          now,
-        );
+        }
+        const now = Date.parse(binding.boundAt);
+        const bindingHash = this.state.putJson(binding, now);
+        const segmentSessionId = ref.kind === "child" ? identity.sessionId : binding.piSessionId;
+        if (segmentSessionId === null) {
+          throw new Error(
+            `Child session segment has no recorded Pi session id: ${identity.attemptId ?? "unknown"}`,
+          );
+        }
+        this.insertSegmentRow(runId, identity, segmentSessionId, bindingHash, now);
+        if (ref.kind !== "origin") {
+          recordViewerDeltas(this.state, runId, [this.viewerSessionSegmentsTarget(runId)], now);
+          return;
+        }
         this.state.connection
           .prepare(
             `INSERT INTO run_bindings(run_id, origin_session_id, execution_mode, created_at)
@@ -2960,7 +3025,7 @@ export class WorkflowRunStore {
           type: "session_bound",
           payload: {
             piSessionId: binding.piSessionId,
-            ...(attemptId !== undefined ? { captureAttemptId: attemptId } : {}),
+            ...(segmentKey !== undefined ? { captureAttemptId: segmentKey } : {}),
           },
         };
         insertRunEvent(this.state, run.resourceId, revision, at, traceEvent);
@@ -2969,6 +3034,7 @@ export class WorkflowRunStore {
         current.updatedAt = at;
         this.persistRunState(run, current, revision, now);
         const targets = runViewerTargets(current, traceEvent);
+        const summaries = this.viewerSessionSegments(runId);
         targets[0]?.patch?.push(
           hasExistingSession
             ? {
@@ -2987,13 +3053,19 @@ export class WorkflowRunStore {
                     eventPage: { presentationRevision: 0, start: 0, total: 0, items: [] },
                     eventsMalformed: false,
                     eventsTornTail: false,
-                    capture: null,
+                    capture: this.viewerSessionCapture(runId),
                     replayCheckpoint: null,
+                    segments: summaries,
                   }),
                 ),
               },
         );
-        recordViewerDeltas(this.state, runId, targets, now);
+        recordViewerDeltas(
+          this.state,
+          runId,
+          [...targets, this.viewerSessionSegmentsTarget(runId)],
+          now,
+        );
         context.revision = revision;
       });
     });
@@ -3001,12 +3073,18 @@ export class WorkflowRunStore {
 
   async appendSessionEntry(
     runId: string,
-    entry: Record<string, unknown>,
-    attemptId?: string,
+    record: Record<string, unknown>,
+    segmentKey?: string,
   ): Promise<number> {
-    const segment = this.requireSegment(segmentIdFor(runId, attemptId));
+    if (!isRecord(record.entry) || !isRecord(record.owner)) {
+      throw new Error("Session entry record must contain an entry object and an owner");
+    }
+    validateSessionOwner(record.owner as WorkflowSessionOwner);
+    const entry = record.entry;
+    const owner = record.owner as WorkflowSessionOwner;
     return this.state.transaction(() => {
       this.assertSessionWriteAuthority(runId);
+      const segment = this.ensureSegment(runId, segmentKey);
       const revision = this.requireResourceRevision(segmentResourceId(segment));
       const sequence = segment.entryCount + 1;
       const runSequenceRow = this.state.connection
@@ -3022,13 +3100,26 @@ export class WorkflowRunStore {
       const now = Date.now();
       const entryHash = this.state.putJson(entry, now);
       const entryId = typeof entry.id === "string" ? entry.id : `entry-${sequence}`;
+      const columns = sessionOwnerColumns(owner);
       this.state.connection
         .prepare(
           `INSERT INTO session_entries(
-             segment_id, run_id, entry_seq, run_seq, entry_id, entry_hash, recorded_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+             segment_id, run_id, entry_seq, run_seq, entry_id, entry_hash,
+             owner_kind, owner_node_id, owner_attempt_id, recorded_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(segment.segmentId, runId, sequence, runSequence, entryId, entryHash, now);
+        .run(
+          segment.segmentId,
+          runId,
+          sequence,
+          runSequence,
+          entryId,
+          entryHash,
+          columns.kind,
+          columns.nodeId,
+          columns.attemptId,
+          now,
+        );
       this.state.connection
         .prepare("UPDATE session_segments SET entry_count = ? WHERE segment_id = ?")
         .run(sequence, segment.segmentId);
@@ -3043,19 +3134,20 @@ export class WorkflowRunStore {
         null,
         now,
       );
-      recordViewerDeltas(
-        this.state,
-        runId,
-        [
+      const deltaAt = new Date(now).toISOString();
+      const drafts: ViewerDeltaDraft[] = [];
+      if (isPrimaryOriginSegment(segment)) {
+        drafts.push(
           {
             targetType: "conversation",
             targetKey: "entries:tail",
-            patch: viewerTailPatch(runSequence - 1, [
+            patch: viewerTailPatch(sequence - 1, [
               parseJson(
                 canonicalJson({
-                  seq: runSequence,
-                  at: new Date(now).toISOString(),
+                  seq: sequence,
+                  at: deltaAt,
                   entry,
+                  owner,
                 }),
               ),
             ]),
@@ -3067,13 +3159,14 @@ export class WorkflowRunStore {
               {
                 op: "replace",
                 path: "/capture/entryCount",
-                value: runSequence,
+                value: sequence,
               },
             ],
           },
-        ],
-        now,
-      );
+        );
+      }
+      drafts.push(this.viewerSessionSegmentsTarget(runId));
+      recordViewerDeltas(this.state, runId, drafts, now);
       return sequence;
     });
   }
@@ -3081,15 +3174,14 @@ export class WorkflowRunStore {
   async appendSessionEventBatch(
     runId: string,
     records: WorkflowSessionEventRecord[],
-    attemptId?: string,
+    segmentKey?: string,
   ): Promise<void> {
     if (records.length === 0) return;
-    const segment = this.requireSegment(segmentIdFor(runId, attemptId));
     this.state.transaction(() => {
       this.assertSessionWriteAuthority(runId);
-      const current = this.requireSegment(segment.segmentId);
-      if (current.status !== "recording") throw new Error("Session event capture has stopped");
-      let expected = current.eventCount + 1;
+      const segment = this.ensureSegment(runId, segmentKey);
+      if (segment.status !== "recording") throw new Error("Session event capture has stopped");
+      let expected = segment.eventCount + 1;
       const runSequenceRow = this.state.connection
         .prepare(
           `SELECT COALESCE(MAX(run_seq), 0) + 1 AS count
@@ -3100,7 +3192,7 @@ export class WorkflowRunStore {
         throw new Error("Workflow session event sequence is unavailable");
       }
       let runSequence = runSequenceRow.count;
-      const firstRunSequence = runSequence;
+      const firstEventSequence = expected;
       const projectedRecords: Array<WorkflowSessionEventRecord & { stepIndex?: number }> = [];
       for (const record of records) {
         validateSessionEventRecord(record);
@@ -3111,36 +3203,41 @@ export class WorkflowRunStore {
           throw new Error(`session event exceeded ${SESSION_EVENT_MAX_BYTES} bytes`);
         }
         const payloadHash = this.state.putJson(record.payload, Date.parse(record.at));
+        const columns = sessionOwnerColumns(record.owner);
         this.state.connection
           .prepare(
             `INSERT INTO session_events(
-               segment_id, run_id, event_seq, run_seq, event_type, node_id, attempt_id,
+               segment_id, run_id, event_seq, run_seq, event_type,
+               owner_kind, owner_node_id, owner_attempt_id,
                turn_id, message_id, tool_call_id, payload_hash, recorded_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
-            current.segmentId,
+            segment.segmentId,
             runId,
             record.seq,
             runSequence,
             record.type,
-            record.nodeId,
-            record.attemptId,
+            columns.kind,
+            columns.nodeId,
+            columns.attemptId,
             record.turnId ?? null,
             record.messageId ?? null,
             record.toolCallId ?? null,
             payloadHash,
             Date.parse(record.at),
           );
-        const stepIndex = this.state.connection
-          .prepare(
-            `SELECT step_index AS stepIndex
-             FROM run_steps WHERE run_id = ? AND attempt_id = ?`,
-          )
-          .get(runId, record.attemptId);
+        const stepIndex =
+          record.owner.kind === "step"
+            ? this.state.connection
+                .prepare(
+                  `SELECT step_index AS stepIndex
+                   FROM run_steps WHERE run_id = ? AND attempt_id = ?`,
+                )
+                .get(runId, record.owner.attemptId)
+            : undefined;
         projectedRecords.push({
           ...record,
-          seq: runSequence,
           ...(isStepIndexRow(stepIndex) ? { stepIndex: stepIndex.stepIndex } : {}),
         });
         expected += 1;
@@ -3148,18 +3245,22 @@ export class WorkflowRunStore {
       }
       this.state.connection
         .prepare("UPDATE session_segments SET event_count = ? WHERE segment_id = ?")
-        .run(expected - 1, current.segmentId);
+        .run(expected - 1, segment.segmentId);
       const recordedAt = Date.now();
-      this.recordSessionReplayCheckpoints(runId, firstRunSequence, projectedRecords, recordedAt);
       const projectedValues = projectedRecords.map((record) => parseJson(canonicalJson(record)));
-      const nextEventTotal = firstRunSequence - 1 + projectedValues.length;
-      const previousBlock = Math.floor(Math.max(0, firstRunSequence - 2) / VIEWER_PAGE_SIZE);
-      const nextBlock = Math.floor(Math.max(0, nextEventTotal - 1) / VIEWER_PAGE_SIZE);
-      const crossesPageBoundary = previousBlock !== nextBlock;
-      recordViewerDeltas(
-        this.state,
-        runId,
-        [
+      const drafts: ViewerDeltaDraft[] = [];
+      if (isPrimaryOriginSegment(segment)) {
+        this.recordSessionReplayCheckpoints(
+          runId,
+          firstEventSequence,
+          projectedRecords,
+          recordedAt,
+        );
+        const nextEventTotal = expected - 1;
+        const previousBlock = Math.floor(Math.max(0, firstEventSequence - 2) / VIEWER_PAGE_SIZE);
+        const nextBlock = Math.floor(Math.max(0, nextEventTotal - 1) / VIEWER_PAGE_SIZE);
+        const crossesPageBoundary = previousBlock !== nextBlock;
+        drafts.push(
           {
             targetType: "timeline",
             targetKey: crossesPageBoundary ? "session:reload" : "session:tail",
@@ -3186,15 +3287,16 @@ export class WorkflowRunStore {
               },
             ],
           },
-        ],
-        recordedAt,
-      );
+        );
+      }
+      drafts.push(this.viewerSessionSegmentsTarget(runId));
+      recordViewerDeltas(this.state, runId, drafts, recordedAt);
     });
   }
 
   private recordSessionReplayCheckpoints(
     runId: string,
-    firstRunSequence: number,
+    firstEventSequence: number,
     newRecords: WorkflowSessionEventRecord[],
     now: number,
   ): void {
@@ -3214,7 +3316,7 @@ export class WorkflowRunStore {
       checkpoint = saved;
     }
     let pending = [
-      ...this.sessionEventRecords(runId, checkpoint.throughSeq, firstRunSequence),
+      ...this.sessionEventRecords(runId, checkpoint.throughSeq, firstEventSequence),
       ...newRecords,
     ];
     const lastSequence = pending.at(-1)?.seq ?? checkpoint.throughSeq;
@@ -3242,13 +3344,16 @@ export class WorkflowRunStore {
   ): WorkflowSessionEventRecord[] {
     return this.state.connection
       .prepare(
-        `SELECT run_seq AS runSeq, event_type AS eventType, node_id AS nodeId,
-                attempt_id AS attemptId, turn_id AS turnId, message_id AS messageId,
-                tool_call_id AS toolCallId, payload_hash AS payloadHash,
-                recorded_at AS recordedAt
-         FROM session_events
-         WHERE run_id = ? AND run_seq > ? AND run_seq < ?
-         ORDER BY run_seq`,
+        `SELECT ev.event_seq AS eventSeq, ev.event_type AS eventType,
+                ev.owner_kind AS ownerKind, ev.owner_node_id AS ownerNodeId,
+                ev.owner_attempt_id AS ownerAttemptId, ev.turn_id AS turnId,
+                ev.message_id AS messageId, ev.tool_call_id AS toolCallId,
+                ev.payload_hash AS payloadHash, ev.recorded_at AS recordedAt
+         FROM session_events ev
+         JOIN session_segments s ON s.segment_id = ev.segment_id
+         WHERE ev.run_id = ? AND s.kind = 'origin' AND s.capture_key IS NULL
+           AND ev.event_seq > ? AND ev.event_seq < ?
+         ORDER BY ev.event_seq`,
       )
       .all(runId, afterSequence, beforeSequence)
       .map((value) => {
@@ -3260,10 +3365,9 @@ export class WorkflowRunStore {
           throw new Error(`Viewer session event payload is invalid for ${runId}`);
         }
         return {
-          seq: value.runSeq,
+          seq: value.eventSeq,
           at: new Date(value.recordedAt).toISOString(),
-          nodeId: value.nodeId,
-          attemptId: value.attemptId,
+          owner: sessionOwnerFromColumns(value.ownerKind, value.ownerNodeId, value.ownerAttemptId),
           type: assertSessionEventType(value.eventType),
           payload,
           ...(value.turnId === null ? {} : { turnId: value.turnId }),
@@ -3274,59 +3378,51 @@ export class WorkflowRunStore {
   }
 
   private viewerSessionCapture(runId: string): WorkflowSessionCapture {
-    const segments = this.segmentRows(runId);
-    let status: WorkflowSessionCapture["status"] = "complete";
-    let failure: WorkflowSessionCapture["failure"];
-    let entryCount = 0;
-    let eventCount = 0;
-    for (const segment of segments) {
-      entryCount += segment.entryCount;
-      eventCount += segment.eventCount;
-      if (segment.status === "failed") {
-        status = "failed";
-        if (failure === undefined && segment.failureHash !== null) {
-          const value = this.state.readJson(segment.failureHash);
-          if (
-            !isRecord(value) ||
-            typeof value.failedAt !== "string" ||
-            typeof value.code !== "string" ||
-            typeof value.message !== "string"
-          ) {
-            throw new Error(`Session capture failure is invalid for ${runId}`);
-          }
-          failure = {
-            failedAt: value.failedAt,
-            code: value.code,
-            message: value.message,
-          };
-        }
-      } else if (segment.status === "recording" && status !== "failed") {
-        status = "recording";
-      }
+    const segment = this.primaryOriginSegment(runId);
+    if (segment === undefined) {
+      return {
+        schema: SESSION_CAPTURE_SCHEMA,
+        eventSchema: SESSION_EVENT_SCHEMA,
+        status: "complete",
+        eventCount: 0,
+        entryCount: 0,
+        lastEventSeq: 0,
+      };
     }
+    return this.captureFromSegmentRow(segment);
+  }
+
+  private viewerSessionSegments(runId: string): SessionSegmentSummary[] {
+    const run = this.readRunRow(runId);
+    const status = run?.status ?? "running";
+    return this.segmentRows(runId).map((segment) => this.segmentSummary(segment, status));
+  }
+
+  private viewerSessionSegmentsTarget(runId: string): ViewerDeltaDraft {
     return {
-      schema: SESSION_CAPTURE_SCHEMA,
-      eventSchema: SESSION_EVENT_SCHEMA,
-      status,
-      eventCount,
-      entryCount,
-      lastEventSeq: eventCount,
-      ...(failure === undefined ? {} : { failure }),
+      targetType: "conversation",
+      targetKey: "segments",
+      patch: [
+        {
+          op: "replace",
+          path: "/segments",
+          value: parseJson(canonicalJson(this.viewerSessionSegments(runId))),
+        },
+      ],
     };
   }
 
   async writeSessionCapture(
     runId: string,
     capture: WorkflowSessionCapture,
-    attemptId?: string,
+    segmentKey?: string,
   ): Promise<void> {
     validateSessionCapture(capture);
-    const segment = this.requireSegment(segmentIdFor(runId, attemptId));
     this.state.transaction(() => {
       this.assertSessionWriteAuthority(runId);
-      const current = this.requireSegment(segment.segmentId);
-      if (current.status === "failed" && capture.status !== "failed") return;
-      if (current.status === "complete" && capture.status !== "complete") return;
+      const segment = this.ensureSegment(runId, segmentKey);
+      if (segment.status === "failed" && capture.status !== "failed") return;
+      if (segment.status === "complete" && capture.status !== "complete") return;
       const now = Date.now();
       const failureHash =
         capture.failure === undefined ? null : this.state.putJson(capture.failure, now);
@@ -3358,33 +3454,32 @@ export class WorkflowRunStore {
         payloadHash,
         now,
       );
-      const viewerCapture = this.viewerSessionCapture(runId);
-      recordViewerDeltas(
-        this.state,
-        runId,
-        [
-          {
-            targetType: "conversation",
-            targetKey: "capture",
-            patch: [
-              {
-                op: "add",
-                path: "/capture",
-                value: parseJson(canonicalJson(viewerCapture)),
-              },
-            ],
-          },
-        ],
-        now,
-      );
+      const drafts: ViewerDeltaDraft[] = [];
+      if (isPrimaryOriginSegment(segment)) {
+        const viewerCapture = this.viewerSessionCapture(runId);
+        drafts.push({
+          targetType: "conversation",
+          targetKey: "capture",
+          patch: [
+            {
+              op: "add",
+              path: "/capture",
+              value: parseJson(canonicalJson(viewerCapture)),
+            },
+          ],
+        });
+      }
+      drafts.push(this.viewerSessionSegmentsTarget(runId));
+      recordViewerDeltas(this.state, runId, drafts, now);
     });
   }
 
   async sessionCounts(
     runId: string,
-    attemptId?: string,
+    segmentKey?: string,
   ): Promise<{ eventCount: number; entryCount: number; lastEventSeq: number }> {
-    const segment = this.segmentRow(segmentIdFor(runId, attemptId));
+    const ref = decodeSessionSegmentKey(segmentKey);
+    const segment = this.segmentRow(this.segmentIdentity(runId, segmentKey, ref).segmentId);
     return {
       eventCount: segment?.eventCount ?? 0,
       entryCount: segment?.entryCount ?? 0,
@@ -3457,7 +3552,9 @@ export class WorkflowRunStore {
     const snapshot = this.readDefinition(row.definitionHash);
     const state = this.materializeRunState(row, snapshot);
     const segments = this.segmentRows(runId).map((segment) => this.loadSegment(segment, state));
-    const flat = segments.find((segment) => segment.attemptId === "") ?? emptySegment();
+    const flat =
+      segments.find((segment) => segment.kind === "origin" && segment.captureKey === null) ??
+      emptySegment();
     return {
       runId,
       state,
@@ -3468,7 +3565,7 @@ export class WorkflowRunStore {
       sessionEvents: flat.events,
       sessionCapture: flat.capture,
       sessionIntegrity: flat.integrity,
-      sessionSegments: segments.filter((segment) => segment.attemptId !== ""),
+      sessionSegments: segments,
       settingsScopes: this.settingsScopesForRunView(runId),
       followUpQueue: this.readFollowUpQueue(runId) ?? null,
     };
@@ -3477,7 +3574,7 @@ export class WorkflowRunStore {
   readRunViewCounts(runId: string): WorkflowRunViewCounts | null {
     const row = this.readRunRow(runId);
     if (row === undefined) return null;
-    const segment = this.segmentRow(segmentIdFor(runId));
+    const segment = this.primaryOriginSegment(runId);
     const settingsOrigin = runId;
     const scalar = (sql: string, ...params: unknown[]): number => {
       const count = this.state.connection.prepare(sql).get(...params);
@@ -3523,7 +3620,7 @@ export class WorkflowRunStore {
       steps,
       visibleUpdates,
     );
-    const segment = this.segmentRow(segmentIdFor(runId));
+    const segment = this.primaryOriginSegment(runId);
     const loadedSegment =
       segment === undefined
         ? emptySegment()
@@ -3541,6 +3638,9 @@ export class WorkflowRunStore {
       sessionEvents: loadedSegment.events,
       sessionCapture: loadedSegment.capture,
       sessionIntegrity: loadedSegment.integrity,
+      sessionSegments: this.segmentRows(runId).map((entry) =>
+        this.segmentSummary(entry, row.status),
+      ),
       settingsScopes: this.readSettingsScopeRange(runId, options.settings),
       followUpQueue: this.readFollowUpQueueRange(runId, options.followUps),
       graphSteps: this.readLatestSteps(runId, options.graphCursor),
@@ -4493,11 +4593,11 @@ export class WorkflowRunStore {
         .prepare(
           `SELECT e.segment_id AS segmentId, e.entry_hash AS entryHash
            FROM session_entries e
-           JOIN session_segments s ON s.segment_id = e.segment_id
-           WHERE s.run_id = ? AND e.entry_id = ?
+           WHERE e.run_id = ? AND e.entry_id = ?
+             AND e.owner_kind = 'step' AND e.owner_attempt_id = ?
            ORDER BY e.recorded_at DESC LIMIT 1`,
         )
-        .get(runId, entryId);
+        .get(runId, entryId, step.attemptId);
       if (!isSegmentIdentityRow(row)) continue;
       if (role === "response") {
         const output = assistantOutputFromEntry(
@@ -4529,14 +4629,15 @@ export class WorkflowRunStore {
       .prepare(
         `SELECT e.entry_id AS entryId
          FROM session_entries e
-         JOIN session_segments s ON s.segment_id = e.segment_id
          JOIN blobs b ON b.blob_hash = e.entry_hash
-         WHERE s.run_id = ?
+         WHERE e.run_id = ?
+           AND e.owner_kind = 'step'
+           AND e.owner_attempt_id = ?
            AND json_extract(CAST(b.content AS TEXT), '$.customType') = 'pi-workflows-step'
            AND json_extract(CAST(b.content AS TEXT), '$.details.contract.attemptId') = ?
          ORDER BY e.recorded_at DESC LIMIT 1`,
       )
-      .get(runId, attemptId);
+      .get(runId, attemptId, attemptId);
     return isEntryIdentityRow(row) ? row.entryId : undefined;
   }
 
@@ -5141,8 +5242,9 @@ export class WorkflowRunStore {
   private segmentRows(runId: string): SegmentRow[] {
     const rows = this.state.connection
       .prepare(
-        `SELECT segment_id AS segmentId, run_id AS runId, attempt_id AS attemptId,
-                capture_key AS captureKey, session_id AS sessionId, binding_hash AS bindingHash, status,
+        `SELECT segment_id AS segmentId, run_id AS runId, kind, node_id AS nodeId,
+                attempt_id AS attemptId, capture_key AS captureKey, session_id AS sessionId,
+                binding_hash AS bindingHash, status,
                 entry_count AS entryCount, event_count AS eventCount,
                 failure_hash AS failureHash, created_at AS createdAt, finished_at AS finishedAt
          FROM session_segments WHERE run_id = ? ORDER BY created_at, segment_id`,
@@ -5154,8 +5256,9 @@ export class WorkflowRunStore {
   private segmentRow(segmentId: string): SegmentRow | undefined {
     const row = this.state.connection
       .prepare(
-        `SELECT segment_id AS segmentId, run_id AS runId, attempt_id AS attemptId,
-                capture_key AS captureKey, session_id AS sessionId, binding_hash AS bindingHash, status,
+        `SELECT segment_id AS segmentId, run_id AS runId, kind, node_id AS nodeId,
+                attempt_id AS attemptId, capture_key AS captureKey, session_id AS sessionId,
+                binding_hash AS bindingHash, status,
                 entry_count AS entryCount, event_count AS eventCount,
                 failure_hash AS failureHash, created_at AS createdAt, finished_at AS finishedAt
          FROM session_segments WHERE segment_id = ?`,
@@ -5170,6 +5273,218 @@ export class WorkflowRunStore {
     return row;
   }
 
+  private primaryOriginSegment(runId: string): SegmentRow | undefined {
+    return this.segmentRow(segmentIdFor(runId));
+  }
+
+  private segmentIdentity(
+    runId: string,
+    segmentKey: string | undefined,
+    ref: WorkflowSessionSegmentRef,
+  ): {
+    kind: SessionSegmentSummary["kind"];
+    captureKey: string | null;
+    attemptId: string | null;
+    nodeId: string | null;
+    sessionId: string | null;
+    segmentId: string;
+  } {
+    const segmentId = segmentIdFor(runId, segmentKey);
+    if (ref.kind === "origin") {
+      return {
+        kind: "origin",
+        captureKey: segmentKey ?? null,
+        attemptId: null,
+        nodeId: null,
+        sessionId: null,
+        segmentId,
+      };
+    }
+    if (ref.kind === "postWorkflow") {
+      return {
+        kind: "postWorkflow",
+        captureKey: segmentKey ?? "postWorkflow",
+        attemptId: null,
+        nodeId: null,
+        sessionId: null,
+        segmentId,
+      };
+    }
+    const attempt = this.state.connection
+      .prepare("SELECT node_id AS nodeId FROM node_attempts WHERE attempt_id = ? AND run_id = ?")
+      .get(ref.attemptId, runId);
+    if (!isNodeIdRow(attempt)) {
+      throw new Error(
+        `Child session segment ${ref.attemptId} does not name a node attempt of workflow run ${runId}`,
+      );
+    }
+    const coAgent = this.state.connection
+      .prepare(
+        "SELECT session_id AS sessionId FROM co_agent_attempts WHERE attempt_id = ? AND run_id = ?",
+      )
+      .get(ref.attemptId, runId);
+    if (!isSessionIdRow(coAgent)) {
+      throw new Error(
+        `Child session segment ${ref.attemptId} has no recorded child Pi session id; record the co-agent session identity before writing its conversation`,
+      );
+    }
+    return {
+      kind: "child",
+      captureKey: `child:${ref.attemptId}`,
+      attemptId: ref.attemptId,
+      nodeId: attempt.nodeId,
+      sessionId: coAgent.sessionId,
+      segmentId,
+    };
+  }
+
+  private insertSegmentRow(
+    runId: string,
+    identity: ReturnType<WorkflowRunStore["segmentIdentity"]>,
+    sessionId: string,
+    bindingHash: Buffer | null,
+    now: number,
+  ): SegmentRow {
+    const segmentId = identity.segmentId;
+    const resourceId = resourceIdFor("session", segmentId);
+    this.state.connection
+      .prepare(
+        `INSERT INTO resources(
+           resource_id, resource_type, aggregate_key, revision, created_at, updated_at
+         ) VALUES (?, 'session', ?, 1, ?, ?)`,
+      )
+      .run(resourceId, segmentId, now, now);
+    this.state.connection
+      .prepare("INSERT INTO leases(resource_id, generation) VALUES (?, 0)")
+      .run(resourceId);
+    this.state.connection
+      .prepare(
+        `INSERT INTO session_segments(
+           segment_id, run_id, kind, node_id, attempt_id, capture_key, session_id,
+           resource_id, binding_hash, status, entry_count, event_count, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'recording', 0, 0, ?)`,
+      )
+      .run(
+        segmentId,
+        runId,
+        identity.kind,
+        identity.nodeId,
+        identity.attemptId,
+        identity.captureKey,
+        sessionId,
+        resourceId,
+        bindingHash,
+        now,
+      );
+    insertGenericEvent(
+      this.state,
+      resourceId,
+      1,
+      "session.created",
+      "session",
+      sessionId,
+      bindingHash,
+      now,
+    );
+    return this.requireSegment(segmentId);
+  }
+
+  private ensureSegment(runId: string, segmentKey: string | undefined): SegmentRow {
+    const ref = decodeSessionSegmentKey(segmentKey);
+    const identity = this.segmentIdentity(runId, segmentKey, ref);
+    const existing = this.segmentRow(identity.segmentId);
+    if (existing !== undefined) return existing;
+    const run = this.requireRunRow(runId);
+    let sessionId = identity.sessionId;
+    if (ref.kind === "origin") {
+      throw new Error(`Session capture segment is missing: ${identity.segmentId}`);
+    }
+    if (ref.kind === "postWorkflow") {
+      if (!isTerminalRunStatus(run.status)) {
+        throw new Error(
+          `Post-workflow session segment requires a terminal run; run ${runId} is ${run.status}`,
+        );
+      }
+      sessionId =
+        this.originSessionId(runId) ?? this.primaryOriginSegment(runId)?.sessionId ?? null;
+      if (sessionId === null) {
+        throw new Error(
+          `Post-workflow session segment requires an origin session binding for run ${runId}`,
+        );
+      }
+    }
+    if (sessionId === null) {
+      /* istanbul ignore next -- child identity requires a recorded session id */
+      throw new Error(`Session capture segment has no Pi session id: ${identity.segmentId}`);
+    }
+    return this.insertSegmentRow(runId, identity, sessionId, null, Date.now());
+  }
+
+  private captureFromSegmentRow(segment: SegmentRow): WorkflowSessionCapture {
+    const failure =
+      segment.failureHash === null
+        ? undefined
+        : (this.state.readJson(segment.failureHash) as WorkflowSessionCapture["failure"]);
+    return {
+      schema: SESSION_CAPTURE_SCHEMA,
+      eventSchema: SESSION_EVENT_SCHEMA,
+      status: segment.status,
+      eventCount: segment.eventCount,
+      entryCount: segment.entryCount,
+      lastEventSeq: segment.eventCount,
+      ...(failure === undefined ? {} : { failure }),
+    };
+  }
+
+  private segmentIntegrity(
+    segment: SegmentRow,
+    capture: WorkflowSessionCapture,
+    durableCounts: { entries: number; events: number },
+    runStatus: string,
+  ): SessionCaptureIntegrity {
+    const diagnostics: string[] = [];
+    if (
+      durableCounts.entries !== segment.entryCount ||
+      durableCounts.events !== segment.eventCount
+    ) {
+      diagnostics.push("session capture counts do not match durable rows");
+    }
+    if (segment.kind === "origin" && runStatus !== "running" && segment.status === "recording") {
+      diagnostics.push("terminal run still reports recording capture");
+    }
+    if (diagnostics.length > 0) return { status: "invalid", diagnostics };
+    if (segment.status === "failed") {
+      return {
+        status: "failed",
+        diagnostics: [capture.failure?.message ?? "session capture failed"],
+      };
+    }
+    return { status: segment.status, diagnostics: [] };
+  }
+
+  private segmentSummary(segment: SegmentRow, runStatus: string): SessionSegmentSummary {
+    const capture = this.captureFromSegmentRow(segment);
+    const kind = assertSessionSegmentKind(segment.kind);
+    const integrity = this.segmentIntegrity(
+      segment,
+      capture,
+      {
+        entries: sessionRecordCount(this.state, "session_entries", segment.segmentId),
+        events: sessionRecordCount(this.state, "session_events", segment.segmentId),
+      },
+      runStatus,
+    );
+    return {
+      kind,
+      captureKey: segment.captureKey,
+      attemptId: segment.attemptId,
+      nodeId: segment.nodeId,
+      sessionId: segment.sessionId,
+      session: capture,
+      integrity,
+    };
+  }
+
   private loadSegment(
     segment: SegmentRow,
     runState: WorkflowRunState,
@@ -5181,7 +5496,9 @@ export class WorkflowRunStore {
         : (this.state.readJson(segment.bindingHash) as WorkflowSessionBinding);
     const entries = this.state.connection
       .prepare(
-        `SELECT entry_seq AS entrySeq, entry_hash AS entryHash, recorded_at AS recordedAt
+        `SELECT entry_seq AS entrySeq, entry_hash AS entryHash,
+                owner_kind AS ownerKind, owner_node_id AS ownerNodeId,
+                owner_attempt_id AS ownerAttemptId, recorded_at AS recordedAt
          FROM session_entries WHERE segment_id = ? ORDER BY entry_seq${
            ranges === undefined ? "" : " LIMIT ? OFFSET ?"
          }`,
@@ -5196,11 +5513,13 @@ export class WorkflowRunStore {
         seq: row.entrySeq,
         at: new Date(row.recordedAt).toISOString(),
         entry: this.state.readJson(row.entryHash) as Record<string, unknown>,
+        owner: sessionOwnerFromColumns(row.ownerKind, row.ownerNodeId, row.ownerAttemptId),
       }));
     const events = this.state.connection
       .prepare(
-        `SELECT event_seq AS eventSeq, event_type AS eventType, node_id AS nodeId,
-                attempt_id AS attemptId, turn_id AS turnId, message_id AS messageId,
+        `SELECT event_seq AS eventSeq, event_type AS eventType,
+                owner_kind AS ownerKind, owner_node_id AS ownerNodeId,
+                owner_attempt_id AS ownerAttemptId, turn_id AS turnId, message_id AS messageId,
                 tool_call_id AS toolCallId, payload_hash AS payloadHash,
                 recorded_at AS recordedAt
          FROM session_events WHERE segment_id = ? ORDER BY event_seq${
@@ -5216,28 +5535,14 @@ export class WorkflowRunStore {
       .map((row) => ({
         seq: row.eventSeq,
         at: new Date(row.recordedAt).toISOString(),
-        nodeId: row.nodeId,
-        attemptId: row.attemptId,
+        owner: sessionOwnerFromColumns(row.ownerKind, row.ownerNodeId, row.ownerAttemptId),
         ...(row.turnId === null ? {} : { turnId: row.turnId }),
         ...(row.messageId === null ? {} : { messageId: row.messageId }),
         ...(row.toolCallId === null ? {} : { toolCallId: row.toolCallId }),
         type: row.eventType,
         payload: this.state.readJson(row.payloadHash) as Record<string, unknown>,
       }));
-    const failure =
-      segment.failureHash === null
-        ? undefined
-        : (this.state.readJson(segment.failureHash) as WorkflowSessionCapture["failure"]);
-    const capture: WorkflowSessionCapture = {
-      schema: SESSION_CAPTURE_SCHEMA,
-      eventSchema: SESSION_EVENT_SCHEMA,
-      status: segment.status,
-      eventCount: segment.eventCount,
-      entryCount: segment.entryCount,
-      lastEventSeq: segment.eventCount,
-      ...(failure === undefined ? {} : { failure }),
-    };
-    const diagnostics: string[] = [];
+    const capture = this.captureFromSegmentRow(segment);
     const durableCounts =
       ranges === undefined
         ? { entries: entries.length, events: events.length }
@@ -5245,23 +5550,13 @@ export class WorkflowRunStore {
             entries: sessionRecordCount(this.state, "session_entries", segment.segmentId),
             events: sessionRecordCount(this.state, "session_events", segment.segmentId),
           };
-    if (
-      durableCounts.entries !== segment.entryCount ||
-      durableCounts.events !== segment.eventCount
-    ) {
-      diagnostics.push("session capture counts do not match durable rows");
-    }
-    if (runState.status !== "running" && segment.status === "recording") {
-      diagnostics.push("terminal run still reports recording capture");
-    }
-    const integrity: SessionCaptureIntegrity =
-      diagnostics.length > 0
-        ? { status: "invalid", diagnostics }
-        : segment.status === "failed"
-          ? { status: "failed", diagnostics: [failure?.message ?? "session capture failed"] }
-          : { status: segment.status, diagnostics: [] };
+    const integrity = this.segmentIntegrity(segment, capture, durableCounts, runState.status);
     return {
-      attemptId: segment.captureKey ?? "",
+      kind: assertSessionSegmentKind(segment.kind),
+      captureKey: segment.captureKey,
+      attemptId: segment.attemptId,
+      nodeId: segment.nodeId,
+      sessionId: segment.sessionId,
       binding,
       entries,
       events,
@@ -5311,25 +5606,33 @@ export class WorkflowRunStore {
           payloadHash,
           now,
         );
-        const viewerCapture = this.viewerSessionCapture(runId);
-        recordViewerDeltas(
-          this.state,
-          runId,
-          [
+        const drafts: ViewerDeltaDraft[] = [];
+        if (isPrimaryOriginSegment(segment)) {
+          const viewerCapture = this.viewerSessionCapture(runId);
+          drafts.push({
+            targetType: "conversation",
+            targetKey: "capture",
+            patch: [
+              {
+                op: "add",
+                path: "/capture",
+                value: parseJson(canonicalJson(viewerCapture)),
+              },
+            ],
+          });
+        }
+        drafts.push({
+          targetType: "conversation",
+          targetKey: "segments",
+          patch: [
             {
-              targetType: "conversation",
-              targetKey: "capture",
-              patch: [
-                {
-                  op: "add",
-                  path: "/capture",
-                  value: parseJson(canonicalJson(viewerCapture)),
-                },
-              ],
+              op: "replace",
+              path: "/segments",
+              value: parseJson(canonicalJson(this.viewerSessionSegments(runId))),
             },
           ],
-          now,
-        );
+        });
+        recordViewerDeltas(this.state, runId, drafts, now);
       });
     }
   }
@@ -5818,13 +6121,85 @@ function coAgentReportStateOf(value: unknown): CoAgentReportState {
 
 function emptySegment(): SessionCaptureSegment {
   return {
-    attemptId: "",
+    kind: "origin",
+    captureKey: null,
+    attemptId: null,
+    nodeId: null,
+    sessionId: "",
     binding: null,
     entries: [],
     events: [],
     capture: null,
     integrity: { status: "unavailable", diagnostics: [] },
   };
+}
+
+function isPrimaryOriginSegment(segment: SegmentRow): boolean {
+  return segment.kind === "origin" && segment.captureKey === null;
+}
+
+function isTerminalRunStatus(status: string): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "timed_out" ||
+    status === "cancelled"
+  );
+}
+
+function assertSessionSegmentKind(value: string): SessionSegmentSummary["kind"] {
+  if (!isSessionSegmentKind(value)) {
+    throw new Error(`Unknown session segment kind: ${value}`);
+  }
+  return value;
+}
+
+function validateSessionOwner(owner: WorkflowSessionOwner): void {
+  if (!isRecord(owner) || !isSessionOwnerKind(owner.kind)) {
+    throw new Error("Session owner kind is invalid");
+  }
+  if (owner.kind === "step") {
+    if (
+      typeof owner.nodeId !== "string" ||
+      owner.nodeId.length === 0 ||
+      typeof owner.attemptId !== "string" ||
+      owner.attemptId.length === 0
+    ) {
+      throw new Error("Step session owner requires a non-empty nodeId and attemptId");
+    }
+    return;
+  }
+  if ("nodeId" in owner || "attemptId" in owner) {
+    throw new Error("Only a step session owner may name a node or attempt");
+  }
+}
+
+function sessionOwnerColumns(owner: WorkflowSessionOwner): {
+  kind: string;
+  nodeId: string | null;
+  attemptId: string | null;
+} {
+  return owner.kind === "step"
+    ? { kind: "step", nodeId: owner.nodeId, attemptId: owner.attemptId }
+    : { kind: owner.kind, nodeId: null, attemptId: null };
+}
+
+function sessionOwnerFromColumns(
+  kind: string,
+  nodeId: string | null,
+  attemptId: string | null,
+): WorkflowSessionOwner {
+  if (!isSessionOwnerKind(kind)) throw new Error(`Unknown session owner kind: ${kind}`);
+  if (kind === "step") {
+    if (nodeId === null || attemptId === null) {
+      throw new Error("Step session owner row is missing its node or attempt id");
+    }
+    return { kind: "step", nodeId, attemptId };
+  }
+  if (nodeId !== null || attemptId !== null) {
+    throw new Error("Non-step session owner row must not name a node or attempt");
+  }
+  return { kind };
 }
 
 function assertSessionEventType(value: string): WorkflowSessionEventType {
@@ -5847,15 +6222,18 @@ function validateSessionEventRecord(record: WorkflowSessionEventRecord): void {
     throw new Error("Session event seq must be a positive safe integer");
   }
   if (
+    typeof record.at !== "string" ||
     record.at.length === 0 ||
-    record.nodeId.length === 0 ||
-    record.attemptId.length === 0 ||
+    !isRecord(record.owner) ||
+    typeof record.type !== "string" ||
+    record.type.length === 0 ||
     typeof record.payload !== "object" ||
     record.payload === null ||
     Array.isArray(record.payload)
   ) {
     throw new Error("Session event is missing required envelope fields");
   }
+  validateSessionOwner(record.owner);
   if (
     record.type === "assistant_event" &&
     ["text_delta", "thinking_delta", "toolcall_delta"].includes(String(record.payload.type))
@@ -6023,10 +6401,11 @@ function isViewerSessionCheckpointRow(value: unknown): value is ViewerSessionChe
 function isViewerSessionEventRow(value: unknown): value is ViewerSessionEventRow {
   return (
     isRecord(value) &&
-    typeof value.runSeq === "number" &&
+    typeof value.eventSeq === "number" &&
     typeof value.eventType === "string" &&
-    typeof value.nodeId === "string" &&
-    typeof value.attemptId === "string" &&
+    typeof value.ownerKind === "string" &&
+    (typeof value.ownerNodeId === "string" || value.ownerNodeId === null) &&
+    (typeof value.ownerAttemptId === "string" || value.ownerAttemptId === null) &&
     (typeof value.turnId === "string" || value.turnId === null) &&
     (typeof value.messageId === "string" || value.messageId === null) &&
     (typeof value.toolCallId === "string" || value.toolCallId === null) &&
@@ -6182,6 +6561,14 @@ function isEventRow(value: unknown): value is EventRow {
 
 function isSegmentRow(value: unknown): value is SegmentRow {
   return isRecord(value);
+}
+
+function isNodeIdRow(value: unknown): value is { nodeId: string } {
+  return isRecord(value) && typeof value.nodeId === "string" && value.nodeId.length > 0;
+}
+
+function isSessionIdRow(value: unknown): value is { sessionId: string } {
+  return isRecord(value) && typeof value.sessionId === "string" && value.sessionId.length > 0;
 }
 
 function isSessionEntryRow(value: unknown): value is SessionEntryRow {

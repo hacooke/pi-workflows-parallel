@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { parseResourceManagerArgs, parseWorkflowArgs } from "../src/extension/index.js";
+import {
+  parseResourceManagerArgs,
+  parseWorkflowArgs,
+  workflowRecorderKind,
+} from "../src/extension/index.js";
 
 describe("parseResourceManagerArgs", () => {
   it("parses resource manager commands", () => {
@@ -120,5 +124,25 @@ describe("parseWorkflowArgs", () => {
       ref: "./examples/workflows/echo.workflow.ts",
       input: { task: "hello" },
     });
+  });
+});
+
+describe("workflowRecorderKind", () => {
+  it("sends terminal handoffs and later follow-ups to the post-workflow segment", () => {
+    const delivered = new Set(["run-1"]);
+    // The terminal handoff opens its own segment, never the execution one.
+    expect(workflowRecorderKind({ kind: "terminal", runId: "run-1" }, delivered)).toBe(
+      "postWorkflow",
+    );
+    // A follow-up on a run whose terminal was delivered stays in that segment.
+    expect(workflowRecorderKind({ kind: "followUp", runId: "run-1" }, delivered)).toBe(
+      "postWorkflow",
+    );
+    // Before any terminal delivery, a follow-up is still execution work.
+    expect(workflowRecorderKind({ kind: "followUp", runId: "run-2" }, delivered)).toBe("origin");
+    // Steps, decisions, and notifications belong to the execution segment.
+    for (const kind of ["step", "decision", "notification"] as const) {
+      expect(workflowRecorderKind({ kind, runId: "run-1" }, delivered)).toBe("origin");
+    }
   });
 });

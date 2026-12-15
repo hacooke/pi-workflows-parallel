@@ -89,10 +89,16 @@ export {
   type ViewerTargetType,
 } from "./viewer.js";
 export {
+  SESSION_OWNER_KINDS,
+  SESSION_SEGMENT_KINDS,
   STATE_APPLICATION_ID,
   STATE_APP_VERSION,
   STATE_SCHEMA_DIGEST,
   STATE_SCHEMA_NAME,
   STATE_SCHEMA_SQL,
   STATE_SCHEMA_VERSION,
+  isSessionOwnerKind,
+  isSessionSegmentKind,
+  type SessionOwnerKind,
+  type SessionSegmentKind,
 } from "./schema.js";

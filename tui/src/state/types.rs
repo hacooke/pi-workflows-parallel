@@ -417,14 +417,78 @@ pub struct SessionEntryRecord {
     pub entry: Value,
 }
 
+/// Who produced one recorded session event. The durable row carries the owner
+/// as an envelope; a step owner names its node and attempt, and the
+/// post-workflow and operator owners carry no step identity at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum SessionEventOwner {
+    #[serde(rename = "step")]
+    Step {
+        #[serde(rename = "nodeId")]
+        node_id: String,
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+    },
+    #[serde(rename = "postWorkflow")]
+    PostWorkflow,
+    #[serde(rename = "operator")]
+    Operator,
+}
+
+impl SessionEventOwner {
+    /// Node id of a step owner, or `None` for post-workflow and operator events.
+    pub fn node_id(&self) -> Option<&str> {
+        match self {
+            SessionEventOwner::Step { node_id, .. } => Some(node_id.as_str()),
+            SessionEventOwner::PostWorkflow | SessionEventOwner::Operator => None,
+        }
+    }
+
+    /// Attempt id of a step owner, or `None` for the other owners.
+    pub fn attempt_id(&self) -> Option<&str> {
+        match self {
+            SessionEventOwner::Step { attempt_id, .. } => Some(attempt_id.as_str()),
+            SessionEventOwner::PostWorkflow | SessionEventOwner::Operator => None,
+        }
+    }
+
+    /// A step owner must name both ids; the other owners carry none.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            SessionEventOwner::Step {
+                node_id,
+                attempt_id,
+            } => !node_id.is_empty() && !attempt_id.is_empty(),
+            SessionEventOwner::PostWorkflow | SessionEventOwner::Operator => true,
+        }
+    }
+
+    /// Owner of one raw event JSON value, when it carries a valid envelope.
+    pub fn node_id_of(event: &Value) -> Option<&str> {
+        let owner = event.get("owner")?;
+        if owner.get("kind").and_then(Value::as_str) != Some("step") {
+            return None;
+        }
+        let node_id = owner.get("nodeId").and_then(Value::as_str)?;
+        (!node_id.is_empty()).then_some(node_id)
+    }
+
+    /// Whether a raw event's owner envelope is a step with this attempt id.
+    pub fn matches_attempt(event: &Value, attempt_id: &str) -> bool {
+        let Some(owner) = event.get("owner") else {
+            return false;
+        };
+        owner.get("kind").and_then(Value::as_str) == Some("step")
+            && owner.get("attemptId").and_then(Value::as_str) == Some(attempt_id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEventRecord {
     pub seq: u64,
     pub at: String,
-    #[serde(rename = "nodeId")]
-    pub node_id: String,
-    #[serde(rename = "attemptId")]
-    pub attempt_id: String,
+    pub owner: SessionEventOwner,
     #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]

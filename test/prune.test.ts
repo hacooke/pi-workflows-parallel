@@ -436,8 +436,8 @@ describe("state prune", () => {
       state.connection
         .prepare(
           `INSERT INTO session_segments(
-             segment_id, run_id, session_id, resource_id, status, created_at
-           ) VALUES ('recording-segment', ?, 'protected-session', ?, 'recording', ?)`,
+             segment_id, run_id, kind, session_id, resource_id, status, created_at
+           ) VALUES ('recording-segment', ?, 'origin', 'protected-session', ?, 'recording', ?)`,
         )
         .run(results[5]?.runId, segmentResourceId, now);
 

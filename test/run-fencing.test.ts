@@ -111,15 +111,17 @@ describe("run ownership fencing", () => {
       now: new Date(now + 60_000).toISOString(),
     });
     await expect(
-      stale.appendSessionEntry(runId, { id: "late", type: "message" }),
+      stale.appendSessionEntry(runId, {
+        entry: { id: "late", type: "message" },
+        owner: { kind: "operator" },
+      }),
     ).rejects.toBeInstanceOf(ClaimLostError);
     await expect(
       stale.appendSessionEventBatch(runId, [
         {
           seq: 1,
           at: new Date().toISOString(),
-          nodeId: "reply",
-          attemptId: "attempt",
+          owner: { kind: "step", nodeId: "reply", attemptId: "attempt" },
           turnId: "turn",
           type: "turn_started",
           payload: {},

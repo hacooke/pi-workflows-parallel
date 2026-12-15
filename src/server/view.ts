@@ -380,6 +380,7 @@ export class ServerViewStore {
         eventPage,
         capture: toJson(loaded.sessionCapture),
         integrity: toJson(loaded.sessionIntegrity),
+        segments: toJson(loaded.sessionSegments),
         replayCheckpoint: this.projectReplayCheckpoint(
           runId,
           this.runs.readSessionReplayCheckpoint(runId, eventPage.start),
