@@ -424,6 +424,7 @@ export {
   type ReviewTestStatus,
 } from "../state/review.js";
 export {
+  REVIEW_BLOCK_ID_PATTERN,
   REVIEW_CONTENT_REF_PATTERN,
   REVIEW_DIGEST_PATTERN,
   ReviewContractError,
@@ -501,6 +502,16 @@ export {
   type ReviewTestEntry,
   type ReviewTestReport,
 } from "./review-metadata.js";
+export {
+  resolveReviewAnchor,
+  validateReviewCommentAnchor,
+  validateReviewTour,
+  type ResolvedReviewAnchor,
+  type ReviewAnchorArtifact,
+  type ReviewAnchorContext,
+  type ReviewAnchorResolveOptions,
+  type ReviewCommentAnchorValidation,
+} from "./review-anchor.js";
 export {
   advanceReviewBrief,
   createReviewBrief,

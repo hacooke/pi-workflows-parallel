@@ -8,7 +8,10 @@ import {
   type ReviewHostFacts,
 } from "./review-artifact.js";
 import {
+  REVIEW_BLOCK_ID_PATTERN,
+  hasReviewField,
   isReviewPlainRecord,
+  normalizeReviewText,
   reviewArray,
   reviewArrayItem,
   reviewFailed,
@@ -27,6 +30,7 @@ export type ReviewBriefParagraphBlock = { kind: "paragraph"; text: string };
 export type ReviewBriefHeadingBlock = { kind: "heading"; text: string };
 export type ReviewBriefFigureBlock = {
   kind: "figure";
+  blockId?: string;
   caption: string;
   contentRef: string;
   digest: string;
@@ -58,6 +62,7 @@ function briefDigestInput(blocks: readonly ReviewBriefBlock[]): Record<string, u
 
 /** Plain text for an inert figure block: caption and declared identity fields. */
 export function reviewFigureBlockText(block: {
+  blockId?: unknown;
   caption: string;
   contentRef?: unknown;
   digest?: unknown;
@@ -65,6 +70,7 @@ export function reviewFigureBlockText(block: {
   byteSize?: unknown;
 }): string {
   const lines = [`Figure: ${block.caption}`];
+  if (typeof block.blockId === "string") lines.push(`Block id: ${block.blockId}`);
   if (typeof block.contentRef === "string") {
     lines.push(`Content reference: ${block.contentRef}`);
   }
@@ -122,13 +128,14 @@ function parseFigureBlockValue(
     value,
     path,
     ["kind", "caption", "contentRef", "digest", "mediaType", "byteSize"],
-    [],
+    ["blockId"],
     issues,
   );
   if (record === undefined) return undefined;
   if (record.kind !== "figure") {
     issues.push({ path: `${path}.kind`, message: "Expected a figure block" });
   }
+  const blockId = parseOptionalFigureBlockId(record, path, issues);
   const caption = reviewTextField(record, "caption", path, issues);
   const contentRef = parseReviewContentRef(
     reviewField(record, "contentRef", path, issues),
@@ -155,7 +162,34 @@ function parseFigureBlockValue(
   ) {
     return undefined;
   }
-  return { kind: "figure", caption, contentRef, digest, mediaType, byteSize };
+  return {
+    kind: "figure",
+    ...(blockId === undefined ? {} : { blockId }),
+    caption,
+    contentRef,
+    digest,
+    mediaType,
+    byteSize,
+  };
+}
+
+function parseOptionalFigureBlockId(
+  record: Record<string, unknown>,
+  path: string,
+  issues: ReviewIssue[],
+): string | undefined {
+  if (!hasReviewField(record, "blockId", path, issues)) return undefined;
+  const blockId = normalizeReviewText(
+    reviewField(record, "blockId", path, issues),
+    `${path}.blockId`,
+    issues,
+  );
+  if (blockId === undefined) return undefined;
+  if (!REVIEW_BLOCK_ID_PATTERN.test(blockId)) {
+    issues.push({ path: `${path}.blockId`, message: "Invalid figure block id" });
+    return undefined;
+  }
+  return blockId;
 }
 
 function parseFigureBlock(
@@ -185,6 +219,7 @@ function parseBriefBlocks(
   const items = reviewArray(value, path, issues);
   if (items === undefined) return undefined;
   const blocks: ReviewBriefBlock[] = [];
+  const figureIds = new Set<string>();
   let failed = false;
   for (let index = 0; index < items.length; index += 1) {
     const blockPath = reviewIndexPath(path, index);
@@ -193,6 +228,13 @@ function parseBriefBlocks(
     if (block === undefined) {
       failed = true;
       continue;
+    }
+    if (block.kind === "figure" && block.blockId !== undefined) {
+      if (figureIds.has(block.blockId)) {
+        issues.push({ path: `${blockPath}.blockId`, message: "Duplicate figure block id" });
+        failed = true;
+      }
+      figureIds.add(block.blockId);
     }
     blocks.push(block);
   }

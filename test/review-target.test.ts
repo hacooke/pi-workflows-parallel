@@ -159,4 +159,50 @@ describe("review target contract", () => {
       line: 999,
     });
   });
+
+  it("validates figure targets by block id and optional content pins", () => {
+    expect(normalize({ kind: "figure", blockId: "fig-1" })).toEqual({
+      kind: "figure",
+      blockId: "fig-1",
+    });
+    expect(
+      normalize({
+        kind: "figure",
+        blockId: "fig-1",
+        presentationDigest: "b".repeat(64),
+        briefRevision: 2,
+      }),
+    ).toEqual({
+      kind: "figure",
+      blockId: "fig-1",
+      presentationDigest: "b".repeat(64),
+      briefRevision: 2,
+    });
+    expect(failed(normalizeReviewTarget({ kind: "figure" })).map((i) => i.path)).toContain(
+      "target.blockId",
+    );
+    expect(
+      failed(normalizeReviewTarget({ kind: "figure", blockId: "bad id" })).map((i) => i.path),
+    ).toEqual(["target.blockId"]);
+    expect(
+      failed(
+        normalizeReviewTarget({ kind: "figure", blockId: "fig-1", presentationDigest: "ABC" }),
+      ).map((i) => i.path),
+    ).toEqual(["target.presentationDigest"]);
+    expect(
+      failed(normalizeReviewTarget({ kind: "figure", blockId: "fig-1", briefRevision: 0 })).map(
+        (i) => i.path,
+      ),
+    ).toEqual(["target.briefRevision"]);
+    expect(
+      failed(normalizeReviewTarget({ kind: "figure", blockId: "fig-1", offset: 12 })).map(
+        (i) => i.path,
+      ),
+    ).toEqual(["target.offset"]);
+    expect(
+      failed(normalizeReviewTarget({ kind: "figure", blockId: "fig-1", path: "brief.html" })).map(
+        (i) => i.path,
+      ),
+    ).toEqual(["target.path"]);
+  });
 });

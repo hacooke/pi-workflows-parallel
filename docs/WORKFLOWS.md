@@ -1906,8 +1906,8 @@ See [RESOURCE_MANAGERS.md](RESOURCE_MANAGERS.md) for resource manager definition
 ## Review contracts
 
 The pure review artifact, bundle, target, comment, tour, brief, diff metadata,
-and test-report contracts live in the engine and are documented in
-[REVIEW_CONTRACTS.md](REVIEW_CONTRACTS.md).
+and test-report contracts, plus anchor resolution and atomic tour validation,
+live in the engine and are documented in [REVIEW_CONTRACTS.md](REVIEW_CONTRACTS.md).
 
 ## Using the engine outside Pi
 

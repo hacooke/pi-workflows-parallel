@@ -149,6 +149,12 @@ digest input and never changes revision identity.
 - `{ kind: "line", path, line }` with a 1-based positive safe integer
 - `{ kind: "range", path, startLine, endLine }` with both bounds positive
 - `{ kind: "section", path, heading }`
+- `{ kind: "figure", blockId, presentationDigest?, briefRevision? }` where
+  `blockId` matches `REVIEW_BLOCK_ID_PATTERN`
+  (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$`), `presentationDigest` is lowercase
+  64-hex, and `briefRevision` is a positive safe integer. Optional pins are
+  omitted when absent. Figure targets never accept raw HTML offsets or paths;
+  unknown fields such as `offset` report at `target.offset`.
 
 `normalizeReviewTarget(value, { lineCount })` rejects an unknown kind at
 `target.kind` and malformed numbers at the offending line field. Range
@@ -158,7 +164,8 @@ supplied it must be a non-negative safe integer and every line or range endpoint
 must be at most `lineCount`; `lineCount: 0` permits no line targets. Normalized
 targets carry only the fields for their kind. `normalizeReviewTarget` and
 `parseReviewComment` accept an optional `{ lineCount }` target option so nested
-comment targets enforce the same line bounds.
+comment targets enforce the same line bounds. Range and line rules are unchanged
+for text targets.
 
 ## Comments, suggestions, and tours
 
@@ -183,6 +190,69 @@ Human review evidence and settlement use these comments as documented in
 non-empty text). `parseReviewTourSteps` validates an array of steps whose
 `order` values are positive, unique, and strictly increasing. Targets and focus
 are normalized.
+
+### Anchor resolution
+
+`resolveReviewAnchor(target, context, { path })` is a pure resolver over
+supplied snapshots: it performs no storage, blob, git, or diff computation.
+`context` supplies optional `artifacts`, `briefs`, and `current`. Each artifact
+is a strict snapshot `{ artifactId, kind, contentRef, digest, revision, diff? }`
+whose optional `diff` is validated by `parseReviewDiffMetadata`. Each brief is
+validated by `parseReviewBrief`; identical repeated brief snapshots are
+deduplicated, while conflicting duplicate brief revisions are rejected.
+Duplicate artifact ids and duplicate artifact `contentRef`+`revision` pairs are
+rejected. Context issues are reported at `artifacts[i].*`, `briefs[i].*`, or
+`current.*`. A supplied `expected` pointer on a tour requires `context.current`
+for the staleness check; without `context.current` only the pointer shape is
+validated.
+
+A resolved anchor names exactly one target snapshot and returns
+`{ target, sourceKind, artifactId?, revision, digest, lineCount?, figureBlock? }`:
+
+- `file`, `line`, `range`, and `hunk` targets resolve only against supplied diff
+  metadata file entries. No matching entry fails at `<path>.path`; more than one
+  matching artifact file fails at `<path>.path` as ambiguous. A hunk id that is
+  unknown or belongs to another file path fails at `<path>.hunkId`. Line and
+  range targets are revalidated with the matched file's `lineCount`, so bounds
+  failures report at `<path>.line` or `<path>.startLine`/`<path>.endLine`.
+  Resolved artifact anchors carry `artifactId`, `revision`, `digest`, and
+  `lineCount`.
+- `section` targets resolve against heading blocks of supplied brief snapshots.
+  No match or more than one match fails at `<path>.heading`.
+- `figure` targets resolve by `blockId` only, never by raw HTML offset. When
+  `presentationDigest` or `briefRevision` is present it filters figure candidates
+  by the containing brief's `presentationDigest` or `revision`. A pin mismatch
+  fails at `<path>.presentationDigest` or `<path>.briefRevision` and names the
+  current brief revision and digest. Multiple matching brief snapshots without
+  an exact pin fail at `<path>.blockId` as ambiguous. Resolved figure anchors
+  carry the containing brief's `revision`, `presentationDigest`, and
+  `figureBlock`.
+
+### Stale revisions and comment validation
+
+`validateReviewCommentAnchor({ comment, expected, context, path })` validates a
+`ReviewRevisionPointer` at `expected.revision` and `expected.digest`, parses the
+anchored comment and its optional suggestion, and resolves its target through
+`resolveReviewAnchor` at `<path>.target`. It then compares `expected` with
+`context.current` when supplied, otherwise with the resolved anchor's revision
+and digest. A mismatch fails at `expected.revision` and/or `expected.digest`
+with a message naming the current revision; comments and suggestions written
+against a stale revision are rejected and never auto-rebased. The suggestion
+text keeps the size rule above. Malformed comments, targets, bounds, and
+suggestions retain their field-path issues.
+
+### Tour validation and atomicity
+
+`validateReviewTour({ steps, expected?, context, path })` validates all steps
+with `parseReviewTourSteps` first, then resolves every step target through the
+same anchor resolver at `<path>[i].target`. When `expected` is supplied it is
+validated and a stale pointer against `context.current` is rejected at
+`expected.revision`/`expected.digest`, naming the current revision. Every
+missing or ambiguous artifact or brief, line bound, hunk, section, and figure
+pin issue is collected with the offending step and field named. The call
+returns normalized steps only when there are zero issues; any issue returns
+`{ ok: false, issues }` with no partial valid tour, so a half-valid tour is
+never returned or persisted as valid.
 
 ## Diff metadata
 
@@ -223,10 +293,14 @@ no list size cap, message cap, or truncation.
 `ReviewBrief` uses schema `pi-workflows.review-brief.v1` and fields `schema`,
 `revision`, `blocks`, `presentationDigest`, and optional `hostFacts`. Blocks are
 strict paragraphs (`kind`, `text`), headings (`kind`, `text`), or figures
-(`kind`, `caption`, `contentRef`, `digest`, `mediaType`, `byteSize`). Figure
-blocks never inline large content: they reference content-addressed artifacts
-and must pass the content reference, digest, media type, and byte size checks.
-`presentationDigest` is the digest of canonical `{ schema, blocks }`, excluding
-`revision`, `presentationDigest`, and `hostFacts`. Changing any figure field
-changes the digest. `createReviewBrief` starts at revision 1 and
-`advanceReviewBrief` bumps only when the block payload changes.
+(`kind`, optional `blockId`, `caption`, `contentRef`, `digest`, `mediaType`,
+`byteSize`). Figure blocks never inline large content: they reference
+content-addressed artifacts and must pass the content reference, digest, media
+type, and byte size checks. Optional figure `blockId` values use
+`REVIEW_BLOCK_ID_PATTERN` and are unique within a brief; duplicate ids report at
+the later `brief.blocks[i].blockId`. Blocks without `blockId` keep the existing
+shape and digest. `presentationDigest` is the digest of canonical
+`{ schema, blocks }`, excluding `revision`, `presentationDigest`, and
+`hostFacts`. Changing any figure field changes the digest. `createReviewBrief`
+starts at revision 1 and `advanceReviewBrief` bumps only when the block payload
+changes.

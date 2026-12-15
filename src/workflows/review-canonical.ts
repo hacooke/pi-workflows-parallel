@@ -541,3 +541,4 @@ export function reviewTextByteLength(text: string): number {
 
 export const REVIEW_DIGEST_PATTERN = /^[0-9a-f]{64}$/u;
 export const REVIEW_CONTENT_REF_PATTERN = /^sha256:[0-9a-f]{64}$/u;
+export const REVIEW_BLOCK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/u;
