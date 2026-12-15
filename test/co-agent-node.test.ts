@@ -38,6 +38,7 @@ function childWithCoAgent() {
     nodes: {
       review: coAgent({
         role: "reviewer",
+        sessionKey: "review",
         skills: ["reviewer"],
         prompt: ({ input }) => `Review ${JSON.stringify(input)}`,
         projectCwd: "/repo",
@@ -75,6 +76,7 @@ describe("co-agent node composition", () => {
     const mounted = compiled.nodes["child/review"] as CoAgentNodeDefinition;
     expect(mounted.nodeType).toBe("co-agent");
     expect(mounted.role).toBe("reviewer");
+    expect(mounted.sessionKey).toBe("review");
     expect(mounted.skills).toEqual(["reviewer"]);
     expect(mounted.projectCwd).toBe("/repo");
     expect(mounted.allowedTools).toEqual(["read", "bash"]);
@@ -114,6 +116,7 @@ describe("co-agent node composition", () => {
       localNodeId: "review",
       timeoutMs: 120_000,
       role: "reviewer",
+      sessionKey: "review",
       projectCwd: "/repo",
       skills: ["reviewer"],
       reportSchema: { type: "object" },
@@ -125,6 +128,20 @@ describe("co-agent node composition", () => {
       onMissingReport: "remind",
       maxReportReminders: 2,
     });
+  });
+
+  it("rejects an invalid persistent sessionKey at definition time", () => {
+    for (const sessionKey of ["", ".", "..", "a/b", "has space"]) {
+      expect(() =>
+        coAgent({
+          role: "reviewer",
+          sessionKey,
+          prompt: () => "review",
+          projectCwd: "/repo",
+          reportData: "none",
+        }),
+      ).toThrow(/sessionKey/u);
+    }
   });
 
   it("reports a clear compose error for non-clonable backendOptions", () => {

@@ -433,6 +433,7 @@ CREATE TABLE co_agent_attempts (
   attempt_id TEXT PRIMARY KEY REFERENCES node_attempts(attempt_id) ON DELETE CASCADE,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
   node_id TEXT NOT NULL,
+  session_key TEXT CHECK (session_key IS NULL OR length(session_key) > 0),
   backend_id TEXT,
   terminal_name TEXT NOT NULL,
   inbox_key TEXT,
@@ -470,6 +471,21 @@ CREATE TABLE co_agent_attempts (
 
 CREATE INDEX co_agent_attempts_run_node_idx
   ON co_agent_attempts(run_id, node_id, updated_at DESC);
+CREATE UNIQUE INDEX co_agent_attempts_active_session_idx
+  ON co_agent_attempts(run_id, session_key)
+  WHERE session_key IS NOT NULL AND launch_status <> 'closed';
+
+CREATE TABLE co_agent_sessions (
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  session_key TEXT NOT NULL CHECK (length(session_key) > 0),
+  node_id TEXT NOT NULL CHECK (length(node_id) > 0),
+  pi_session_id TEXT NOT NULL CHECK (length(pi_session_id) > 0),
+  pi_session_file TEXT CHECK (pi_session_file IS NULL OR length(pi_session_file) > 0),
+  session_dir TEXT NOT NULL CHECK (length(session_dir) > 0),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (run_id, session_key)
+) STRICT;
 -- NULL means not configured; zero is an explicitly unlimited timeout.
 CREATE TABLE attempt_active_intervals (
   attempt_id TEXT NOT NULL REFERENCES node_attempts(attempt_id) ON DELETE CASCADE,
@@ -525,7 +541,13 @@ CREATE TABLE session_segments (
   finished_at INTEGER,
   UNIQUE (run_id, capture_key),
   CHECK (
-    (kind = 'child' AND attempt_id IS NOT NULL AND node_id IS NOT NULL)
+    (
+      kind = 'child' AND node_id IS NOT NULL AND (
+        (attempt_id IS NOT NULL AND capture_key IS NOT NULL AND capture_key LIKE 'child:%')
+        OR
+        (attempt_id IS NULL AND capture_key IS NOT NULL AND capture_key LIKE 'child-session:%')
+      )
+    )
     OR
     (kind <> 'child' AND attempt_id IS NULL AND node_id IS NULL)
   )

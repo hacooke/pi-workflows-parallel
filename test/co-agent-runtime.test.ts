@@ -181,6 +181,8 @@ type StoreCalls = {
   ambiguous: CoAgentAmbiguousRequest[];
   openLookups: string[];
   imports: CoAgentSessionImportRequest[];
+  sessions: string[];
+  ensuredSessions: Array<Record<string, unknown>>;
 };
 
 /**
@@ -216,13 +218,56 @@ function createFakeStore(
     ambiguous: [],
     openLookups: [],
     imports: [],
+    sessions: [],
+    ensuredSessions: [],
   };
   let row: CoAgentAttemptRecord | undefined = options.existing;
   // The real store read: every non-closed row of the run. A close removes the
   // row, so terminal-run cleanup sees the effect of its own writes.
   const openRows: CoAgentAttemptRecord[] | undefined =
     options.open === undefined ? undefined : [...options.open];
+  let sessionRow:
+    | {
+        runId: string;
+        sessionKey: string;
+        nodeId: string;
+        piSessionId: string;
+        piSessionFile?: string;
+        sessionDir: string;
+        createdAt: number;
+        updatedAt: number;
+      }
+    | undefined;
   const store: CoAgentRuntimeStore = {
+    findCoAgentSession: (_runId, sessionKey) => {
+      calls.sessions.push(sessionKey);
+      return sessionRow?.sessionKey === sessionKey ? sessionRow : undefined;
+    },
+    ensureCoAgentSession: (_runId, request) => {
+      calls.ensuredSessions.push(request as unknown as Record<string, unknown>);
+      if (sessionRow === undefined) {
+        sessionRow = {
+          runId: _runId,
+          sessionKey: request.sessionKey,
+          nodeId: request.nodeId,
+          piSessionId: request.piSessionId,
+          ...(request.piSessionFile === undefined ? {} : { piSessionFile: request.piSessionFile }),
+          sessionDir: request.sessionDir,
+          createdAt: 0,
+          updatedAt: 0,
+        };
+      } else {
+        if (sessionRow.nodeId !== request.nodeId) {
+          throw new Error(
+            `Co-agent persistent session ${request.sessionKey} in run ${_runId} belongs to node ${sessionRow.nodeId}, not node ${request.nodeId}; one node owns each sessionKey within a run`,
+          );
+        }
+        if (request.piSessionFile !== undefined && sessionRow.piSessionFile === undefined) {
+          sessionRow = { ...sessionRow, piSessionFile: request.piSessionFile };
+        }
+      }
+      return sessionRow;
+    },
     beginCoAgentLaunch: (_runId, request) => {
       calls.begin.push(request);
       // Same precondition as the durable store: one launch record per attempt.
@@ -230,8 +275,10 @@ function createFakeStore(
         throw new Error(`Co-agent attempt already recorded a launch: ${request.attemptId}`);
       }
       row = attemptRecord(request, {
+        ...(request.sessionKey === undefined ? {} : { sessionKey: request.sessionKey }),
         ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
         ...(request.sessionDir === undefined ? {} : { sessionDir: request.sessionDir }),
+        ...(request.sessionFile === undefined ? {} : { sessionFile: request.sessionFile }),
       });
       return row;
     },
@@ -248,6 +295,11 @@ function createFakeStore(
     recordCoAgentSessionIdentity: (_runId, request) => {
       calls.identities.push(request);
       if (options.identityThrow !== undefined) throw options.identityThrow;
+      if (row?.sessionKey !== undefined && request.sessionFile !== undefined) {
+        if (sessionRow !== undefined && sessionRow.piSessionFile === undefined) {
+          sessionRow = { ...sessionRow, piSessionFile: request.sessionFile };
+        }
+      }
       row = {
         ...(row ?? attemptRecord({ attemptId: request.attemptId, terminalName: CHILD_KEY })),
         sessionId: request.sessionId,

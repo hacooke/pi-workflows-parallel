@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeAttemptTime, closeRunTime } from "../state/attempt-time.js";
 import {
+  assertCoAgentSessionKey,
   coAgentAdoptedInboxKey,
   coAgentProofIsStale,
   coAgentRunClaim,
+  coAgentSessionResumeCommand,
   coAgentTerminalMatchesAttempt,
   isCoAgentAttemptLaunchStatus,
   isCoAgentAttemptReportState,
@@ -131,6 +133,8 @@ export function encodeSessionSegmentKey(ref: WorkflowSessionSegmentRef): string 
         throw new Error("Child session segment requires a non-empty node attempt id");
       }
       return `child:${ref.attemptId}`;
+    case "childSession":
+      return `child-session:${assertCoAgentSessionKey(ref.sessionKey, "session segment key")}`;
   }
 }
 
@@ -147,8 +151,17 @@ export function decodeSessionSegmentKey(key: string | undefined): WorkflowSessio
   if (key.startsWith("child:") && key.length > "child:".length) {
     return { kind: "child", attemptId: key.slice("child:".length) };
   }
+  if (key.startsWith("child-session:") && key.length > "child-session:".length) {
+    return {
+      kind: "childSession",
+      sessionKey: assertCoAgentSessionKey(
+        key.slice("child-session:".length),
+        "session segment key",
+      ),
+    };
+  }
   throw new Error(
-    `Invalid session segment key ${JSON.stringify(key)}: expected undefined, 'postWorkflow', 'postWorkflow:<captureKey>', 'origin:<captureKey>', or 'child:<nodeAttemptId>'`,
+    `Invalid session segment key ${JSON.stringify(key)}: expected undefined, 'postWorkflow', 'postWorkflow:<captureKey>', 'origin:<captureKey>', 'child:<nodeAttemptId>', or 'child-session:<sessionKey>'`,
   );
 }
 
@@ -193,6 +206,7 @@ const FOLLOW_UP_ROW_SELECT = `
 
 const CO_AGENT_ATTEMPT_SELECT = `
   SELECT ca.attempt_id AS attemptId, ca.run_id AS runId, ca.node_id AS nodeId,
+         ca.session_key AS sessionKey,
          ca.backend_id AS backendId, ca.terminal_name AS terminalName, ca.inbox_key AS inboxKey,
          ca.orchestrator_key AS orchestratorKey, ca.launch_status AS launchStatus,
          ca.session_id AS sessionId, ca.session_dir AS sessionDir, ca.session_file AS sessionFile,
@@ -202,6 +216,12 @@ const CO_AGENT_ATTEMPT_SELECT = `
          ca.spawned_at AS spawnedAt, ca.updated_at AS updatedAt
   FROM co_agent_attempts ca
   JOIN node_attempts na ON na.attempt_id = ca.attempt_id`;
+
+const CO_AGENT_SESSION_SELECT = `
+  SELECT run_id AS runId, session_key AS sessionKey, node_id AS nodeId,
+         pi_session_id AS piSessionId, pi_session_file AS piSessionFile,
+         session_dir AS sessionDir, created_at AS createdAt, updated_at AS updatedAt
+  FROM co_agent_sessions`;
 
 export function workflowStateDatabasePath(homeDir?: string): string {
   return workflowStatePath(homeDir);
@@ -238,6 +258,8 @@ export type CoAgentAttemptRecord = {
   inboxKey?: string;
   orchestratorKey: string;
   launchStatus: CoAgentLaunchStatus;
+  /** Persistent role session key shared across attempts, when authored (HCO-110). */
+  sessionKey?: string;
   /** Deterministic child Pi session id of this attempt (HCO-99). */
   sessionId?: string;
   /** Absolute child Pi session directory of this attempt. */
@@ -251,6 +273,28 @@ export type CoAgentAttemptRecord = {
   lastReminderAt?: number;
   spawnedAt?: number;
   updatedAt: number;
+};
+
+/** Durable mapping of one run role sessionKey to its child Pi session (HCO-110). */
+export type CoAgentSessionRecord = {
+  runId: string;
+  sessionKey: string;
+  nodeId: string;
+  piSessionId: string;
+  piSessionFile?: string;
+  sessionDir: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+/** Reserve or revisit the durable row of one persistent role session. */
+export type CoAgentEnsureSessionRequest = {
+  attemptId: string;
+  nodeId: string;
+  sessionKey: string;
+  piSessionId: string;
+  sessionDir: string;
+  piSessionFile?: string;
 };
 
 /** The first accepted terminal report for a co-agent attempt. */
@@ -289,6 +333,10 @@ export type CoAgentBeginLaunchRequest = {
    */
   sessionId?: string;
   sessionDir?: string;
+  /** Persistent role session key when this attempt reuses a role session (HCO-110). */
+  sessionKey?: string;
+  /** Saved Pi session file this persistent attempt resumes, when already known. */
+  sessionFile?: string;
 };
 
 /**
@@ -409,6 +457,7 @@ export function coAgentAttemptRowInput(record: CoAgentAttemptRecord): CoAgentAtt
     orchestratorKey: record.orchestratorKey,
     ...(record.backendId === undefined ? {} : { backendId: record.backendId }),
     ...(record.report === undefined ? {} : { reportState: record.report.state }),
+    ...(record.sessionKey === undefined ? {} : { sessionKey: record.sessionKey }),
     ...(record.sessionId === undefined ? {} : { sessionId: record.sessionId }),
     ...(record.sessionDir === undefined ? {} : { sessionDir: record.sessionDir }),
     ...(record.sessionFile === undefined ? {} : { sessionFile: record.sessionFile }),
@@ -537,6 +586,16 @@ export interface WorkflowExecutionStore {
     runId: string,
     request: CoAgentSessionImportRequest,
   ): CoAgentSessionImportResult | Promise<CoAgentSessionImportResult>;
+  /** Reads the durable mapping of one run role sessionKey (HCO-110). */
+  findCoAgentSession(
+    runId: string,
+    sessionKey: string,
+  ): CoAgentSessionRecord | undefined | Promise<CoAgentSessionRecord | undefined>;
+  /** Creates or confirms the durable mapping of one run role sessionKey (HCO-110). */
+  ensureCoAgentSession(
+    runId: string,
+    request: CoAgentEnsureSessionRequest,
+  ): CoAgentSessionRecord | Promise<CoAgentSessionRecord>;
   /** Records that an existing co-agent worker was adopted instead of spawned. */
   markCoAgentAdopted(
     runId: string,
@@ -618,6 +677,7 @@ type CoAgentAttemptRow = {
   attemptId: string;
   runId: string;
   nodeId: string;
+  sessionKey: string | null;
   backendId: string | null;
   terminalName: string;
   inboxKey: string | null;
@@ -634,6 +694,17 @@ type CoAgentAttemptRow = {
   reminderCount: number;
   lastReminderAt: number | null;
   spawnedAt: number | null;
+  updatedAt: number;
+};
+
+type CoAgentSessionRow = {
+  runId: string;
+  sessionKey: string;
+  nodeId: string;
+  piSessionId: string;
+  piSessionFile: string | null;
+  sessionDir: string;
+  createdAt: number;
   updatedAt: number;
 };
 
@@ -819,6 +890,9 @@ export type SessionCaptureSegment = {
   attemptId: string | null;
   nodeId: string | null;
   sessionId: string;
+  sessionKey: string | null;
+  sessionFile: string | null;
+  sessionResumeCommand: string | null;
   binding: WorkflowSessionBinding | null;
   entries: WorkflowSessionEntryRecord[];
   events: WorkflowSessionEventRecord[];
@@ -1239,15 +1313,128 @@ export class WorkflowRunStore {
       );
   }
 
+  /** Reads the durable mapping of one run role sessionKey (HCO-110). */
+  findCoAgentSession(runId: string, sessionKey: string): CoAgentSessionRecord | undefined {
+    assertValidRunId(runId);
+    const key = assertCoAgentSessionKey(sessionKey, "session key");
+    const row = this.coAgentSessionRow(runId, key);
+    return row === undefined ? undefined : this.coAgentSessionRecord(row);
+  }
+
+  /**
+   * Creates or confirms the durable mapping of one run role sessionKey. A
+   * claim-fenced write: a new row records one `co_agent_session` event and
+   * revision, while an identical revisit writes nothing. Conflicting node,
+   * session id, directory, or file are refused because rebinding would point a
+   * later attempt at another node's or session's conversation.
+   */
+  ensureCoAgentSession(runId: string, request: CoAgentEnsureSessionRequest): CoAgentSessionRecord {
+    assertValidRunId(runId);
+    assertCoAgentText(request.attemptId, "co-agent attempt id");
+    assertCoAgentText(request.nodeId, "co-agent node id");
+    const sessionKey = assertCoAgentSessionKey(request.sessionKey, "session key");
+    const parsed = normalizeSessionIdentity({
+      sessionId: request.piSessionId,
+      sessionDir: request.sessionDir,
+      ...(request.piSessionFile === undefined ? {} : { sessionFile: request.piSessionFile }),
+    });
+    if (!parsed.ok) throw new Error(parsed.error);
+    const identity = parsed.value;
+    return this.state.transaction(() => {
+      const attempt = this.requireNodeAttemptIdentity(request.attemptId);
+      if (attempt.runId !== runId || attempt.nodeId !== request.nodeId) {
+        throw new Error(
+          `Co-agent attempt ${request.attemptId} does not belong to ${runId}/${request.nodeId}`,
+        );
+      }
+      const existing = this.coAgentSessionRow(runId, sessionKey);
+      if (existing !== undefined) {
+        this.assertCoAgentSessionMatches(existing, {
+          nodeId: request.nodeId,
+          piSessionId: identity.sessionId,
+          sessionDir: identity.sessionDir,
+          ...(identity.sessionFile === undefined ? {} : { piSessionFile: identity.sessionFile }),
+        });
+        const nextFile = existing.piSessionFile ?? identity.sessionFile;
+        if (existing.piSessionFile !== null || nextFile === undefined) {
+          return this.coAgentSessionRecord(existing);
+        }
+        this.commitCoAgentTransition({
+          runId,
+          nodeId: request.nodeId,
+          attemptId: request.attemptId,
+          type: "co_agent_session",
+          payload: {
+            sessionKey,
+            piSessionId: identity.sessionId,
+            sessionDir: identity.sessionDir,
+            piSessionFile: nextFile,
+            updated: true,
+          },
+          apply: (now) => {
+            this.state.connection
+              .prepare(
+                `UPDATE co_agent_sessions
+                 SET pi_session_file = ?, updated_at = ?
+                 WHERE run_id = ? AND session_key = ? AND pi_session_file IS NULL`,
+              )
+              .run(nextFile, now, runId, sessionKey);
+          },
+        });
+        return this.requireCoAgentSession(runId, sessionKey);
+      }
+      this.commitCoAgentTransition({
+        runId,
+        nodeId: request.nodeId,
+        attemptId: request.attemptId,
+        type: "co_agent_session",
+        payload: {
+          sessionKey,
+          piSessionId: identity.sessionId,
+          sessionDir: identity.sessionDir,
+          piSessionFile: identity.sessionFile ?? null,
+        },
+        apply: (now) => {
+          this.state.connection
+            .prepare(
+              `INSERT INTO co_agent_sessions(
+                 run_id, session_key, node_id, pi_session_id, pi_session_file, session_dir,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              runId,
+              sessionKey,
+              request.nodeId,
+              identity.sessionId,
+              identity.sessionFile ?? null,
+              identity.sessionDir,
+              now,
+              now,
+            );
+        },
+      });
+      return this.requireCoAgentSession(runId, sessionKey);
+    });
+  }
+
   /**
    * Records the launch intent before the backend is asked to spawn. The row is the durable proof that
    * a worker may exist, so a resumed runner can adopt it instead of spawning a duplicate.
    */
   beginCoAgentLaunch(runId: string, request: CoAgentBeginLaunchRequest): CoAgentAttemptRecord {
+    assertValidRunId(runId);
     assertCoAgentText(request.attemptId, "co-agent attempt id");
     assertCoAgentText(request.nodeId, "co-agent node id");
     assertCoAgentText(request.terminalName, "co-agent terminal name");
     assertCoAgentText(request.orchestratorKey, "co-agent orchestrator key");
+    const sessionKey =
+      request.sessionKey === undefined
+        ? undefined
+        : assertCoAgentSessionKey(request.sessionKey, "session key");
+    if (request.sessionFile !== undefined && sessionKey === undefined) {
+      throw new Error("Co-agent launch sessionFile requires a persistent sessionKey");
+    }
     const session = this.coAgentSessionColumns(request);
     return this.state.transaction(() => {
       const attempt = this.requireNodeAttemptIdentity(request.attemptId);
@@ -1259,6 +1446,39 @@ export class WorkflowRunStore {
       if (this.coAgentAttemptRow(request.attemptId) !== undefined) {
         throw new Error(`Co-agent attempt already recorded a launch: ${request.attemptId}`);
       }
+      let sessionFile = null as string | null;
+      if (sessionKey !== undefined) {
+        const sessionRow = this.coAgentSessionRow(runId, sessionKey);
+        if (sessionRow === undefined) {
+          throw new Error(
+            `Co-agent launch for attempt ${request.attemptId} requires the recorded persistent session row for run ${runId} sessionKey ${sessionKey}`,
+          );
+        }
+        this.assertCoAgentSessionMatches(sessionRow, {
+          nodeId: request.nodeId,
+          piSessionId: session.sessionId ?? "",
+          sessionDir: session.sessionDir ?? "",
+          ...(request.sessionFile === undefined ? {} : { piSessionFile: request.sessionFile }),
+        });
+        if (request.sessionFile !== undefined && sessionRow.piSessionFile !== request.sessionFile) {
+          throw new Error(
+            `Co-agent session ${sessionKey} records Pi session file ${sessionRow.piSessionFile ?? "<none>"}; launch cannot use ${request.sessionFile}`,
+          );
+        }
+        sessionFile = sessionRow.piSessionFile;
+        const other = this.state.connection
+          .prepare(
+            `SELECT attempt_id AS attemptId FROM co_agent_attempts
+             WHERE run_id = ? AND session_key = ? AND launch_status <> 'closed'
+               AND attempt_id <> ? LIMIT 1`,
+          )
+          .get(runId, sessionKey, request.attemptId) as { attemptId?: unknown } | undefined;
+        if (typeof other?.attemptId === "string") {
+          throw new Error(
+            `Co-agent session ${sessionKey} in run ${runId} already has an open attempt ${other.attemptId}; one active attempt per sessionKey is allowed`,
+          );
+        }
+      }
       this.commitCoAgentTransition({
         runId,
         nodeId: request.nodeId,
@@ -1269,24 +1489,28 @@ export class WorkflowRunStore {
           orchestratorKey: request.orchestratorKey,
           sessionId: session.sessionId,
           sessionDir: session.sessionDir,
+          ...(sessionKey === undefined ? {} : { sessionKey }),
+          ...(sessionFile === null ? {} : { sessionFile }),
         },
         apply: (now) => {
           this.state.connection
             .prepare(
               `INSERT INTO co_agent_attempts(
-                 attempt_id, run_id, node_id, backend_id, terminal_name, inbox_key,
+                 attempt_id, run_id, node_id, session_key, backend_id, terminal_name, inbox_key,
                  orchestrator_key, session_id, session_dir, session_file, launch_status,
                  error, spawned_at, updated_at
-               ) VALUES (?, ?, ?, NULL, ?, NULL, ?, ?, ?, NULL, 'launching', NULL, NULL, ?)`,
+               ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, 'launching', NULL, NULL, ?)`,
             )
             .run(
               request.attemptId,
               runId,
               request.nodeId,
+              sessionKey ?? null,
               request.terminalName,
               request.orchestratorKey,
               session.sessionId,
               session.sessionDir,
+              sessionFile,
               now,
             );
         },
@@ -1390,11 +1614,50 @@ export class WorkflowRunStore {
           `Co-agent attempt ${request.attemptId} already records child session directory ${current.sessionDir}; one attempt owns one session directory, so ${identity.sessionDir} was not recorded`,
         );
       }
+      if (
+        current.sessionKey !== undefined &&
+        identity.sessionFile !== undefined &&
+        current.sessionFile !== undefined &&
+        current.sessionFile !== identity.sessionFile
+      ) {
+        throw new Error(
+          `Co-agent attempt ${request.attemptId} already records Pi session file ${current.sessionFile}; ${identity.sessionFile} cannot rebind the persistent session`,
+        );
+      }
       const sessionFile = identity.sessionFile ?? current.sessionFile;
+      let persistentRow: CoAgentSessionRow | undefined;
+      if (current.sessionKey !== undefined) {
+        persistentRow = this.coAgentSessionRow(runId, current.sessionKey);
+        if (persistentRow === undefined) {
+          throw new Error(
+            `Co-agent attempt ${request.attemptId} names persistent session ${current.sessionKey} but no co-agent session row exists for run ${runId}`,
+          );
+        }
+        this.assertCoAgentSessionMatches(persistentRow, {
+          nodeId: current.nodeId,
+          piSessionId: identity.sessionId,
+          sessionDir: identity.sessionDir,
+          ...(identity.sessionFile === undefined ? {} : { piSessionFile: identity.sessionFile }),
+        });
+        if (
+          identity.sessionFile !== undefined &&
+          persistentRow.piSessionFile !== null &&
+          persistentRow.piSessionFile !== identity.sessionFile
+        ) {
+          throw new Error(
+            `Co-agent persistent session ${current.sessionKey} already records Pi session file ${persistentRow.piSessionFile}; ${identity.sessionFile} cannot rebind it`,
+          );
+        }
+      }
+      const persistentFileChange =
+        persistentRow !== undefined &&
+        persistentRow.piSessionFile === null &&
+        sessionFile !== undefined;
       if (
         current.sessionId === identity.sessionId &&
         current.sessionDir === identity.sessionDir &&
-        current.sessionFile === sessionFile
+        current.sessionFile === sessionFile &&
+        !persistentFileChange
       ) {
         return current;
       }
@@ -1407,6 +1670,7 @@ export class WorkflowRunStore {
           sessionId: identity.sessionId,
           sessionDir: identity.sessionDir,
           sessionFile: sessionFile ?? null,
+          ...(current.sessionKey === undefined ? {} : { sessionKey: current.sessionKey }),
         },
         apply: (now) => {
           this.state.connection
@@ -1422,6 +1686,15 @@ export class WorkflowRunStore {
               now,
               request.attemptId,
             );
+          if (current.sessionKey !== undefined && sessionFile !== undefined) {
+            this.state.connection
+              .prepare(
+                `UPDATE co_agent_sessions
+                 SET pi_session_file = ?, updated_at = ?
+                 WHERE run_id = ? AND session_key = ? AND pi_session_file IS NULL`,
+              )
+              .run(sessionFile, now, runId, current.sessionKey);
+          }
         },
       });
       return this.requireCoAgentAttempt(request.attemptId);
@@ -1443,12 +1716,12 @@ export class WorkflowRunStore {
     assertCoAgentText(request.attemptId, "co-agent import attempt id");
     assertCoAgentText(request.segmentKey, "co-agent import segment key");
     const ref = decodeSessionSegmentKey(request.segmentKey);
-    if (ref.kind !== "child") {
+    if (ref.kind !== "child" && ref.kind !== "childSession") {
       throw new Error(
         `Co-agent session import requires a child segment key, got ${JSON.stringify(request.segmentKey)}`,
       );
     }
-    if (ref.attemptId !== request.attemptId) {
+    if (ref.kind === "child" && ref.attemptId !== request.attemptId) {
       throw new Error(
         `Co-agent session segment ${request.segmentKey} does not belong to attempt ${request.attemptId}`,
       );
@@ -1458,6 +1731,17 @@ export class WorkflowRunStore {
       if (attempt.sessionId === undefined || attempt.sessionDir === undefined) {
         throw new Error(
           `Co-agent attempt ${request.attemptId} has no recorded child Pi session identity`,
+        );
+      }
+      if (attempt.sessionKey !== undefined) {
+        if (ref.kind !== "childSession" || ref.sessionKey !== attempt.sessionKey) {
+          throw new Error(
+            `Co-agent persistent attempt ${request.attemptId} requires segment ${`child-session:${attempt.sessionKey}`}, got ${JSON.stringify(request.segmentKey)}`,
+          );
+        }
+      } else if (ref.kind !== "child") {
+        throw new Error(
+          `Co-agent session segment ${request.segmentKey} does not belong to attempt ${request.attemptId}; a non-persistent attempt requires child:${request.attemptId}`,
         );
       }
       const nodeId = this.nodeIdForAttempt(runId, request.attemptId);
@@ -1470,11 +1754,7 @@ export class WorkflowRunStore {
       const imported = this.state.transaction(() => {
         this.assertSessionWriteAuthority(runId);
         const segment = this.ensureSegment(runId, request.segmentKey);
-        if (
-          segment.kind !== "child" ||
-          segment.attemptId !== request.attemptId ||
-          segment.sessionId !== attempt.sessionId
-        ) {
+        if (!this.coAgentImportSegmentMatches(segment, attempt, nodeId, request.segmentKey)) {
           throw new Error(
             `Co-agent session segment ${request.segmentKey} does not match attempt ${request.attemptId}`,
           );
@@ -1536,6 +1816,28 @@ export class WorkflowRunStore {
       );
     }
     return row.nodeId;
+  }
+
+  private coAgentImportSegmentMatches(
+    segment: SegmentRow,
+    attempt: CoAgentAttemptRecord,
+    nodeId: string,
+    segmentKey: string,
+  ): boolean {
+    if (segment.kind !== "child" || segment.nodeId !== nodeId) return false;
+    if (attempt.sessionKey !== undefined) {
+      return (
+        segment.attemptId === null &&
+        segment.sessionId === attempt.sessionId &&
+        segment.captureKey === `child-session:${attempt.sessionKey}` &&
+        segmentKey === `child-session:${attempt.sessionKey}`
+      );
+    }
+    return (
+      segment.attemptId === attempt.attemptId &&
+      segment.sessionId === attempt.sessionId &&
+      segment.captureKey === `child:${attempt.attemptId}`
+    );
   }
 
   private applyCoAgentCaptureBatches(input: {
@@ -2259,9 +2561,73 @@ export class WorkflowRunStore {
     const parsed = normalizeSessionIdentity({
       sessionId: request.sessionId ?? "",
       sessionDir: request.sessionDir ?? "",
+      ...(request.sessionFile === undefined ? {} : { sessionFile: request.sessionFile }),
     });
     if (!parsed.ok) throw new Error(parsed.error);
     return { sessionId: parsed.value.sessionId, sessionDir: parsed.value.sessionDir };
+  }
+
+  private coAgentSessionRow(runId: string, sessionKey: string): CoAgentSessionRow | undefined {
+    const row = this.state.connection
+      .prepare(`${CO_AGENT_SESSION_SELECT} WHERE run_id = ? AND session_key = ?`)
+      .get(runId, sessionKey);
+    return isCoAgentSessionRow(row) ? row : undefined;
+  }
+
+  private requireCoAgentSession(runId: string, sessionKey: string): CoAgentSessionRecord {
+    const row = this.coAgentSessionRow(runId, sessionKey);
+    if (row === undefined) {
+      throw new Error(`Co-agent session row is missing for run ${runId} sessionKey ${sessionKey}`);
+    }
+    return this.coAgentSessionRecord(row);
+  }
+
+  private coAgentSessionRecord(row: CoAgentSessionRow): CoAgentSessionRecord {
+    return {
+      runId: row.runId,
+      sessionKey: row.sessionKey,
+      nodeId: row.nodeId,
+      piSessionId: row.piSessionId,
+      ...(row.piSessionFile === null ? {} : { piSessionFile: row.piSessionFile }),
+      sessionDir: row.sessionDir,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  private assertCoAgentSessionMatches(
+    row: CoAgentSessionRow,
+    expected: {
+      nodeId: string;
+      piSessionId: string;
+      sessionDir: string;
+      piSessionFile?: string;
+    },
+  ): void {
+    if (row.nodeId !== expected.nodeId) {
+      throw new Error(
+        `Co-agent persistent session ${row.sessionKey} in run ${row.runId} belongs to node ${row.nodeId}, not node ${expected.nodeId}; one node owns each sessionKey within a run`,
+      );
+    }
+    if (row.piSessionId !== expected.piSessionId) {
+      throw new Error(
+        `Co-agent persistent session ${row.sessionKey} in run ${row.runId} records child session id ${row.piSessionId}; ${expected.piSessionId} cannot rebind it`,
+      );
+    }
+    if (row.sessionDir !== expected.sessionDir) {
+      throw new Error(
+        `Co-agent persistent session ${row.sessionKey} in run ${row.runId} records session directory ${row.sessionDir}; ${expected.sessionDir} cannot rebind it`,
+      );
+    }
+    if (
+      expected.piSessionFile !== undefined &&
+      row.piSessionFile !== null &&
+      row.piSessionFile !== expected.piSessionFile
+    ) {
+      throw new Error(
+        `Co-agent persistent session ${row.sessionKey} in run ${row.runId} records Pi session file ${row.piSessionFile}; ${expected.piSessionFile} cannot rebind it`,
+      );
+    }
   }
 
   private requireNodeAttemptIdentity(attemptId: string): NodeAttemptIdentityRow {
@@ -2306,6 +2672,7 @@ export class WorkflowRunStore {
       ...(row.inboxKey === null ? {} : { inboxKey: row.inboxKey }),
       orchestratorKey: row.orchestratorKey,
       launchStatus: row.launchStatus,
+      ...(row.sessionKey === null ? {} : { sessionKey: row.sessionKey }),
       ...(row.sessionId === null ? {} : { sessionId: row.sessionId }),
       ...(row.sessionDir === null ? {} : { sessionDir: row.sessionDir }),
       ...(row.sessionFile === null ? {} : { sessionFile: row.sessionFile }),
@@ -3406,10 +3773,13 @@ export class WorkflowRunStore {
         }
         const now = Date.parse(binding.boundAt);
         const bindingHash = this.state.putJson(binding, now);
-        const segmentSessionId = ref.kind === "child" ? identity.sessionId : binding.piSessionId;
+        const segmentSessionId =
+          ref.kind === "child" || ref.kind === "childSession"
+            ? identity.sessionId
+            : binding.piSessionId;
         if (segmentSessionId === null) {
           throw new Error(
-            `Child session segment has no recorded Pi session id: ${identity.attemptId ?? "unknown"}`,
+            `Child session segment has no recorded Pi session id: ${identity.attemptId ?? "persistent session"}`,
           );
         }
         this.insertSegmentRow(runId, identity, segmentSessionId, bindingHash, now);
@@ -3831,7 +4201,13 @@ export class WorkflowRunStore {
       this.assertSessionWriteAuthority(runId);
       const segment = this.ensureSegment(runId, segmentKey);
       if (segment.status === "failed" && capture.status !== "failed") return;
-      if (segment.status === "complete" && capture.status !== "complete") return;
+      if (
+        segment.status === "complete" &&
+        capture.status !== "complete" &&
+        !isSharedChildSessionSegment(segment)
+      ) {
+        return;
+      }
       const now = Date.now();
       const failureHash =
         capture.failure === undefined ? null : this.state.putJson(capture.failure, now);
@@ -5719,6 +6095,22 @@ export class WorkflowRunStore {
         segmentId,
       };
     }
+    if (ref.kind === "childSession") {
+      const session = this.coAgentSessionRow(runId, ref.sessionKey);
+      if (session === undefined) {
+        throw new Error(
+          `Persistent child session segment ${ref.sessionKey} has no recorded co-agent session row for workflow run ${runId}`,
+        );
+      }
+      return {
+        kind: "child",
+        captureKey: `child-session:${ref.sessionKey}`,
+        attemptId: null,
+        nodeId: session.nodeId,
+        sessionId: session.piSessionId,
+        segmentId,
+      };
+    }
     const attempt = this.state.connection
       .prepare("SELECT node_id AS nodeId FROM node_attempts WHERE attempt_id = ? AND run_id = ?")
       .get(ref.attemptId, runId);
@@ -5889,8 +6281,30 @@ export class WorkflowRunStore {
       attemptId: segment.attemptId,
       nodeId: segment.nodeId,
       sessionId: segment.sessionId,
+      ...this.segmentSessionProjection(segment),
       session: capture,
       integrity,
+    };
+  }
+
+  /** Persistent key, saved file, and resume command for a child segment. */
+  private segmentSessionProjection(segment: SegmentRow): {
+    sessionKey: string | null;
+    sessionFile: string | null;
+    sessionResumeCommand: string | null;
+  } {
+    let sessionKey: string | null = null;
+    let sessionFile: string | null = null;
+    if (segment.kind === "child" && segment.captureKey?.startsWith("child-session:")) {
+      sessionKey = segment.captureKey.slice("child-session:".length);
+      sessionFile = this.coAgentSessionRow(segment.runId, sessionKey)?.piSessionFile ?? null;
+    } else if (segment.kind === "child" && segment.attemptId !== null) {
+      sessionFile = this.coAgentAttemptRow(segment.attemptId)?.sessionFile ?? null;
+    }
+    return {
+      sessionKey,
+      sessionFile,
+      sessionResumeCommand: sessionFile === null ? null : coAgentSessionResumeCommand(sessionFile),
     };
   }
 
@@ -5966,6 +6380,7 @@ export class WorkflowRunStore {
       attemptId: segment.attemptId,
       nodeId: segment.nodeId,
       sessionId: segment.sessionId,
+      ...this.segmentSessionProjection(segment),
       binding,
       entries,
       events,
@@ -6455,6 +6870,7 @@ function isCoAgentAttemptRow(value: unknown): value is CoAgentAttemptRow {
     typeof value.attemptId === "string" &&
     typeof value.runId === "string" &&
     typeof value.nodeId === "string" &&
+    (typeof value.sessionKey === "string" || value.sessionKey === null) &&
     (typeof value.backendId === "string" || value.backendId === null) &&
     typeof value.terminalName === "string" &&
     (typeof value.inboxKey === "string" || value.inboxKey === null) &&
@@ -6468,6 +6884,20 @@ function isCoAgentAttemptRow(value: unknown): value is CoAgentAttemptRow {
     typeof value.reminderCount === "number" &&
     (typeof value.lastReminderAt === "number" || value.lastReminderAt === null) &&
     (typeof value.spawnedAt === "number" || value.spawnedAt === null) &&
+    typeof value.updatedAt === "number"
+  );
+}
+
+function isCoAgentSessionRow(value: unknown): value is CoAgentSessionRow {
+  return (
+    isRecord(value) &&
+    typeof value.runId === "string" &&
+    typeof value.sessionKey === "string" &&
+    typeof value.nodeId === "string" &&
+    typeof value.piSessionId === "string" &&
+    (typeof value.piSessionFile === "string" || value.piSessionFile === null) &&
+    typeof value.sessionDir === "string" &&
+    typeof value.createdAt === "number" &&
     typeof value.updatedAt === "number"
   );
 }
@@ -6535,6 +6965,9 @@ function emptySegment(): SessionCaptureSegment {
     attemptId: null,
     nodeId: null,
     sessionId: "",
+    sessionKey: null,
+    sessionFile: null,
+    sessionResumeCommand: null,
     binding: null,
     entries: [],
     events: [],
@@ -6545,6 +6978,10 @@ function emptySegment(): SessionCaptureSegment {
 
 function isPrimaryOriginSegment(segment: SegmentRow): boolean {
   return segment.kind === "origin" && segment.captureKey === null;
+}
+
+function isSharedChildSessionSegment(segment: SegmentRow): boolean {
+  return segment.kind === "child" && segment.captureKey?.startsWith("child-session:") === true;
 }
 
 function isTerminalRunStatus(status: string): boolean {
@@ -7173,6 +7610,7 @@ function snapshotNode(
       common.modelDynamic = true;
     }
     if (node.thinking !== undefined) common.thinking = node.thinking;
+    if (node.sessionKey !== undefined) common.sessionKey = node.sessionKey;
     if (node.workerRetention !== undefined) common.workerRetention = node.workerRetention;
     if (node.recovery !== undefined) common.recovery = node.recovery;
     if (node.onMissingReport !== undefined) common.onMissingReport = node.onMissingReport;

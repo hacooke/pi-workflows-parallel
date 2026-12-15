@@ -1,4 +1,5 @@
 import path from "node:path";
+import { assertCoAgentSessionKey } from "../state/co-agent.js";
 import { authoringError, type WorkflowAuthoringProblem } from "./authoring-error.js";
 import { coAgentExtensionShapeIssues } from "./co-agent/extensions.js";
 import { coAgentModelViolation } from "./co-agent/model.js";
@@ -501,6 +502,17 @@ export function assertValidCoAgentNode(node: CoAgentNodeDefinition, nodeId?: str
   }
   if (node.role !== undefined && (typeof node.role !== "string" || node.role.trim().length === 0)) {
     failNode(nodeId, "role", `node ${label} role must be a non-empty display label when provided`);
+  }
+  if (node.sessionKey !== undefined) {
+    try {
+      assertCoAgentSessionKey(node.sessionKey);
+    } catch (error) {
+      failNode(
+        nodeId,
+        "sessionKey",
+        `node ${label} ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
   const skillIssues = coAgentSkillShapeIssues(node.skills);
   if (skillIssues.length > 0) {

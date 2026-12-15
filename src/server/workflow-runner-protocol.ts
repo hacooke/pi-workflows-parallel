@@ -48,6 +48,8 @@ export const WORKFLOW_RUNNER_STORE_OPERATIONS = [
   "store.completeCoAgentLaunch",
   "store.recordCoAgentSessionIdentity",
   "store.importCoAgentSession",
+  "store.findCoAgentSession",
+  "store.ensureCoAgentSession",
   "store.markCoAgentAdopted",
   "store.markCoAgentAmbiguous",
   "store.recordCoAgentReport",

@@ -1,5 +1,13 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  assertCoAgentSessionKey,
+  CO_AGENT_SESSION_KEY_MAX_LENGTH,
+  coAgentSessionResumeCommand,
+  isCoAgentSessionKey,
+} from "../src/state/co-agent.js";
 import { canonicalJson } from "../src/state/json.js";
 import {
   CO_AGENT_SESSION_DIR_ENV,
@@ -11,11 +19,15 @@ import {
   CO_AGENT_SESSION_SPOOL_ENV,
   assertCoAgentSessionId,
   assertCoAgentSessionPath,
+  coAgentPersistentSessionId,
+  coAgentPersistentSessionIdentity,
   coAgentSessionEnv,
+  coAgentSessionFileIssue,
   coAgentSessionId,
   coAgentSessionIdentity,
   coAgentSessionIdentityBody,
   coAgentSessionPiArgs,
+  coAgentSessionResumePiArgs,
   coAgentSessionRoot,
   coAgentSessionSpoolDir,
   normalizeSessionIdentity,
@@ -229,5 +241,103 @@ describe("session identity report", () => {
       ok: true,
       value: { sessionId: "ok", sessionDir: "/tmp/x" },
     });
+  });
+});
+
+describe("persistent role session identity (HCO-110)", () => {
+  const persistentInput = { runId: "run-1", sessionKey: "build" };
+
+  it("derives one stable id per run+sessionKey distinct from attempt ids", () => {
+    const first = coAgentPersistentSessionId(persistentInput);
+    expect(coAgentPersistentSessionId({ ...persistentInput })).toBe(first);
+    expect(first.startsWith(CO_AGENT_SESSION_ID_PREFIX)).toBe(true);
+    expect(first).not.toBe(coAgentSessionId(IDENTITY));
+    // Domain separation: an attempt whose raw fields resemble the persistent
+    // pair still hashes to a different id.
+    expect(coAgentPersistentSessionId({ runId: "run-1", sessionKey: "review" })).not.toBe(first);
+    const identity = coAgentPersistentSessionIdentity({ ...persistentInput, root: ROOT });
+    expect(identity.sessionDir).toBe(path.join(ROOT, "run-1"));
+    expect(identity.sessionId).toBe(first);
+  });
+
+  it("validates session keys and the shared resume command", () => {
+    expect(assertCoAgentSessionKey("build")).toBe("build");
+    expect(assertCoAgentSessionKey("review-2.alpha")).toBe("review-2.alpha");
+    expect(isCoAgentSessionKey("build")).toBe(true);
+    for (const invalid of [
+      "",
+      ".",
+      "..",
+      "a/b",
+      "a\\b",
+      "has space",
+      "bad\u0000key",
+      "x".repeat(CO_AGENT_SESSION_KEY_MAX_LENGTH + 1),
+    ]) {
+      expect(isCoAgentSessionKey(invalid), JSON.stringify(invalid)).toBe(false);
+      expect(() => assertCoAgentSessionKey(invalid)).toThrow(/sessionKey/);
+    }
+    expect(coAgentSessionResumeCommand("/tmp/run/file.jsonl")).toBe(
+      "pi --session /tmp/run/file.jsonl",
+    );
+    expect(coAgentSessionResumeCommand("/tmp/my run/it's.jsonl")).toBe(
+      "pi --session '/tmp/my run/it'\\''s.jsonl'",
+    );
+  });
+
+  it("builds resume piArgs only when a saved session file is supplied", () => {
+    const dir = path.join(ROOT, "run-1");
+    const file = path.join(dir, "session.jsonl");
+    expect(coAgentSessionResumePiArgs({ sessionId: "piw-co-agent-id", sessionDir: dir })).toEqual([
+      "--session-dir",
+      dir,
+      "--session-id",
+      "piw-co-agent-id",
+    ]);
+    expect(
+      coAgentSessionResumePiArgs({
+        sessionId: "piw-co-agent-id",
+        sessionDir: dir,
+        sessionFile: file,
+      }),
+    ).toEqual(["--session", file, "--session-dir", dir]);
+    expect(() =>
+      coAgentSessionResumePiArgs({
+        sessionId: "piw-co-agent-id",
+        sessionDir: dir,
+        sessionFile: path.join(ROOT, "other", "session.jsonl"),
+      }),
+    ).toThrow(/outside session dir/);
+  });
+
+  it("probes a saved session file without creating or repairing it", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "piw-session-probe-"));
+    try {
+      const dir = path.join(root, "run-1");
+      mkdirSync(dir, { recursive: true });
+      const valid = path.join(dir, "valid.jsonl");
+      writeFileSync(valid, '{"type":"session","id":"s1"}\n{"type":"message"}\n', "utf8");
+      expect(coAgentSessionFileIssue(valid, dir)).toBeUndefined();
+      const missing = path.join(dir, "missing.jsonl");
+      expect(coAgentSessionFileIssue(missing, dir)).toMatch(/missing/);
+      const empty = path.join(dir, "empty.jsonl");
+      writeFileSync(empty, "", "utf8");
+      expect(coAgentSessionFileIssue(empty, dir)).toMatch(/empty/);
+      const corrupt = path.join(dir, "corrupt.jsonl");
+      writeFileSync(corrupt, "not json\n", "utf8");
+      expect(coAgentSessionFileIssue(corrupt, dir)).toMatch(/corrupt/);
+      const arrayLine = path.join(dir, "array.jsonl");
+      writeFileSync(arrayLine, "[1,2]\n", "utf8");
+      expect(coAgentSessionFileIssue(arrayLine, dir)).toMatch(/JSON object/);
+      const subdir = path.join(dir, "subdir.jsonl");
+      mkdirSync(subdir);
+      expect(coAgentSessionFileIssue(subdir, dir)).toMatch(/regular file/);
+      expect(coAgentSessionFileIssue(path.join(ROOT, "elsewhere.jsonl"), dir)).toMatch(
+        /outside session dir/,
+      );
+      expect(coAgentSessionFileIssue("relative.jsonl", dir)).toMatch(/invalid session file path/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

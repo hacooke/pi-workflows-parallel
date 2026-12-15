@@ -12,7 +12,8 @@ A segment is one capture owner tenure or child worker conversation for one run.
 It stores:
 
 - the run, segment kind (`origin`, `child`, or `postWorkflow`), and capture key
-- the child node ID and node attempt ID for `child` segments
+- the child node ID and, for a legacy per-attempt `child` segment, the node
+  attempt ID; a shared persistent-session `child` segment has no attempt ID
 - the Pi session ID
 - the content-addressed binding record
 - recording, complete, or failed status
@@ -22,20 +23,28 @@ It stores:
 
 A segment key travels in the existing opaque `session.record` `attemptId` field:
 absent means the primary origin execution segment, `origin:<captureKey>` is a
-later origin owner tenure, `child:<nodeAttemptId>` is a child worker segment, and
-`postWorkflow` is the post-workflow supervisor segment. A later separate
-post-workflow/post-turn tenure uses `postWorkflow:<captureKey>`. Any other key is
-rejected with an error that names the grammar. The primary origin segment has a
-null capture key and a partial unique index permits only one per run; every
-other segment has a unique non-null key per run.
+later origin owner tenure, `child:<nodeAttemptId>` is a per-attempt child worker
+segment, `child-session:<sessionKey>` is one persistent child role session shared
+by every attempt of that node in the run, and `postWorkflow` is the post-workflow
+supervisor segment. A later separate post-workflow/post-turn tenure uses
+`postWorkflow:<captureKey>`. Any other key is rejected with an error that names
+the grammar. The primary origin segment has a null capture key and a partial
+unique index permits only one per run; every other segment has a unique non-null
+key per run.
 
-A `child` segment names the node attempt it belongs to. Its node ID comes from
-`node_attempts` and its Pi session ID comes from the recorded
+A legacy `child` segment names the node attempt it belongs to. Its node ID comes
+from `node_attempts` and its Pi session ID comes from the recorded
 `co_agent_attempts.session_id`, so a child conversation cannot exist without a
-recorded child session identity. The segment may be created by its binding,
-first entry, first event, or capture write. A child segment with zero entries is
-a present row with `entry_count = 0`; a run with no child segment has no row, so
-the two are distinguishable from the database alone.
+recorded child session identity. A persistent `child` segment has
+`attempt_id = null`; its capture key is `child-session:<sessionKey>`, its node ID
+and Pi session ID come from the recorded `co_agent_sessions` row, and it cannot
+be created without that row. The CHECK constraint allows only these two child
+shapes: either a non-null attempt with a `child:` key or a null attempt with a
+`child-session:` key. The segment may be created by its binding, first entry,
+first event, or capture write. A child segment with zero entries is a present row
+with `entry_count = 0`; a run with no child segment has no row, so the two are
+distinguishable from the database alone. Segment summaries project
+`sessionKey`, `sessionFile`, and `sessionResumeCommand` when known.
 
 A `postWorkflow` segment requires a terminal run and records the post-workflow
 model turn, supervisor cleanup, and operator follow-up separately from the
@@ -170,44 +179,56 @@ The workflow store imports the recorded attempt's spool after the co-agent node
 attempt settles, through `importCoAgentSession(runId, { attemptId, segmentKey })`.
 The store derives the spool path from the recorded
 `co_agent_attempts.session_dir` and `session_id`, never from a caller path, and
-creates or extends the child segment named by `segmentKey` (today
-`child:<nodeAttemptId>`). Each valid batch entry and event is appended with the
-next contiguous segment sequence and run-wide `run_seq`, preserving captured
-timestamps and stamping the owner `{ kind: "step", nodeId, attemptId }` from the
-requested attempt. Already-imported sequence prefixes are skipped idempotently by
-comparing entry id/hash and event payload hash; a conflicting replay is rejected.
-The imported attempt's `attempt_entries` links are derived from its own imported
-entry range inside the segment: `first`/`last` are the range edges, `prompt` is
-the first user-role entry, and `response` is the last assistant-role entry.
-Existing links are preserved and another attempt's entries are never linked.
+creates or extends the child segment named by `segmentKey`: `child:<nodeAttemptId>`
+for a per-attempt session, or `child-session:<sessionKey>` for a persistent
+session. A persistent attempt must use the `child-session:` key matching its
+`session_key`; a non-persistent attempt must use its own `child:` key. Each
+valid batch entry and event is appended with the next contiguous segment
+sequence and run-wide `run_seq`, preserving captured timestamps and stamping the
+owner `{ kind: "step", nodeId, attemptId }` from the requested attempt.
+Already-imported sequence prefixes are skipped idempotently by comparing entry
+id/hash and event payload hash; a conflicting replay is rejected. The imported
+attempt's `attempt_entries` links are derived from its own imported entry range
+inside the segment: `first`/`last` are the range edges, `prompt` is the first
+user-role entry, and `response` is the last assistant-role entry. Existing links
+are preserved and another attempt's entries are never linked, so a shared
+persistent segment keeps one entry range per attempt even though all attempts
+share the spool and segment.
+
+A persistent node's attempts share one spool file because they share the
+session id and directory. Before a new attempt spawns, the runtime best-effort
+imports prior attempts of that `runId + sessionKey` newest-first into the shared
+`child-session:` segment, so a spool prefix from an attempt that crashed before
+import is attributed to that attempt before the new child can append. A later
+attempt's capture import then replays the prefix and appends only its own new
+entries under its own owner and range.
 
 A valid or empty spool finalizes the segment capture as `complete`. A missing,
 unreadable, corrupt, gapped, or oversized spool imports the valid prefix first
-and finalizes the segment capture as `failed` with bounded failure details.
-Capture failure is segment state only: it never changes node or run status, and
-a capture import error never fails the workflow run. Only the child segment's
-entries/events/capture and the viewer `session.segments` summaries are written;
-origin tail, capture, checkpoint, and timeline deltas are untouched. Replay
-reads the child segment from the workflow database (`readRun` segment entries and
-events through `reduceSessionEvents`) without reading a terminal or Pi session
-file live.
-
-Persistent-session reuse (future HCO-110) keeps `segmentKey` and `attemptId`
-separate in the import contract: one child segment can be keyed per
-run+sessionKey while each attempt imports its own later entry range and links
-that range inside the shared segment.
+and finalizes the segment capture as `failed` with bounded failure details. A
+legacy child segment's terminal status guard is preserved; a shared
+`child-session:` segment may move from `complete` to `failed` when a later
+attempt fails, while `failed` stays sticky and is never cleared by a later
+valid import. Capture failure is segment state only: it never changes node or
+run status, and a capture import error never fails the workflow run. Only the
+child segment's entries/events/capture and the viewer `session.segments`
+summaries are written; origin tail, capture, checkpoint, and timeline deltas are
+untouched. Replay reads the child segment from the workflow database (`readRun`
+segment entries and events through `reduceSessionEvents`) without reading a
+terminal or Pi session file live.
 
 ## Read and replay rules
 
 A run's conversation is readable per segment. `readRun` exposes every segment
 with its kind, capture key, child node and attempt IDs, Pi session ID, entries,
-events, capture counts, and integrity. `readRunView` and the live run view expose
-only the primary origin segment as `session.entries`, `session.events`, and
-`session.capture` (the execution conversation view) and carry a `session.segments`
-summary list with each segment's kind, keys, session ID, capture status and
-counts, and integrity. The post-workflow and child segments remain present and
-readable in that list and in `readRun`; they are excluded from the execution
-view by attribution, not deleted.
+events, persistent session key/file/resume command when known, capture counts,
+and integrity. `readRunView` and the live run view expose only the primary
+origin segment as `session.entries`, `session.events`, and `session.capture`
+(the execution conversation view) and carry a `session.segments` summary list
+with each segment's kind, keys, session ID, persistent session key/file/resume
+command when known, capture status and counts, and integrity. The post-workflow
+and child segments remain present and readable in that list and in `readRun`;
+they are excluded from the execution view by attribution, not deleted.
 
 Readers order events within a segment by `event_seq`, not by wall-clock time. The `recorded_at` value controls playback timing only.
 

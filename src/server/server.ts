@@ -102,6 +102,7 @@ import {
   type CoAgentAttemptRecord,
   type CoAgentAmbiguousRequest,
   type CoAgentBeginLaunchRequest,
+  type CoAgentEnsureSessionRequest,
   type CoAgentCloseRequest,
   type CoAgentCompleteLaunchRequest,
   type CoAgentOperatorRetryRequest,
@@ -4871,6 +4872,22 @@ export class WorkflowServer {
               payload.request,
               "co-agent session import request",
             ) as CoAgentSessionImportRequest,
+          );
+          break;
+        case "store.findCoAgentSession":
+          result = await this.runStore.findCoAgentSession(
+            message.runId,
+            requireString(payload.sessionKey, "sessionKey"),
+          );
+          break;
+        case "store.ensureCoAgentSession":
+          this.runStore.synchronizeRevision(message.runId);
+          result = await this.runStore.ensureCoAgentSession(
+            message.runId,
+            requireRecord(
+              payload.request,
+              "co-agent session ensure request",
+            ) as CoAgentEnsureSessionRequest,
           );
           break;
         case "store.markCoAgentAdopted":

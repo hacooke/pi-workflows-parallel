@@ -5,7 +5,10 @@ import { canonicalJson } from "../src/state/json.js";
 import { coAgentInboxKeyOf, type CoAgentClient } from "../src/workflows/co-agent/client.js";
 import { coAgentOrchestratorKey, coAgentSpawnHash } from "../src/workflows/co-agent/naming.js";
 import { runCoAgentNode } from "../src/workflows/co-agent/runtime.js";
-import { coAgentSessionIdentity } from "../src/workflows/co-agent/session.js";
+import {
+  coAgentPersistentSessionIdentity,
+  coAgentSessionIdentity,
+} from "../src/workflows/co-agent/session.js";
 import { compileWorkflowDefinition } from "../src/workflows/composition.js";
 import { agent, coAgent, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
@@ -207,6 +210,178 @@ describe("co-agent attempt store", () => {
       sessionDir: identity.sessionDir,
       sessionFile: reported.sessionFile,
     });
+  });
+
+  it("reserves one persistent session row per run+sessionKey with claim-checked conflicts", async () => {
+    const fixture = await parkedAttempt("co-agent-persistent-session");
+    const { store, runId, attemptId, nodeId } = fixture;
+    const root = await makeTempDir("co-agent-persistent-root");
+    const identity = coAgentPersistentSessionIdentity({ runId, sessionKey: "build", root });
+    const sessionFile = path.join(identity.sessionDir, "saved.jsonl");
+
+    expect(store.findCoAgentSession(runId, "build")).toBeUndefined();
+    const before = fixture.revision();
+    const created = store.ensureCoAgentSession(runId, {
+      attemptId,
+      nodeId,
+      sessionKey: "build",
+      piSessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+    expect(created).toMatchObject({
+      runId,
+      sessionKey: "build",
+      nodeId,
+      piSessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+    expect(created.piSessionFile).toBeUndefined();
+    expect(fixture.revision()).toBe(before + 1);
+    expect(coAgentEventTypes(store, runId)).toContain("co_agent_session");
+    expect(store.findCoAgentSession(runId, "build")).toEqual(created);
+
+    // Repeating the identical reservation writes nothing; a new file fills the
+    // one nullable mapping column.
+    expect(
+      store.ensureCoAgentSession(runId, {
+        attemptId,
+        nodeId,
+        sessionKey: "build",
+        piSessionId: identity.sessionId,
+        sessionDir: identity.sessionDir,
+      }),
+    ).toEqual(created);
+    expect(fixture.revision()).toBe(before + 1);
+    const withFile = store.ensureCoAgentSession(runId, {
+      attemptId,
+      nodeId,
+      sessionKey: "build",
+      piSessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+      piSessionFile: sessionFile,
+    });
+    expect(withFile.piSessionFile).toBe(sessionFile);
+    expect(fixture.revision()).toBe(before + 2);
+
+    // Another node cannot own the same run+sessionKey.
+    insertNodeAttempt(store, runId, "other-attempt", "other-node", 2);
+    expect(() =>
+      store.ensureCoAgentSession(runId, {
+        attemptId: "other-attempt",
+        nodeId: "other-node",
+        sessionKey: "build",
+        piSessionId: identity.sessionId,
+        sessionDir: identity.sessionDir,
+      }),
+    ).toThrow(/belongs to node/u);
+    expect(() =>
+      store.ensureCoAgentSession(runId, {
+        attemptId,
+        nodeId,
+        sessionKey: "build",
+        piSessionId: identity.sessionId,
+        sessionDir: path.join(root, "elsewhere"),
+      }),
+    ).toThrow(/records child session id|records session directory/u);
+    expect(() =>
+      store.ensureCoAgentSession(runId, {
+        attemptId,
+        nodeId,
+        sessionKey: "build",
+        piSessionId: identity.sessionId,
+        sessionDir: identity.sessionDir,
+        piSessionFile: path.join(identity.sessionDir, "other.jsonl"),
+      }),
+    ).toThrow(/records Pi session file/u);
+  });
+
+  it("requires the persistent session row and allows one active attempt per sessionKey", async () => {
+    const fixture = await parkedAttempt("co-agent-persistent-launch");
+    const { store, runId, attemptId, nodeId } = fixture;
+    const root = await makeTempDir("co-agent-persistent-launch-root");
+    const identity = coAgentPersistentSessionIdentity({ runId, sessionKey: "build", root });
+    const sessionFile = path.join(identity.sessionDir, "saved.jsonl");
+    const otherFile = path.join(identity.sessionDir, "other.jsonl");
+    const baseLaunch = {
+      nodeId,
+      terminalName: "co-agent-persistent",
+      orchestratorKey: `pi-workflows-run-${runId}`,
+    };
+
+    expect(() =>
+      store.beginCoAgentLaunch(runId, {
+        ...baseLaunch,
+        attemptId,
+        sessionKey: "build",
+        sessionId: identity.sessionId,
+        sessionDir: identity.sessionDir,
+      }),
+    ).toThrow(/requires the recorded persistent session row/u);
+
+    store.ensureCoAgentSession(runId, {
+      attemptId,
+      nodeId,
+      sessionKey: "build",
+      piSessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+    const started = store.beginCoAgentLaunch(runId, {
+      ...baseLaunch,
+      attemptId,
+      sessionKey: "build",
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+    expect(started).toMatchObject({
+      sessionKey: "build",
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+    });
+    expect(started.sessionFile).toBeUndefined();
+
+    const identified = store.recordCoAgentSessionIdentity(runId, {
+      attemptId,
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+      sessionFile,
+    });
+    expect(identified.sessionFile).toBe(sessionFile);
+    expect(store.findCoAgentSession(runId, "build")?.piSessionFile).toBe(sessionFile);
+
+    insertNodeAttempt(store, runId, "attempt-2", nodeId, 2);
+    expect(() =>
+      store.beginCoAgentLaunch(runId, {
+        ...baseLaunch,
+        attemptId: "attempt-2",
+        sessionKey: "build",
+        sessionId: identity.sessionId,
+        sessionDir: identity.sessionDir,
+        sessionFile,
+      }),
+    ).toThrow(/already has an open attempt/u);
+
+    store.closeCoAgentAttempt(runId, { attemptId });
+    const resumed = store.beginCoAgentLaunch(runId, {
+      ...baseLaunch,
+      attemptId: "attempt-2",
+      sessionKey: "build",
+      sessionId: identity.sessionId,
+      sessionDir: identity.sessionDir,
+      sessionFile,
+    });
+    expect(resumed).toMatchObject({
+      attemptId: "attempt-2",
+      sessionKey: "build",
+      sessionFile,
+    });
+    expect(() =>
+      store.recordCoAgentSessionIdentity(runId, {
+        attemptId: "attempt-2",
+        sessionId: identity.sessionId,
+        sessionDir: identity.sessionDir,
+        sessionFile: otherFile,
+      }),
+    ).toThrow(/already records Pi session file/u);
   });
 
   it("keeps one child session per attempt and refuses a rebind", async () => {

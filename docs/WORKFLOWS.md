@@ -786,6 +786,9 @@ export default defineWorkflow({
     work: coAgent({
       // Optional display label; omission falls back to the node id.
       role: "fixer",
+      // Optional persistent role session: every attempt of this node in the
+      // run resumes the same child Pi session in a fresh worker/terminal.
+      sessionKey: "fixer",
       prompt: ({ input }) => `Fix the reported defect: ${(input as { task: string }).task}`,
       // A static path, or a resolver such as `({ outputs }) => outputs.worktree as string`.
       projectCwd: "/absolute/path/to/existing/worktree",
@@ -850,6 +853,23 @@ most two reminders; `fail` stops immediately. `workerRetention` defaults to
 `never` and only decides what the node keeps while the run is active, never what
 survives the run. `recovery` defaults to `manual`. `role` is an optional display
 label only; omission falls back to the node id in progress and the viewer.
+
+`sessionKey` is the opt-in persistent child Pi session field. It is a static
+safe key (alphanumeric start, `-`/`_`/`.` allowed, at most 128 characters, no
+spaces, path separators, control characters, or `.`/`..`) naming one role
+session per run. With it, the first attempt spawns a fresh Pi session and later
+attempts of that node in the same run get a fresh worker terminal/process,
+prompt, and inbox key that resume the saved Pi session file; the prompt says
+this is a new task/attempt and treats earlier conversation as context only.
+Before a new attempt starts, any retained predecessor worker for that
+run+sessionKey is interrupted and closed, and an unproven close blocks the node
+instead of risking two live processes on one session. One node owns each
+run+sessionKey; another node using the same pair fails clearly. A missing or
+corrupt saved session file blocks with a clear error and never silently starts a
+fresh session. Omitting `sessionKey` keeps the existing per-attempt behavior
+unchanged. Capture keeps one child segment per run+sessionKey with each attempt
+linking its own range. See
+[persistent role sessions](CO_AGENT.md#persistent-role-sessions-sessionkey-hco-110).
 
 `projectCwd` accepts a resolver with the node context shape of `prompt`, for a
 directory derived from the run input or an earlier node output such as a created

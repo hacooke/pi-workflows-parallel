@@ -46,6 +46,8 @@ type ProbeResults = {
   begin?: unknown;
   complete?: unknown;
   sessionIdentity?: unknown;
+  sessionEnsured?: unknown;
+  sessionFound?: unknown;
   import?: unknown;
   adopted?: unknown;
   foundAfterLaunch?: unknown;
@@ -142,6 +144,14 @@ class ProbeExecutor implements AgentStepExecutor {
       throw new Error("Probe stopped after the cross-run isolation assertion");
     }
 
+    this.results.sessionEnsured = await this.store.ensureCoAgentSession(runId, {
+      attemptId,
+      nodeId,
+      sessionKey: "probe-role",
+      piSessionId: "piw-co-agent-probe",
+      sessionDir: "/tmp/piw-co-agent-probe-sessions",
+    });
+    this.results.sessionFound = await this.store.findCoAgentSession(runId, "probe-role");
     this.results.complete = await this.store.completeCoAgentLaunch(runId, {
       attemptId,
       backendId: "backend-1",

@@ -14,12 +14,14 @@ import type {
   CoAgentAttemptRecord,
   CoAgentBeginLaunchRequest,
   CoAgentCloseRequest,
+  CoAgentEnsureSessionRequest,
   CoAgentReportRecord,
   CoAgentReportReminderRequest,
   CoAgentReportRequest,
   CoAgentReportResult,
   CoAgentSessionImportRequest,
   CoAgentSessionImportResult,
+  CoAgentSessionRecord,
 } from "../store.js";
 import {
   CO_AGENT_COMMS_TOOLS,
@@ -68,9 +70,11 @@ import {
   coAgentReportSchemaEnvValue,
 } from "./report-schema.js";
 import {
+  coAgentPersistentSessionIdentity,
   coAgentSessionEnv,
+  coAgentSessionFileIssue,
   coAgentSessionIdentity,
-  coAgentSessionPiArgs,
+  coAgentSessionResumePiArgs,
   coAgentSessionRoot,
   type CoAgentSessionIdentityReport,
 } from "./session.js";
@@ -178,6 +182,16 @@ export type CoAgentRuntimeStore = CoAgentRecoveryStore & {
     runId: string,
     request: CoAgentSessionImportRequest,
   ): CoAgentSessionImportResult | Promise<CoAgentSessionImportResult>;
+  /** Reads the durable mapping of one persistent role session (HCO-110). */
+  findCoAgentSession(
+    runId: string,
+    sessionKey: string,
+  ): CoAgentSessionRecord | undefined | Promise<CoAgentSessionRecord | undefined>;
+  /** Ensures the durable mapping of one persistent role session (HCO-110). */
+  ensureCoAgentSession(
+    runId: string,
+    request: CoAgentEnsureSessionRequest,
+  ): CoAgentSessionRecord | Promise<CoAgentSessionRecord>;
   recordCoAgentReport(
     runId: string,
     request: CoAgentReportRequest,
@@ -282,6 +296,23 @@ export async function runCoAgentNode(
   // Before spawn: a child's first report must never race the mailbox creation.
   const orchestratorKey = await orchestrator.ensureInbox();
 
+  if (node.sessionKey !== undefined) {
+    const session = await store.findCoAgentSession(runId, node.sessionKey);
+    if (session !== undefined && session.nodeId !== nodeId) {
+      throw new Error(
+        `Co-agent persistent session ${node.sessionKey} in run ${runId} belongs to node ${session.nodeId}, not node ${nodeId}; one node owns each sessionKey within a run`,
+      );
+    }
+    await closePersistentSessionPredecessors({
+      client,
+      store,
+      runId,
+      nodeId,
+      attemptId,
+      sessionKey: node.sessionKey,
+    });
+  }
+
   // Every open row of this node, newest first: a single row from an earlier
   // attempt is still adoptable, and several rows are ambiguous.
   const open = (await store.findOpenCoAgentAttempts(runId)).filter((row) => row.nodeId === nodeId);
@@ -304,6 +335,18 @@ export async function runCoAgentNode(
   if (recovered.action === "blocked") throw new Error(recovered.error);
   if (recovered.action === "spawn" && recovered.note !== undefined) {
     await publishUpdate(recoveryNote(nodeId, attemptId, recovered.note));
+  }
+  if (recovered.action === "spawn" && node.sessionKey !== undefined) {
+    // Attribute any unimported spool tail before the new child can append to
+    // the shared session spool. Newest-first makes any tail left by a crashed
+    // latest attempt land on that attempt; already-imported prefixes are
+    // idempotent no-ops.
+    const prior = (await store.listCoAgentAttempts(runId)).filter(
+      (row) => row.sessionKey === node.sessionKey && row.sessionId !== undefined,
+    );
+    for (const row of prior) {
+      await importCoAgentSessionBestEffort(store, runId, row.attemptId, node.sessionKey);
+    }
   }
 
   // Retention applies to every terminal outcome, including an adopted worker.
@@ -485,7 +528,7 @@ export async function runCoAgentNode(
     throw error;
   } finally {
     if (captureAttemptId !== undefined) {
-      await importCoAgentSessionBestEffort(store, runId, captureAttemptId);
+      await importCoAgentSessionBestEffort(store, runId, captureAttemptId, node.sessionKey);
     }
   }
 }
@@ -499,14 +542,50 @@ async function importCoAgentSessionBestEffort(
   store: CoAgentRuntimeStore,
   runId: string,
   attemptId: string,
+  sessionKey?: string,
 ): Promise<void> {
   try {
     await store.importCoAgentSession(runId, {
       attemptId,
-      segmentKey: `child:${attemptId}`,
+      segmentKey: sessionKey === undefined ? `child:${attemptId}` : `child-session:${sessionKey}`,
     });
   } catch (error) {
     if (isClaimLostError(error)) throw error;
+  }
+}
+
+/** Close every open earlier attempt of one persistent session before a resume. */
+async function closePersistentSessionPredecessors(input: {
+  client: CoAgentClient;
+  store: CoAgentRuntimeStore;
+  runId: string;
+  nodeId: string;
+  attemptId: string;
+  sessionKey: string;
+}): Promise<void> {
+  const rows = (await input.store.listCoAgentAttempts(input.runId))
+    .filter(
+      (row) =>
+        row.sessionKey === input.sessionKey &&
+        row.attemptId !== input.attemptId &&
+        row.launchStatus !== "closed",
+    )
+    .reverse();
+  for (const attempt of rows) {
+    const outcome = await closeAttemptAtTerminalRun({
+      client: input.client,
+      store: input.store,
+      runId: input.runId,
+      attempt,
+      closedWorkers: new Set<string>(),
+      failedWorkers: new Map<string, string>(),
+      context: `persistent session ${input.sessionKey} pre-close`,
+    });
+    if (!outcome.closed) {
+      throw new Error(
+        `Co-agent persistent session ${input.sessionKey} for run ${input.runId} node ${input.nodeId} attempt ${input.attemptId} cannot resume: previous attempt ${attempt.attemptId} worker ${attempt.terminalName} (backend ${attempt.backendId ?? "unknown"}) was not proven closed (${outcome.error ?? "close did not complete"}). No new worker was spawned and the previous attempt row stays open.`,
+      );
+    }
   }
 }
 
@@ -634,7 +713,12 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   // missing or unusable path fails here, before any launch row or spawn.
   const skills = resolveCoAgentSkills(node, projectCwd, nodeId);
   if (signal.aborted) throw abortError(signal);
-  const prompt = coAgentReportContractPrompt(await node.prompt(context), node, nodeId);
+  const authoredPrompt = await node.prompt(context);
+  const taskPrompt =
+    node.sessionKey === undefined
+      ? authoredPrompt
+      : coAgentPersistentTaskPrompt(authoredPrompt, node.sessionKey, attemptId);
+  const prompt = coAgentReportContractPrompt(taskPrompt, node, nodeId);
 
   const name = coAgentSpawnName({ runId, nodeId, attemptId });
   // Every fallible input is resolved before the launch intent is recorded, so a
@@ -654,19 +738,25 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   });
   const stateRoot = await client.resolveStateRoot();
   const backend = client.resolveBackend();
+  const sessionRoot = coAgentSessionRoot({
+    configured: init.options.sessionDir,
+    stateRoot,
+    ...(init.options.sessionEnv === undefined ? {} : { env: init.options.sessionEnv }),
+  });
   // The child session identity is deterministic, so it is derived before the
   // launch row exists and recorded with it: a crash after the backend started
   // the worker still names the exact session that worker owns.
-  const session = coAgentSessionIdentity({
+  const resolvedSession = await resolveLaunchSession({
+    node,
+    store,
     runId,
     nodeId,
     attemptId,
-    root: coAgentSessionRoot({
-      configured: init.options.sessionDir,
-      stateRoot,
-      ...(init.options.sessionEnv === undefined ? {} : { env: init.options.sessionEnv }),
-    }),
+    root: sessionRoot,
   });
+  const session = resolvedSession.session;
+  const sessionFile = resolvedSession.sessionFile;
+  const sessionKey = node.sessionKey;
 
   // Before the row and the spawn: an identity message that beats the
   // registration can only be recognised once the run's directory is known.
@@ -679,6 +769,8 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
       orchestratorKey: init.orchestratorKey,
       sessionId: session.sessionId,
       sessionDir: session.sessionDir,
+      ...(sessionKey === undefined ? {} : { sessionKey }),
+      ...(sessionFile === undefined ? {} : { sessionFile }),
     });
   }
 
@@ -698,6 +790,7 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
         stateRoot,
         backend,
         session,
+        ...(sessionFile === undefined ? {} : { sessionFile }),
         piBinary: init.options.piBinary ?? "pi",
       }),
     );
@@ -1399,6 +1492,88 @@ function progressUpdate(
   };
 }
 
+/** Explicit new-task header for a persistent session attempt prompt. */
+function coAgentPersistentTaskPrompt(
+  prompt: string,
+  sessionKey: string,
+  attemptId: string,
+): string {
+  return [
+    `## New task for attempt ${attemptId} (session ${sessionKey})`,
+    "",
+    `This is a new task for attempt ${attemptId} of persistent session \`${sessionKey}\`.`,
+    "Earlier conversation in this Pi session, if any, is context only: do not assume an earlier attempt already performed this task or that its report satisfies this one.",
+    "",
+    prompt,
+  ].join("\n");
+}
+
+/**
+ * Resolve or reserve the child Pi session for one launch. A node without
+ * `sessionKey` keeps the HCO-99 per-attempt identity. A persistent node reuses
+ * its run+sessionKey row, validates any saved file before resuming it, and
+ * creates the row on first use. A missing or corrupt saved file is a clear
+ * blocker and never becomes a silent fresh session.
+ */
+async function resolveLaunchSession(input: {
+  node: CoAgentNodeDefinition;
+  store: CoAgentRuntimeStore;
+  runId: string;
+  nodeId: string;
+  attemptId: string;
+  root: string;
+}): Promise<{ session: { sessionId: string; sessionDir: string }; sessionFile?: string }> {
+  if (input.node.sessionKey === undefined) {
+    return {
+      session: coAgentSessionIdentity({
+        runId: input.runId,
+        nodeId: input.nodeId,
+        attemptId: input.attemptId,
+        root: input.root,
+      }),
+    };
+  }
+  const sessionKey = input.node.sessionKey;
+  const existing = await input.store.findCoAgentSession(input.runId, sessionKey);
+  let session: { sessionId: string; sessionDir: string };
+  let sessionFile: string | undefined;
+  if (existing === undefined) {
+    session = coAgentPersistentSessionIdentity({
+      runId: input.runId,
+      sessionKey,
+      root: input.root,
+    });
+  } else {
+    if (existing.nodeId !== input.nodeId) {
+      throw new Error(
+        `Co-agent persistent session ${sessionKey} in run ${input.runId} belongs to node ${existing.nodeId}, not node ${input.nodeId}; one node owns each sessionKey within a run`,
+      );
+    }
+    session = { sessionId: existing.piSessionId, sessionDir: existing.sessionDir };
+    if (existing.piSessionFile !== undefined) {
+      const issue = coAgentSessionFileIssue(existing.piSessionFile, existing.sessionDir);
+      if (issue !== undefined) {
+        throw new Error(
+          `Co-agent persistent session ${sessionKey} for run ${input.runId} attempt ${input.attemptId} cannot resume Pi session file ${existing.piSessionFile}: ${issue}. No worker was spawned and no fresh session was started; repair or remove the recorded session state explicitly.`,
+        );
+      }
+      sessionFile = existing.piSessionFile;
+    }
+  }
+  await input.store.ensureCoAgentSession(input.runId, {
+    attemptId: input.attemptId,
+    nodeId: input.nodeId,
+    sessionKey,
+    piSessionId: session.sessionId,
+    sessionDir: session.sessionDir,
+    ...(sessionFile === undefined ? {} : { piSessionFile: sessionFile }),
+  });
+  return {
+    session,
+    ...(sessionFile === undefined ? {} : { sessionFile }),
+  };
+}
+
 type SpawnParamsOptions = {
   node: CoAgentNodeDefinition;
   name: string;
@@ -1424,6 +1599,8 @@ type SpawnParamsOptions = {
   backend: string;
   /** Deterministic child Pi session identity of this attempt. */
   session: { sessionId: string; sessionDir: string };
+  /** Saved Pi session file a persistent attempt resumes, when known. */
+  sessionFile?: string;
   piBinary: string;
 };
 
@@ -1446,6 +1623,7 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     stateRoot,
     backend,
     session,
+    sessionFile,
     piBinary,
   } = init;
   return {
@@ -1463,7 +1641,11 @@ function spawnParams(init: SpawnParamsOptions): SpawnCoAgentParams {
     piBinary,
     // Pi CLI flags only, through the existing spawn parameter: pi-co-agent
     // still owns every backend command and the child's harness argv.
-    piArgs: coAgentSessionPiArgs(session),
+    piArgs: coAgentSessionResumePiArgs({
+      sessionId: session.sessionId,
+      sessionDir: session.sessionDir,
+      ...(sessionFile === undefined ? {} : { sessionFile }),
+    }),
     env: {
       PI_CO_AGENT_STATE_DIR: stateRoot,
       PI_CO_AGENT_BACKEND: backend,
@@ -1758,8 +1940,11 @@ async function closeAttemptAtTerminalRun(input: {
   attempt: CoAgentAttemptRecord;
   closedWorkers: Set<string>;
   failedWorkers: Map<string, string>;
+  /** Names the operation in failure messages; defaults to terminal cleanup. */
+  context?: string;
 }): Promise<AttemptCleanupOutcome> {
   const { client, attempt } = input;
+  const context = input.context ?? "terminal run cleanup";
   const targets: Array<{ backendId: string; terminalName: string; inboxKey?: string }> = [];
   if (attempt.backendId !== undefined) {
     // The close call decides, never the probe: a typed probe error or a
@@ -1796,7 +1981,7 @@ async function closeAttemptAtTerminalRun(input: {
       // An unreadable probe proves nothing: keep the row and its mailbox.
       return {
         closed: false,
-        error: `co-agent attempt ${attempt.attemptId} worker probe failed at terminal run cleanup: ${errorMessage(error)}`,
+        error: `co-agent attempt ${attempt.attemptId} worker probe failed at ${context}: ${errorMessage(error)}`,
       };
     }
   }
@@ -1807,7 +1992,7 @@ async function closeAttemptAtTerminalRun(input: {
     if (failed !== undefined) {
       return {
         closed: false,
-        error: `co-agent worker ${target.terminalName} (backend ${target.backendId}) was already left open at terminal run cleanup: ${failed}`,
+        error: `co-agent worker ${target.terminalName} (backend ${target.backendId}) was already left open at ${context}: ${failed}`,
       };
     }
     // Interrupt first so the worker stops its current turn, then close it. Both
@@ -1822,7 +2007,7 @@ async function closeAttemptAtTerminalRun(input: {
       input.failedWorkers.set(target.backendId, closeError);
       return {
         closed: false,
-        error: `co-agent worker ${target.terminalName} (backend ${target.backendId}) was not closed at terminal run cleanup: ${closeError}`,
+        error: `co-agent worker ${target.terminalName} (backend ${target.backendId}) was not closed at ${context}: ${closeError}`,
       };
     }
     input.closedWorkers.add(target.backendId);
@@ -1835,8 +2020,8 @@ async function closeAttemptAtTerminalRun(input: {
       closed: false,
       error:
         targets.length === 0
-          ? `co-agent attempt ${attempt.attemptId} row could not be closed at terminal run cleanup: ${errorMessage(error)}`
-          : `co-agent attempt ${attempt.attemptId} worker ${attempt.terminalName} was closed but its row could not be closed at terminal run cleanup: ${errorMessage(error)}`,
+          ? `co-agent attempt ${attempt.attemptId} row could not be closed at ${context}: ${errorMessage(error)}`
+          : `co-agent attempt ${attempt.attemptId} worker ${attempt.terminalName} was closed but its row could not be closed at ${context}: ${errorMessage(error)}`,
     };
   }
   return { closed: true };

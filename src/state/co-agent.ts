@@ -54,6 +54,72 @@ export function isCoAgentCaptureFailureCode(value: unknown): value is CoAgentCap
   return (CO_AGENT_CAPTURE_FAILURE_CODES as readonly unknown[]).includes(value);
 }
 
+/** Maximum length of one persisted co-agent session key (HCO-110). */
+export const CO_AGENT_SESSION_KEY_MAX_LENGTH = 128;
+
+/**
+ * Validate one static co-agent `sessionKey`: a stable role key that names one
+ * persistent child Pi session per run. It is a workflow-owned identifier, not a
+ * path segment, so separators, traversal names, control characters, whitespace,
+ * and overlong values are rejected before any row or child session exists.
+ */
+export function assertCoAgentSessionKey(value: unknown, label = "sessionKey"): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`Co-agent ${label} must be a non-empty string`);
+  }
+  if (value.length > CO_AGENT_SESSION_KEY_MAX_LENGTH) {
+    throw new Error(
+      `Co-agent ${label} must be at most ${CO_AGENT_SESSION_KEY_MAX_LENGTH} characters: ${JSON.stringify(value)}`,
+    );
+  }
+  if (
+    value === "." ||
+    value === ".." ||
+    value.includes("/") ||
+    value.includes("\\") ||
+    value.includes("\u0000") ||
+    hasControlCharacters(value) ||
+    /\s/u.test(value)
+  ) {
+    throw new Error(
+      `Co-agent ${label} must be one safe key without whitespace, path separators, control characters, or '.'/'..': ${JSON.stringify(value)}`,
+    );
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(value)) {
+    throw new Error(
+      `Co-agent ${label} must contain only alphanumeric characters, '-', '_', and '.' and start with an alphanumeric character: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+/** Guard for one valid co-agent session key. */
+export function isCoAgentSessionKey(value: unknown): value is string {
+  try {
+    assertCoAgentSessionKey(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function shellQuoteArgument(value: string): string {
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/u.test(value)) return value;
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+/** Shared operator resume command for a recorded child Pi session file. */
+export function coAgentSessionResumeCommand(sessionFile: string): string {
+  return `pi --session ${shellQuoteArgument(sessionFile)}`;
+}
+
+function hasControlCharacters(value: string): boolean {
+  return [...value].some((character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code < 32 || (code >= 127 && code <= 159);
+  });
+}
+
 /** Neutral label used when a co-agent node has neither a role nor a node id. */
 export const CO_AGENT_DEFAULT_LABEL = "co-agent";
 
@@ -327,12 +393,16 @@ export type CoAgentAttemptSummary = {
   orchestratorKey: string;
   backendId: string | null;
   reportState: CoAgentAttemptReportState | null;
+  /** Persistent role session key shared across attempts, when authored (HCO-110). */
+  sessionKey: string | null;
   /** Deterministic Pi session id of this attempt's child worker, when recorded. */
   sessionId: string | null;
   /** Absolute Pi session directory of this attempt's child worker. */
   sessionDir: string | null;
   /** Absolute Pi session file, once the child reported it. */
   sessionFile: string | null;
+  /** Exact Pi resume command for the recorded session file, when known. */
+  sessionResumeCommand: string | null;
   reminderCount: number;
   lastReminderAt: string | null;
   error: string | null;
@@ -368,6 +438,8 @@ export type CoAgentAttemptRowInput = {
   orchestratorKey: string;
   backendId?: string | undefined;
   reportState?: CoAgentAttemptReportState | undefined;
+  /** Persistent role session key shared across attempts, when authored (HCO-110). */
+  sessionKey?: string | null | undefined;
   /** Child Pi session identity recorded on the row (HCO-99). */
   sessionId?: string | undefined;
   sessionDir?: string | undefined;
@@ -756,9 +828,12 @@ export function coAgentAttemptSummary(input: CoAgentAttemptSummaryInput): CoAgen
     orchestratorKey: input.orchestratorKey,
     backendId,
     reportState: input.reportState ?? null,
+    sessionKey: input.sessionKey ?? null,
     sessionId: input.sessionId ?? null,
     sessionDir: input.sessionDir ?? null,
     sessionFile: input.sessionFile ?? null,
+    sessionResumeCommand:
+      input.sessionFile === undefined ? null : coAgentSessionResumeCommand(input.sessionFile),
     reminderCount: input.reminderCount,
     lastReminderAt: instant(input.lastReminderAt),
     error: input.error ?? null,
@@ -980,9 +1055,11 @@ function isCoAgentAttemptSummary(value: unknown): value is CoAgentAttemptSummary
     value.orchestratorKey.length > 0 &&
     (value.backendId === null || typeof value.backendId === "string") &&
     (value.reportState === null || isCoAgentAttemptReportState(value.reportState)) &&
+    (value.sessionKey === null || typeof value.sessionKey === "string") &&
     (value.sessionId === null || typeof value.sessionId === "string") &&
     (value.sessionDir === null || typeof value.sessionDir === "string") &&
     (value.sessionFile === null || typeof value.sessionFile === "string") &&
+    (value.sessionResumeCommand === null || typeof value.sessionResumeCommand === "string") &&
     isNonNegativeInteger(value.reminderCount) &&
     (value.lastReminderAt === null || typeof value.lastReminderAt === "string") &&
     (value.error === null || typeof value.error === "string") &&

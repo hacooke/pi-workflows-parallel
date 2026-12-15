@@ -49,7 +49,7 @@ describe("StateDatabase", () => {
       state.connection
         .prepare("SELECT count(*) AS count FROM sqlite_schema WHERE sql LIKE '% STRICT'")
         .get(),
-    ).toEqual({ count: 49 });
+    ).toEqual({ count: 50 });
     state.integrityCheck();
   });
 
@@ -102,6 +102,97 @@ describe("StateDatabase", () => {
         0,
       ),
     ).toThrow(/CHECK constraint failed/);
+  });
+
+  it("pins persistent co-agent session rows, one active attempt per sessionKey, and shared child segments", async () => {
+    const state = open(path.join(await makeTempDir("state-co-agent-persistent"), "state.sqlite"));
+    state.connection.pragma("foreign_keys = OFF");
+
+    const insertSession = state.connection.prepare(
+      `INSERT INTO co_agent_sessions(
+         run_id, session_key, node_id, pi_session_id, pi_session_file, session_dir,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 0, 0)`,
+    );
+    insertSession.run("run-session", "build", "build", "piw-co-agent-a", null, "/tmp/sessions");
+    insertSession.run(
+      "run-session-file",
+      "review",
+      "review",
+      "piw-co-agent-b",
+      "/tmp/sessions/file.jsonl",
+      "/tmp/sessions",
+    );
+    for (const [sessionKey, nodeId, sessionId, sessionFile, sessionDir] of [
+      ["", "node", "id", null, "/tmp/sessions"],
+      ["key", "", "id", null, "/tmp/sessions"],
+      ["key", "node", "", null, "/tmp/sessions"],
+      ["key", "node", "id", "", "/tmp/sessions"],
+      ["key", "node", "id", null, ""],
+    ]) {
+      expect(() =>
+        insertSession.run(
+          "run-bad-session",
+          sessionKey,
+          nodeId,
+          sessionId,
+          sessionFile,
+          sessionDir,
+        ),
+      ).toThrow(/CHECK constraint failed/);
+    }
+
+    const insertAttempt = state.connection.prepare(
+      `INSERT INTO co_agent_attempts(
+         attempt_id, run_id, node_id, session_key, terminal_name, orchestrator_key,
+         launch_status, updated_at
+       ) VALUES (?, ?, 'node', ?, 'terminal', 'orchestrator', ?, 0)`,
+    );
+    insertAttempt.run("attempt-active-1", "run-active", "build", "launched");
+    expect(() => insertAttempt.run("attempt-active-2", "run-active", "build", "ambiguous")).toThrow(
+      /UNIQUE constraint failed/,
+    );
+    // A closed successor and a different run are allowed.
+    insertAttempt.run("attempt-closed", "run-active", "build", "closed");
+    insertAttempt.run("attempt-other-run", "run-other-active", "build", "launched");
+    // Non-persistent rows keep the nullable key and are not limited by it.
+    insertAttempt.run("attempt-legacy-1", "run-legacy", null, "launched");
+    insertAttempt.run("attempt-legacy-2", "run-legacy", null, "launched");
+
+    const insertSegment = state.connection.prepare(
+      `INSERT INTO session_segments(
+         segment_id, run_id, kind, node_id, attempt_id, capture_key,
+         session_id, resource_id, status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'recording', 0)`,
+    );
+    insertSegment.run(
+      "segment-shared",
+      "run-shared",
+      "child",
+      "node",
+      null,
+      "child-session:build",
+      "session",
+      "resource-shared",
+    );
+    for (const [attemptId, captureKey] of [
+      ["attempt", "child-session:build"],
+      [null, "child:attempt"],
+      ["attempt", "origin:tenure"],
+    ] as const) {
+      expect(() =>
+        insertSegment.run(
+          `segment-bad-${attemptId ?? "null"}-${captureKey}`,
+          "run-bad-segment",
+          "child",
+          "node",
+          attemptId,
+          captureKey,
+          "session",
+          `resource-bad-${attemptId ?? "null"}-${captureKey}`,
+        ),
+      ).toThrow(/CHECK constraint failed/);
+    }
   });
 
   it("pins the co-agent attempt session identity columns", async () => {
