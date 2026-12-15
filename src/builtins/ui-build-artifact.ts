@@ -908,7 +908,7 @@ const GLOBAL_ATTRS: ReadonlySet<string> = new Set([
 const TAG_ATTRS: Readonly<Record<string, readonly string[]>> = {
   a: ["href"],
   img: ["src", "alt", "width", "height"],
-  meta: ["http-equiv", "content"],
+  meta: ["http-equiv", "content", "charset", "name"],
   style: ["media", "type"],
   ol: ["start", "reversed", "type"],
   li: ["value"],
@@ -1112,7 +1112,9 @@ function validateCss(css: string, baseIndex: number): HtmlError | undefined {
       message: "CSS expression() is not allowed",
     };
   }
-  const bindingIndex = lower.search(/(?:-moz-binding|behavior)\s*:/u);
+  const bindingIndex = lower.search(
+    /^\s*[*_]?(?:behavior|-ms-behavior|-moz-binding)\s*:|[;{]\s*[*_]?(?:behavior|-ms-behavior|-moz-binding)\s*:/u,
+  );
   if (bindingIndex >= 0) {
     return { index: baseIndex + bindingIndex, message: "CSS behavior binding is not allowed" };
   }
@@ -1234,11 +1236,50 @@ function validateTagAttributes(tag: string, attrs: Map<string, string>): string 
   return undefined;
 }
 
+const META_CHARSET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/u;
+const META_VIEWPORT_CONTENT_MAX_LENGTH = 256;
+
+function validateInertMetaTag(attrs: Map<string, string>): string | undefined {
+  if (attrs.has("charset")) {
+    if (attrs.size !== 1) return "meta charset accepts only the charset attribute";
+    const charset = attrs.get("charset") ?? "";
+    if (!META_CHARSET_PATTERN.test(charset)) {
+      return `meta charset must be a bounded charset token, received ${JSON.stringify(charset)}`;
+    }
+    return undefined;
+  }
+  if (attrs.has("name")) {
+    const name = attrs.get("name") ?? "";
+    if (name !== "viewport") return `meta name ${JSON.stringify(name)} is not allowed`;
+    if (attrs.size !== 2 || !attrs.has("content")) {
+      return "meta viewport accepts only name and content";
+    }
+    const content = attrs.get("content") ?? "";
+    const trimmed = content.trim();
+    if (trimmed.length === 0 || content.length > META_VIEWPORT_CONTENT_MAX_LENGTH) {
+      return `meta viewport content must be non-empty and at most ${META_VIEWPORT_CONTENT_MAX_LENGTH} characters`;
+    }
+    const compact = compactAscii(decodeHtmlEntities(content)).toLowerCase();
+    if (
+      compact.includes("javascript:") ||
+      compact.includes("vbscript:") ||
+      compact.includes("data:text/html") ||
+      compact.includes("//") ||
+      /[a-z][a-z0-9+.-]*:/u.test(compact)
+    ) {
+      return "meta viewport content must not contain a URL or unsafe scheme";
+    }
+    return undefined;
+  }
+  return "only the required Content-Security-Policy meta tag is allowed";
+}
+
 function validateMetaTag(attrs: Map<string, string>): string | undefined {
   const httpEquiv = attrs.get("http-equiv");
   const content = attrs.get("content");
   if (httpEquiv?.toLowerCase() === "refresh") return "meta refresh is not allowed";
-  if (httpEquiv === undefined || content === undefined) {
+  if (httpEquiv === undefined) return validateInertMetaTag(attrs);
+  if (content === undefined) {
     return "only the required Content-Security-Policy meta tag is allowed";
   }
   if (attrs.size !== 2) {
@@ -1266,7 +1307,6 @@ function validateTagAllowed(tag: string): string | undefined {
 function collectHtmlErrors(html: string, fileName: string): string[] {
   const errors: string[] = [];
   const stack: Array<{ name: string; index: number }> = [];
-  let metaCount = 0;
   let cspCount = 0;
   let index = 0;
   const pushError = (error: HtmlError): void => {
@@ -1354,7 +1394,6 @@ function collectHtmlErrors(html: string, fileName: string): string[] {
       break;
     }
     if (parsed.name === "meta") {
-      metaCount += 1;
       const metaError = validateMetaTag(parsed.attrs);
       if (metaError !== undefined) {
         pushError({ index, message: metaError });
@@ -1368,7 +1407,9 @@ function collectHtmlErrors(html: string, fileName: string): string[] {
         pushError({ index, message: attrError });
         break;
       }
-      cspCount += 1;
+      if ((parsed.attrs.get("http-equiv") ?? "").toLowerCase() === "content-security-policy") {
+        cspCount += 1;
+      }
     } else {
       const attrError = validateTagAttributes(parsed.name, parsed.attrs);
       if (attrError !== undefined) {
@@ -1411,7 +1452,7 @@ function collectHtmlErrors(html: string, fileName: string): string[] {
   }
   if (errors.length === 0 && cspCount === 0) {
     pushError({ index: 0, message: "required Content-Security-Policy meta tag is missing" });
-  } else if (errors.length === 0 && (cspCount !== 1 || metaCount !== 1)) {
+  } else if (errors.length === 0 && cspCount !== 1) {
     pushError({ index: 0, message: "exactly one Content-Security-Policy meta tag is required" });
   }
   return errors;

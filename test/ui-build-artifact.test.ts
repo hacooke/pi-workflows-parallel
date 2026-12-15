@@ -255,6 +255,30 @@ describe("design artifact path and manifest", () => {
     rmSync(thirdPath);
   });
 
+  it("validates a realistic responsive document head through artifact and file validation", async () => {
+    const { artifactRoot, projectCwd, runId } = await artifactDirs("ui-artifact-responsive-head");
+    const content = html(
+      "<main><h1>Responsive plan</h1></main>",
+      '<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">',
+    ).replace("body {", "html { scroll-behavior: smooth; }\n  body {");
+    writeArtifact(artifactRoot, runId, 1, content);
+    const validation = validateDesignArtifact({
+      artifactRoot,
+      runId,
+      round: 1,
+      projectCwd,
+      report: designerReport,
+    });
+    expect(validation.ok).toBe(true);
+    const fileValidation = validateDesignArtifactFile({
+      artifactRoot,
+      runId,
+      round: 1,
+      projectCwd,
+    });
+    expect(fileValidation.ok).toBe(true);
+  });
+
   it("rejects an artifact directory inside or equal to projectCwd", async () => {
     const projectCwd = await makeTempDir("ui-artifact-inside-project");
     const nested = path.join(projectCwd, "artifacts");
@@ -438,6 +462,136 @@ describe("static HTML allowlist validation", () => {
         "\n",
       ),
     ).toContain("exactly one Content-Security-Policy meta tag");
+  });
+
+  it("accepts inert charset, viewport, and scroll-behavior declarations", () => {
+    const content = compliantHtml
+      .replace(
+        "<title>",
+        '<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>',
+      )
+      .replace("body {", "html { scroll-behavior: smooth; }\n  body {");
+    expect(validateStaticHtml(content, "design-plan-r1.html")).toEqual([]);
+  });
+
+  it.each([
+    [
+      "refresh",
+      compliantHtml.replace("<title>", '<meta http-equiv="refresh" content="0"><title>'),
+      /meta refresh is not allowed/,
+    ],
+    [
+      "unknown http-equiv",
+      compliantHtml.replace("<title>", '<meta http-equiv="x" content="y"><title>'),
+      /meta http-equiv "x" is not allowed/,
+    ],
+    [
+      "viewport URL content",
+      compliantHtml.replace(
+        "<title>",
+        '<meta name="viewport" content="width=device-width, https://example.test"><title>',
+      ),
+      /meta viewport content must not contain a URL or unsafe scheme/,
+    ],
+    [
+      "unknown meta name",
+      compliantHtml.replace("<title>", '<meta name="description" content="x"><title>'),
+      /meta name "description" is not allowed/,
+    ],
+    [
+      "behavior binding",
+      compliantHtml.replace("color: #111;", "behavior: url(x.htc);"),
+      /CSS behavior binding is not allowed/,
+    ],
+    [
+      "-ms-behavior binding",
+      compliantHtml.replace("color: #111;", "-ms-behavior: url(x.htc);"),
+      /CSS behavior binding is not allowed/,
+    ],
+    [
+      "-moz-binding",
+      compliantHtml.replace("color: #111;", "-moz-binding: url(x.xml#x);"),
+      /CSS behavior binding is not allowed/,
+    ],
+    [
+      "star-hack behavior binding",
+      compliantHtml.replace("color: #111;", "*behavior: url(#default#time2);"),
+      /CSS behavior binding is not allowed/,
+    ],
+    [
+      "underscore behavior binding",
+      compliantHtml.replace("color: #111;", "_behavior: url(#default#time2);"),
+      /CSS behavior binding is not allowed/,
+    ],
+    [
+      "behavior inside a media query",
+      `${compliantHtml.replace("</style>", "@media (min-width: 1px) { .x { behavior: url(x.htc); } }\n</style>")}`,
+      /CSS behavior binding is not allowed/,
+    ],
+    [
+      "entity-encoded javascript scheme in viewport",
+      compliantHtml.replace(
+        "<title>",
+        '<meta name="viewport" content="&#106;avascript:alert(1)"><title>',
+      ),
+      /meta viewport content must not contain a URL or unsafe scheme/,
+    ],
+    [
+      "mixed-case javascript scheme in viewport",
+      compliantHtml.replace(
+        "<title>",
+        '<meta name="viewport" content="JaVaScRiPt:alert(1)"><title>',
+      ),
+      /meta viewport content must not contain a URL or unsafe scheme/,
+    ],
+    [
+      "protocol-relative viewport content",
+      compliantHtml.replace("<title>", '<meta name="viewport" content="//evil.test"><title>'),
+      /meta viewport content must not contain a URL or unsafe scheme/,
+    ],
+    [
+      "data html viewport content",
+      compliantHtml.replace(
+        "<title>",
+        '<meta name="viewport" content="data:text/html;base64,PHNjcmlwdD4="><title>',
+      ),
+      /meta viewport content must not contain a URL or unsafe scheme/,
+    ],
+    [
+      "viewport extra attribute",
+      compliantHtml.replace(
+        "<title>",
+        '<meta name="viewport" id="v" content="width=device-width"><title>',
+      ),
+      /meta viewport accepts only name and content/,
+    ],
+    [
+      "padded oversized viewport content",
+      compliantHtml.replace(
+        "<title>",
+        `<meta name="viewport" content="${" ".repeat(300)}width=device-width"><title>`,
+      ),
+      /meta viewport content must be non-empty and at most 256 characters/,
+    ],
+    [
+      "oversized charset token",
+      compliantHtml.replace("<title>", `<meta charset="${"a".repeat(41)}"><title>`),
+      /meta charset must be a bounded charset token/,
+    ],
+    [
+      "charset token with a scheme character",
+      compliantHtml.replace("<title>", '<meta charset="utf-8:evil"><title>'),
+      /meta charset must be a bounded charset token/,
+    ],
+    [
+      "meta property",
+      compliantHtml.replace("<title>", '<meta property="og:title" content="x"><title>'),
+      /only the required Content-Security-Policy meta tag is allowed/,
+    ],
+  ])("rejects %s", (_label, content, expected) => {
+    const errors = validateStaticHtml(content, "design-plan-r1.html");
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.join("\n")).toMatch(expected);
   });
 });
 
