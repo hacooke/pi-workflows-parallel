@@ -2876,7 +2876,8 @@ export class WorkflowServer {
     if (interaction.kind === "decision") {
       return {
         outcome: "rejected",
-        error: "Protected human decisions cannot be answered by the workflow tool",
+        error:
+          "Protected human decisions and human review checkpoints cannot be answered by the workflow tool",
       };
     }
     if (interaction.kind !== "checkpoint") {
@@ -2970,7 +2971,7 @@ export class WorkflowServer {
       submissionId: options.submissionId,
       idempotencyKey: options.idempotencyKey,
       expectedRevision: options.expectedRevision,
-      payload: options.response as JsonValue,
+      payload: accepted.decision.response as unknown as JsonValue,
       accepted: true,
       receipt: accepted.decision as unknown as JsonValue,
     });
@@ -3536,6 +3537,11 @@ export class WorkflowServer {
     if (request.requestDigest !== message.requestDigest) {
       throw new Error("Telegram answer request digest is stale");
     }
+    if (request.review !== undefined) {
+      throw new Error(
+        "Human review checkpoint requires a typed review response payload, which Telegram cannot submit; answer in Pi with /workflow answer.",
+      );
+    }
     const afterCommit: Array<() => void> = [];
     const result = this.state.transaction(() =>
       this.acceptDecisionAnswer({
@@ -3567,6 +3573,7 @@ export class WorkflowServer {
     const interactions = this.serverState.listPendingDecisionInteractions();
     for (const interaction of interactions) {
       const request = interaction.contract as unknown as HumanDecisionRequest;
+      if (request.review !== undefined) continue;
       if (
         !audienceChannels(this.decisionChannelConfig, request.audience).includes(active.channelId)
       ) {
@@ -3589,6 +3596,7 @@ export class WorkflowServer {
 
     const requests = await this.decisions.listRequests();
     for (const request of requests) {
+      if (request.review !== undefined) continue;
       if (
         !audienceChannels(this.decisionChannelConfig, request.audience).includes(active.channelId)
       ) {
@@ -3632,6 +3640,7 @@ export class WorkflowServer {
     const pollRequests: HumanDecisionChannelRequest[] = [];
     for (const interaction of interactions) {
       const request = interaction.contract as unknown as HumanDecisionRequest;
+      if (request.review !== undefined) continue;
       if (
         !audienceChannels(this.decisionChannelConfig, request.audience).includes(active.channelId)
       ) {
@@ -4401,7 +4410,7 @@ export class WorkflowServer {
             submissionId,
             idempotencyKey: submissionId,
             expectedRevision: interaction.revision,
-            payload: request.defaultResponse as JsonValue,
+            payload: accepted.decision.response as unknown as JsonValue,
             accepted: true,
             receipt: accepted.decision as unknown as JsonValue,
           });

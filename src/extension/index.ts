@@ -1755,6 +1755,9 @@ function decisionResponse(value: unknown): HumanDecisionResponse {
     return {
       choice: value.choice,
       ...(isRecord(value.input) ? { input: value.input as Record<string, string> } : {}),
+      ...(isRecord(value.review)
+        ? { review: value.review as unknown as NonNullable<HumanDecisionResponse["review"]> }
+        : {}),
     };
   }
   if (isRecord(value) && typeof value.answer === "string") return { choice: value.answer };

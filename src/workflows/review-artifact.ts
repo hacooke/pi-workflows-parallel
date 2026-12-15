@@ -41,6 +41,7 @@ export const REVIEW_ARTIFACT_SCHEMA = "pi-workflows.review-artifact.v1";
 export const REVIEW_BUNDLE_SCHEMA = "pi-workflows.review-bundle.v1";
 export const REVIEW_TOUR_STEP_SCHEMA = "pi-workflows.review-tour-step.v1";
 export const REVIEW_COMMENT_SCHEMA = "pi-workflows.review-comment.v1";
+export const REVIEW_UNANCHORED_COMMENT_SCHEMA = "pi-workflows.review-comment-unanchored.v1";
 export const REVIEW_BRIEF_SCHEMA = "pi-workflows.review-brief.v1";
 export const REVIEW_HOST_FACTS_SCHEMA = "pi-workflows.review-host-facts.v1";
 export const REVIEW_ARTIFACT_MAX_BYTES = 5 * 1024 * 1024;
@@ -719,6 +720,15 @@ export type ReviewComment = {
   suggestion?: ReviewSuggestion;
 };
 
+export type ReviewUnanchoredComment = {
+  schema: typeof REVIEW_UNANCHORED_COMMENT_SCHEMA;
+  body: string;
+  author: ReviewAuthor;
+  suggestion?: ReviewSuggestion;
+};
+
+export type ReviewCheckpointComment = ReviewComment | ReviewUnanchoredComment;
+
 function parseReviewAuthorAt(
   value: unknown,
   path: string,
@@ -761,6 +771,35 @@ function parseReviewSuggestionAt(
   return { replacementText };
 }
 
+type ReviewCommentFields = {
+  body: string;
+  author: ReviewAuthor;
+  suggestion?: ReviewSuggestion;
+};
+
+function parseReviewCommentFields(
+  record: Record<string, unknown>,
+  path: string,
+  issues: ReviewIssue[],
+): ReviewCommentFields | undefined {
+  const body = reviewTextField(record, "body", path, issues, { multiline: true });
+  const author = parseReviewAuthorAt(
+    reviewField(record, "author", path, issues),
+    `${path}.author`,
+    issues,
+  );
+  let suggestion: ReviewSuggestion | undefined;
+  if (hasReviewField(record, "suggestion", path, issues)) {
+    suggestion = parseReviewSuggestionAt(
+      reviewField(record, "suggestion", path, issues),
+      `${path}.suggestion`,
+      issues,
+    );
+  }
+  if (body === undefined || author === undefined) return undefined;
+  return { body, author, ...(suggestion === undefined ? {} : { suggestion }) };
+}
+
 export function parseReviewComment(
   value: unknown,
   path = "comment",
@@ -782,31 +821,45 @@ export function parseReviewComment(
     targetOptions,
   );
   if (!target.ok) issues.push(...target.issues);
-  const body = reviewTextField(record, "body", path, issues, { multiline: true });
-  const author = parseReviewAuthorAt(
-    reviewField(record, "author", path, issues),
-    `${path}.author`,
-    issues,
-  );
-  let suggestion: ReviewSuggestion | undefined;
-  if (hasReviewField(record, "suggestion", path, issues)) {
-    suggestion = parseReviewSuggestionAt(
-      reviewField(record, "suggestion", path, issues),
-      `${path}.suggestion`,
-      issues,
-    );
-  }
-  if (!schemaOk || !target.ok || body === undefined || author === undefined) {
+  const fields = parseReviewCommentFields(record, path, issues);
+  if (!schemaOk || !target.ok || fields === undefined || issues.length > 0) {
     return reviewFailed(issues);
   }
-  if (issues.length > 0) return reviewFailed(issues);
-  return reviewOk({
-    schema: REVIEW_COMMENT_SCHEMA,
-    target: target.value,
-    body,
-    author,
-    ...(suggestion === undefined ? {} : { suggestion }),
-  });
+  return reviewOk({ schema: REVIEW_COMMENT_SCHEMA, target: target.value, ...fields });
+}
+
+export function parseReviewUnanchoredComment(
+  value: unknown,
+  path = "comment",
+): ReviewParseResult<ReviewUnanchoredComment> {
+  const issues: ReviewIssue[] = [];
+  const record = strictReviewRecord(
+    value,
+    path,
+    ["schema", "body", "author"],
+    ["suggestion"],
+    issues,
+  );
+  if (record === undefined) return reviewFailed(issues);
+  const schemaOk = requireReviewSchemaField(record, path, REVIEW_UNANCHORED_COMMENT_SCHEMA, issues);
+  const fields = parseReviewCommentFields(record, path, issues);
+  if (!schemaOk || fields === undefined || issues.length > 0) {
+    return reviewFailed(issues);
+  }
+  return reviewOk({ schema: REVIEW_UNANCHORED_COMMENT_SCHEMA, ...fields });
+}
+
+export function parseReviewCheckpointComment(
+  value: unknown,
+  path = "comment",
+): ReviewParseResult<ReviewCheckpointComment> {
+  if (!isReviewPlainRecord(value)) {
+    return parseReviewComment(value, path);
+  }
+  if (value.schema === REVIEW_UNANCHORED_COMMENT_SCHEMA) {
+    return parseReviewUnanchoredComment(value, path);
+  }
+  return parseReviewComment(value, path);
 }
 
 export type ReviewTourStep = {

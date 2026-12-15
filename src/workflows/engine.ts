@@ -25,6 +25,7 @@ import {
 } from "./errors.js";
 import { resolveNext, resolveNextForOutcome, validateWorkflowDefinition } from "./graph.js";
 import { createHumanDecisionRequest } from "./human-decision.js";
+import { createHumanReviewRequest } from "./human-review.js";
 import { extractJsonValue } from "./json.js";
 import { workflowRequestId } from "./requests.js";
 import {
@@ -1732,25 +1733,37 @@ async function checkpointRequest(
     attemptId: string;
   },
 ): Promise<{ requestId: string; requestKind: "checkpoint" | "decision"; contract: JsonValue }> {
-  if (node.humanDecision !== undefined) {
-    const prompt = await node.humanDecision.request(context);
+  const human = node.humanReview ?? node.humanDecision;
+  if (human !== undefined) {
+    const prompt = await human.request(context);
     const audience =
-      typeof node.humanDecision.audience === "function"
-        ? await node.humanDecision.audience(context)
-        : node.humanDecision.audience;
+      typeof human.audience === "function" ? await human.audience(context) : human.audience;
     const timeout =
-      typeof node.humanDecision.onTimeout === "function"
-        ? await node.humanDecision.onTimeout(context)
-        : node.humanDecision.onTimeout;
-    const request = createHumanDecisionRequest({
-      runId: context.state.runId,
-      workflowName: execution.workflowName,
-      nodeId: execution.nodeId,
-      attemptId: execution.attemptId,
-      contract: { audience, choices: node.humanDecision.choices },
-      prompt,
-      ...(timeout !== undefined ? { timeout } : {}),
-    });
+      typeof human.onTimeout === "function" ? await human.onTimeout(context) : human.onTimeout;
+    const request =
+      node.humanReview !== undefined
+        ? createHumanReviewRequest({
+            runId: context.state.runId,
+            workflowName: execution.workflowName,
+            nodeId: execution.nodeId,
+            attemptId: execution.attemptId,
+            contract: {
+              audience,
+              choices: node.humanReview.choices,
+              review: node.humanReview.review,
+            },
+            prompt: prompt as Parameters<typeof createHumanReviewRequest>[0]["prompt"],
+            ...(timeout !== undefined ? { timeout } : {}),
+          })
+        : createHumanDecisionRequest({
+            runId: context.state.runId,
+            workflowName: execution.workflowName,
+            nodeId: execution.nodeId,
+            attemptId: execution.attemptId,
+            contract: { audience, choices: node.humanDecision!.choices },
+            prompt: prompt as Parameters<typeof createHumanDecisionRequest>[0]["prompt"],
+            ...(timeout !== undefined ? { timeout } : {}),
+          });
     return {
       requestId: request.decisionId,
       requestKind: "decision",

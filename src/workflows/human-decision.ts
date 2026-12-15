@@ -2,12 +2,22 @@ import { createHash, randomUUID } from "node:crypto";
 import { StateDatabase, workflowStatePath } from "../state/database.js";
 import { resourceIdFor, tokenHash } from "../state/mutation.js";
 import { recordViewerDeltas } from "../state/viewer.js";
+import { authoringError } from "./authoring-error.js";
 import {
   digestCanonical,
   normalizeDecisionPresentation,
   validateHumanDecisionRequestIntegrity,
 } from "./decision-presentation.js";
 import { checkpoint } from "./definition.js";
+import {
+  validateHumanDecisionChoice,
+  validateHumanDecisionChoices,
+  validateHumanDecisionResponseForChoices,
+} from "./human-decision-contract.js";
+import {
+  parseHumanReviewContractRecord,
+  type HumanReviewContractRecord,
+} from "./human-review-contract.js";
 import type { RunWriteAuthority } from "./store.js";
 import type {
   CheckpointNodeDefinition,
@@ -84,14 +94,14 @@ export function textInput<const TName extends string>(options: {
 export function choice<const TChoice extends HumanDecisionChoiceDefinition>(
   definition: TChoice,
 ): TChoice {
-  validateChoice(definition, "choice");
+  validateHumanDecisionChoice(definition, "choice");
   return definition;
 }
 
 export function defineHumanChoices<const TChoices extends HumanDecisionChoiceMap>(
   choices: TChoices,
 ): TChoices {
-  validateChoices(choices);
+  validateHumanDecisionChoices(choices);
   return Object.freeze({ ...choices });
 }
 
@@ -99,11 +109,17 @@ export function defineHumanChoices<const TChoices extends HumanDecisionChoiceMap
 export function humanDecision<const TChoices extends HumanDecisionChoiceMap>(
   definition: HumanDecisionDefinition<TChoices>,
 ): CheckpointNodeDefinition & { readonly __humanChoices?: TChoices } {
+  validateHumanDecisionAuthoringEnvelope(definition as unknown as Record<string, unknown>);
+  if (definition.onTimeout !== undefined && typeof definition.onTimeout !== "function") {
+    validateHumanDecisionTimeoutEnvelope(
+      definition.onTimeout as unknown as Record<string, unknown>,
+    );
+  }
   const audience =
     typeof definition.audience === "function"
       ? definition.audience
       : requireSimpleId(definition.audience, "Human decision audience");
-  validateChoices(definition.choices);
+  validateHumanDecisionChoices(definition.choices);
   if (typeof definition.request !== "function") {
     throw new Error("Human decision request must be a function");
   }
@@ -138,7 +154,7 @@ export function humanDecisionEdge<
   choices: TChoices;
   cases: TCases & Record<Exclude<keyof TCases, keyof TChoices>, never>;
 }): { from: TFrom; switch: { on: "$.choice"; cases: TCases } } {
-  validateChoices(args.choices);
+  validateHumanDecisionChoices(args.choices);
   for (const key of Object.keys(args.choices)) {
     if (!Object.hasOwn(args.cases, key)) {
       throw new Error(`Human decision edge is missing case for choice ${JSON.stringify(key)}`);
@@ -157,13 +173,19 @@ export function createHumanDecisionRequest(input: {
   workflowName: string;
   nodeId: string;
   attemptId: string;
-  contract: { audience: string; choices: HumanDecisionChoiceMap };
+  contract: {
+    audience: string;
+    choices: HumanDecisionChoiceMap;
+    review?: HumanReviewContractRecord;
+  };
   prompt: HumanDecisionPrompt;
   timeout?: HumanDecisionTimeout;
   createdAt?: string;
 }): HumanDecisionRequest {
-  validateChoices(input.contract.choices);
+  validateHumanDecisionChoices(input.contract.choices);
+  const review = normalizeDecisionReview(input.contract.review);
   const createdAt = input.createdAt ?? new Date().toISOString();
+  validateHumanDecisionPromptEnvelope(input.prompt as unknown as Record<string, unknown>);
   const title = requireString(input.prompt.title, "Human decision title");
   if (input.timeout !== undefined && input.prompt.expiresAt !== undefined) {
     throw new Error("Human decision request cannot combine expiresAt with onTimeout");
@@ -179,7 +201,11 @@ export function createHumanDecisionRequest(input: {
   const defaultResponse =
     input.timeout === undefined
       ? undefined
-      : validateResponseForChoices(input.contract.choices, input.timeout.response);
+      : validateHumanDecisionResponseForChoices(
+          input.contract.choices,
+          input.timeout.response,
+          review,
+        );
   const expiresAt =
     input.timeout === undefined
       ? validateExpiry(input.prompt.expiresAt, createdAt)
@@ -207,6 +233,7 @@ export function createHumanDecisionRequest(input: {
   const basis = {
     schema: "pi-workflows.human-decision-request.v1" as const,
     ...common,
+    ...(review !== undefined ? { review } : {}),
     subject: prompt.subject,
     presentation,
     revision,
@@ -225,6 +252,18 @@ export function createHumanDecisionRequest(input: {
   };
 }
 
+function normalizeDecisionReview(
+  value: HumanReviewContractRecord | undefined,
+): HumanReviewContractRecord | undefined {
+  if (value === undefined) return undefined;
+  const parsed = parseHumanReviewContractRecord(value, "review");
+  if (!parsed.ok) {
+    const details = parsed.issues.map((issue) => `${issue.path}: ${issue.message}`).join("; ");
+    throw new Error(`Human decision review contract is invalid: ${details}`);
+  }
+  return parsed.value;
+}
+
 function decisionIdFor(
   input: Pick<Parameters<typeof createHumanDecisionRequest>[0], "runId" | "nodeId" | "attemptId">,
   requestDigest: string,
@@ -241,59 +280,36 @@ export function validateHumanDecisionResponse(
   request: HumanDecisionRequest,
   value: unknown,
 ): HumanDecisionResponse {
-  return validateResponseForChoices(request.choices, value);
+  return validateHumanDecisionResponseForChoices(request.choices, value, request.review);
 }
 
-function validateResponseForChoices(
-  choices: HumanDecisionChoiceMap,
-  value: unknown,
-): HumanDecisionResponse {
-  const response = requireRecord(value, "Human decision response");
-  const selected = response.choice;
-  if (typeof selected !== "string" || !Object.hasOwn(choices, selected)) {
-    throw new Error(`Human decision choice ${JSON.stringify(selected)} is not available`);
-  }
-  const selectedChoice = choices[selected];
-  if (!selectedChoice) throw new Error("Human decision choice contract is missing");
-  if (selectedChoice.input === undefined) {
-    if (response.input !== undefined) {
-      throw new Error(`Human decision choice ${selected} does not accept input`);
-    }
-    return { choice: selected };
-  }
-  const rawInput = requireRecord(response.input, `Human decision choice ${selected} input`);
-  const keys = Object.keys(rawInput);
-  if (keys.length !== 1 || keys[0] !== selectedChoice.input.name) {
-    throw new Error(
-      `Human decision choice ${selected} input must contain only ${selectedChoice.input.name}`,
-    );
-  }
-  const text = rawInput[selectedChoice.input.name];
-  if (typeof text !== "string") {
-    throw new Error(`Human decision choice ${selected} input must be text`);
-  }
-  if (
-    text.length < selectedChoice.input.minLength ||
-    text.length > selectedChoice.input.maxLength
-  ) {
-    throw new Error(
-      `Human decision choice ${selected} input length must be ${selectedChoice.input.minLength} through ${selectedChoice.input.maxLength}`,
-    );
-  }
-  return { choice: selected, input: { [selectedChoice.input.name]: text } };
+function responseFields(value: HumanDecisionResponse): HumanDecisionResponse {
+  return {
+    choice: value.choice,
+    ...(value.input === undefined ? {} : { input: value.input }),
+    ...(value.review === undefined ? {} : { review: value.review }),
+  };
 }
 
 export function validateHumanDecisionSubmission(
   request: HumanDecisionRequest,
   value: HumanDecisionSubmission,
 ): HumanDecisionSubmission {
+  validateHumanDecisionSubmissionEnvelope(value as unknown as Record<string, unknown>);
   if (value.decisionId !== request.decisionId || value.requestDigest !== request.requestDigest) {
     throw new Error("Human decision answer is stale or belongs to another request");
   }
   if (request.expiresAt !== undefined && Date.parse(request.expiresAt) <= Date.now()) {
     throw new Error("Human decision request has expired");
   }
-  const response = validateHumanDecisionResponse(request, value);
+  const response = validateHumanDecisionResponse(
+    request,
+    responseFields({
+      choice: value.choice,
+      ...(value.input === undefined ? {} : { input: value.input }),
+      ...(value.review === undefined ? {} : { review: value.review }),
+    }),
+  );
   const source = requireRecord(value.source, "Human decision source");
   const channel = requireChannelId(source.channel, "Human decision channel");
   const actorId = requireString(source.actorId, "Human decision actor");
@@ -491,6 +507,7 @@ export class HumanDecisionStore {
   ): HumanDecisionAcceptance {
     validateHumanDecisionRequestIntegrity(request);
     const normalized = validateHumanDecisionSubmission(request, submission);
+    const response = validateHumanDecisionResponse(request, responseFields(normalized));
     const attemptedAt = new Date().toISOString();
     const attemptId = digestHex({
       decisionId: request.decisionId,
@@ -500,14 +517,14 @@ export class HumanDecisionStore {
       schema: "pi-workflows.human-decision-accepted.v1",
       decisionId: request.decisionId,
       requestDigest: request.requestDigest,
-      response: validateHumanDecisionResponse(request, normalized),
+      response,
       provenance: "human",
       source: normalized.source,
       idempotencyKey: normalized.idempotencyKey,
       acceptedAt: attemptedAt,
       answerDigest: digest({
         requestDigest: request.requestDigest,
-        response: validateHumanDecisionResponse(request, normalized),
+        response,
         source: normalized.source,
       }),
       subjectDigest: request.subjectDigest,
@@ -1314,42 +1331,70 @@ function validatePresentedText(value: string, label: string): void {
   }
 }
 
-function validateChoices(choices: HumanDecisionChoiceMap): void {
-  const entries = Object.entries(choices);
-  if (entries.length === 0) throw new Error("Human decision choices must not be empty");
-  const labels = new Set<string>();
-  for (const [key, definition] of entries) {
-    if (!CHOICE_PATTERN.test(key)) {
-      throw new Error(`Human decision choice ${JSON.stringify(key)} is invalid`);
-    }
-    validateChoice(definition, `Human decision choice ${key}`);
-    if (labels.has(definition.label)) {
-      throw new Error(
-        `Human decision choice label ${JSON.stringify(definition.label)} is duplicated`,
-      );
-    }
-    labels.add(definition.label);
+function validateHumanDecisionTimeoutEnvelope(timeout: Record<string, unknown>): void {
+  const allowed = ["afterMs", "response"];
+  const replacements: Record<string, string> = {
+    deadline: "use afterMs",
+    default: "use response",
+    defaultResponse: "use response",
+  };
+  for (const key of Object.keys(timeout)) {
+    if (allowed.includes(key)) continue;
+    const replacement = replacements[key];
+    throw authoringError(
+      replacement === undefined
+        ? `Invalid workflow definition: humanDecision onTimeout has unknown field ${key}`
+        : `Invalid workflow definition: humanDecision onTimeout.${key} is not supported anymore; ${replacement}`,
+      {
+        code: replacement === undefined ? "invalidNodeField" : "removedAuthoringField",
+        field: `humanDecision.onTimeout.${key}`,
+      },
+    );
   }
 }
 
-function validateChoice(value: unknown, label: string): asserts value is HumanDecisionChoice {
-  const definition = requireRecord(value, label);
-  requireString(definition.label, `${label} label`);
-  if (definition.input !== undefined) {
-    const input = requireRecord(definition.input, `${label} input`);
-    if (input.kind !== "text") throw new Error(`${label} input kind must be text`);
-    requireSimpleId(input.name, `${label} input name`);
-    requireString(input.prompt, `${label} input prompt`);
-    if (!Number.isInteger(input.minLength) || (input.minLength as number) < 0) {
-      throw new Error(`${label} input minLength must be a non-negative integer`);
-    }
-    if (
-      !Number.isInteger(input.maxLength) ||
-      (input.maxLength as number) < 1 ||
-      (input.maxLength as number) < (input.minLength as number)
-    ) {
-      throw new Error(`${label} input maxLength is invalid`);
-    }
+function validateHumanDecisionPromptEnvelope(prompt: Record<string, unknown>): void {
+  const allowed = ["title", "subject", "presentation", "revision", "expiresAt"];
+  for (const key of Object.keys(prompt)) {
+    if (allowed.includes(key)) continue;
+    throw new Error(
+      `Human decision request has unknown field ${JSON.stringify(key)}; allowed fields are title, subject, presentation, revision, expiresAt`,
+    );
+  }
+}
+
+function validateHumanDecisionSubmissionEnvelope(value: Record<string, unknown>): void {
+  const allowed = [
+    "decisionId",
+    "requestDigest",
+    "choice",
+    "input",
+    "review",
+    "source",
+    "idempotencyKey",
+  ];
+  for (const key of Object.keys(value)) {
+    if (allowed.includes(key)) continue;
+    throw new Error(
+      `Human decision submission has unknown field ${JSON.stringify(key)}; allowed fields are decisionId, requestDigest, choice, input, review, source, idempotencyKey`,
+    );
+  }
+}
+
+function validateHumanDecisionAuthoringEnvelope(definition: Record<string, unknown>): void {
+  const allowed = ["timeoutMs", "statusDetail", "audience", "choices", "request", "onTimeout"];
+  if (Object.hasOwn(definition, "review")) {
+    throw authoringError(
+      "Invalid workflow definition: humanDecision does not accept review; use humanReview() for a review checkpoint",
+      { code: "removedAuthoringField", field: "humanDecision.review" },
+    );
+  }
+  for (const key of Object.keys(definition)) {
+    if (allowed.includes(key)) continue;
+    throw authoringError(`Invalid workflow definition: humanDecision has unknown field ${key}`, {
+      code: "invalidNodeField",
+      field: `humanDecision.${key}`,
+    });
   }
 }
 

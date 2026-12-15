@@ -702,6 +702,9 @@ function wrapNode(
       const human = node.humanDecision;
       const audience = human?.audience;
       const onTimeout = human?.onTimeout;
+      const review = node.humanReview;
+      const reviewAudience = review?.audience;
+      const reviewTimeout = review?.onTimeout;
       return {
         ...common,
         nodeType: "checkpoint",
@@ -724,6 +727,27 @@ function wrapNode(
                         typeof onTimeout === "function"
                           ? (context: WorkflowNodeContext) => onTimeout(project(context))
                           : onTimeout,
+                    }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(review !== undefined
+          ? {
+              humanReview: {
+                audience:
+                  typeof reviewAudience === "function"
+                    ? (context: WorkflowNodeContext) => reviewAudience(project(context))
+                    : reviewAudience!,
+                choices: review.choices,
+                review: structuredClone(review.review),
+                request: (context: WorkflowNodeContext) => review.request(project(context)),
+                ...(reviewTimeout !== undefined
+                  ? {
+                      onTimeout:
+                        typeof reviewTimeout === "function"
+                          ? (context: WorkflowNodeContext) => reviewTimeout(project(context))
+                          : reviewTimeout,
                     }
                   : {}),
               },

@@ -535,9 +535,11 @@ Supported subset, and nothing else:
 Every schema node must declare its `type`. An unsupported keyword, a keyword
 that does not apply to the declared type (`items` on a string), a `required`
 name the properties do not declare, an invalid `pattern`, contradictory bounds,
-an empty `allOf`, an `if` without its `then` (or the reverse), or a schema above
-**16 KiB** of canonical JSON is rejected by `coAgent()` with a node and field
-path error — never silently ignored.
+an empty `allOf`, an `if` without its `then` (or the reverse), or a schema above **16 KiB** of
+canonical JSON, deeper than **32** schema nodes, or more than **512** schema
+nodes total is rejected by `coAgent()` with a node and field path error — never
+silently ignored. These limits are shared with human review response schemas;
+see [Human review checkpoints](HUMAN_REVIEW_CHECKPOINTS.md).
 
 `allOf` and `if`/`then` exist so a contract whose rule spans two fields can be
 enforced by the child tool. A validator that rejects `verdict:

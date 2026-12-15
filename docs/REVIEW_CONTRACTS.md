@@ -170,6 +170,14 @@ for deletion. Its UTF-8 byte length is bounded by `REVIEW_ARTIFACT_MAX_BYTES`;
 this is the artifact size limit, not an arbitrary suggestion cap, and the text
 is never truncated. Oversize text reports at `suggestion.replacementText`.
 
+An unanchored comment uses schema `pi-workflows.review-comment-unanchored.v1`
+with `schema`, `body`, `author`, and optional `suggestion`, and no `target`.
+`parseReviewUnanchoredComment` applies the same body, author, and suggestion
+rules as `parseReviewComment`. `parseReviewCheckpointComment` dispatches by
+schema so a review response can carry anchored and unanchored comments.
+Human review evidence and settlement use these comments as documented in
+[Human review checkpoints](HUMAN_REVIEW_CHECKPOINTS.md).
+
 `ReviewTourStep` uses schema `pi-workflows.review-tour-step.v1` with `schema`,
 `order`, `title`, `narration`, `target`, and optional `focus` (normalized
 non-empty text). `parseReviewTourSteps` validates an array of steps whose
