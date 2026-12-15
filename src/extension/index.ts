@@ -381,8 +381,16 @@ export default function piWorkflows(pi: ExtensionAPI): void {
 
   pi.registerCommand("workflow", {
     description:
-      "Start or control a workflow server run: /workflow <name-or-path> [task | --input-json {…}]; also: status, select, pause, resume, cancel, clear, restart, answer, change-settings, queue-follow-up, remove-follow-up",
+      "Start or control a workflow server run: /workflow <name-or-path> [--recovery] [task | --input-json {…}]; also: status, select, pause, resume, cancel, clear, restart, answer, change-settings, queue-follow-up, remove-follow-up",
     getArgumentCompletions: async (prefix: string) => {
+      // `--recovery` only belongs after the workflow reference; offering it as a
+      // first token would complete to `/workflow --recovery`, which parses as a
+      // workflow named "--recovery".
+      if (/\s/.test(prefix.trim())) {
+        const afterRef = "--recovery";
+        const rest = prefix.trimStart().split(/\s+/).slice(1).join(" ");
+        return afterRef.startsWith(rest) ? [{ value: afterRef, label: afterRef }] : null;
+      }
       const workflows = await listWorkflowMetadata(process.cwd());
       const items = [
         ...workflows.map((workflow) => ({ value: workflow.name, label: workflow.name })),
@@ -568,12 +576,12 @@ export default function piWorkflows(pi: ExtensionAPI): void {
     label: "Workflow",
     description: [
       "List, validate, start, restart, inspect, change settings, queue or remove follow-ups, pause, resume, cancel, answer ordinary checkpoints, update, or complete workflow runs.",
-      "Validation loads and compiles a workflow without creating a run or a model turn; it reports the first composition or definition fault, every unusable static co-agent directory or skill path, and any input fault, one diagnostic per named node.",
-      "A pending step starts a new model turn after your current turn ends. After you start a run, end your turn so the step can be delivered. Do not sleep, poll, or wait for a step inside your turn.",
+      "Validation loads and compiles a workflow without creating a run or a model turn, and reports every authoring fault with one diagnostic per named node. An invalid validation is a tool error.",
+      "A pending step starts a new model turn after your current turn ends; after starting a run, end your turn and do not sleep, poll, or wait for a step inside it.",
       "Protected human decisions cannot be answered with this model-facing tool.",
       "When the user asks to continue or resume the active workflow, call workflow resume immediately.",
       "Use update or submit only when a workflow step contract asks for it, and pass its exact requestId.",
-      "Recovery may correct or restart within existing user permission. Explicit cancellation stops automatic continuation. Never repeat uncertain side effects or bypass the recovery limit.",
+      "A start counts as recovery only with recovery: true for this session's open terminal handoff of the same workflow chain; a start without it is an independent root run, and an invalid recovery intent is refused. Recovery may correct or restart within existing user permission. Explicit cancellation stops continuation. Never repeat uncertain side effects or bypass the recovery limit.",
     ].join(" "),
     parameters: WorkflowToolParameters,
     async execute(rawToolCallId, rawParams, signal, _onUpdate, ctx) {
@@ -980,7 +988,7 @@ async function executeCommand(
         message: [
           `Workflows: ${page.map((item) => `${item.name} (${item.source})`).join(", ")}.`,
           omitted > 0 ? `${omitted} more omitted; list again with offset ${nextOffset}.` : "",
-          "Run one with /workflow <name> [task].",
+          "Run one with /workflow <name> [task], or continue an open terminal handoff with /workflow <name> --recovery [task].",
         ]
           .filter(Boolean)
           .join(" "),
@@ -1029,7 +1037,7 @@ async function executeCommand(
         },
       });
       return {
-        message: `Created workflow run ${resolved.workflowName} as ${runId}. This confirms the run, not worktree creation or implementation. Complete the next delivered step using its exact contract. The first step arrives as a new model turn. End this turn now so it can be delivered, and do not wait for it inside this turn.`,
+        message: `Created workflow run ${resolved.workflowName} as ${runId}. This confirms the run, not worktree creation or implementation. The first step arrives as a new model turn using its exact contract; end this turn so it can be delivered.`,
         details: { action: "start", runId, response: response.receipt ?? null },
       };
     }

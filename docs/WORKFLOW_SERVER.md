@@ -151,6 +151,8 @@ A lifecycle transaction updates the run, queue, attempt, decision, lease, event,
 
 A terminal state commits before the server builds its terminal workflow message. Missing or invalid presentation data can prevent that message, but it cannot roll back completion, failure, or cancellation. The server schedules another attempt and also finds missing terminal messages when it starts, so repaired presentation data can produce the same terminal message later.
 
+`run.start` accepts `recovery: true` only when the origin session has an open terminal handoff for the same workflow chain (same workflow name, source ref, and definition digest). It attaches the run to that chain, consumes the handoff, and enforces the shared two-launch recovery limit; corrected input or another project directory still continues that chain because neither is compared. An ordinary start without recovery never consumes a handoff and creates an independent root run. A recovery intent with no open handoff or for another chain is rejected rather than downgraded. A restart targets the exact terminal run and revision; when an open terminal handoff exists it must target that exact terminal run and counts as a recovery launch.
+
 Waiting and paused work does not keep a runner or a live claim. Resume takes a new claim generation and starts a new runner from the last durable boundary.
 
 ## Runner lifecycle

@@ -86,7 +86,7 @@ export class WorkflowRecovery {
     const count = this.launchCount(rootRunId);
     if (count >= MAX_RECOVERY_LAUNCHES) {
       throw new Error(
-        `Automatic workflow recovery reached its ${MAX_RECOVERY_LAUNCHES}-launch limit. Report a blocker; do not start repeated work.`,
+        `Workflow recovery reached its ${MAX_RECOVERY_LAUNCHES}-launch limit for this chain. Report a blocker; do not start repeated work.`,
       );
     }
     const unresolved = this.state.connection

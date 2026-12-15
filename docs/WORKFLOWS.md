@@ -226,14 +226,14 @@ the other commands instead of ignoring them.
 
 ### Diagnostics
 
-One result carries the first composition or definition fault resolution
-reaches, every static co-agent directory or skill-path fault the shared graph
-collector yields, and any input fault when the workflow still loaded, in
-reporting order and without truncation. `validate` reports every fault the
-collector yields; `start` throws the first. A composition or definition fault
-stops the report, so a file with several of those still needs one run per fault.
-A fault that names several nodes reports one diagnostic per node, each with a
-message about that node.
+One result carries either the first load, composition, or definition-shape fault
+resolution reaches, or every graph, edge, and static co-agent `projectCwd`,
+skill-path, or extension-path fault the shared graph collector yields, plus any
+input fault when the workflow still loaded, in reporting order and without
+truncation. `validate` reports every fault the collector yields; `start` throws
+the first. A load, composition, or shape fault stops the report, so a file with
+several of those still needs one run per fault. A fault that names several
+nodes reports one diagnostic per node, each with a message about that node.
 
 Each diagnostic has a `severity` (`error` or `warning`), a stable `code`, the
 `message` the validator already produced, the workflow `ref`, the resolved
@@ -513,23 +513,28 @@ effects. The workflow server rejects a stale revision or unsettled external effe
 reserving work. An identical retry adopts the same child run.
 
 An owned terminal turn can start or restart work within existing user permission.
-A launch is a recovery of that terminal handoff only when the caller passes the
-explicit `recovery: true` intent on `workflow start` (or restarts that run) **and**
-continues the same workflow chain: same workflow name, source ref, and definition
-digest. Nothing else is read as intent — not the turn kind, not the project
-directory, not a matching workflow name. A recovery intent with no open handoff,
-or one naming another chain, is refused rather than downgraded to a normal start. Each terminal
-handoff can create only one recovery run. A repeated recovery command is refused with
-that run's id, even after the run finishes. Both commands count toward a shared limit of two
-automatic launches per recovery chain. Any other start — a different workflow, the
-same workflow with another input or project, or a start from a post-workflow
-terminal turn without the flag — is an independent root run with its own budget
-and never consumes the handoff. The project directory is never part of this
-decision. Each terminal turn has a
-15-minute active-time limit. Disconnects and server downtime do not consume that
-time. Saved launch counts and active elapsed time survive reconnects. An
-interrupted recovery turn stops with a visible blocker rather than silently
-replaying work. A later explicit user request can authorize new work.
+A start is a recovery of that terminal handoff only when the caller passes the
+explicit `recovery: true` intent on `workflow start` **and** continues the same
+workflow chain: same workflow name, source ref, and definition digest. Corrected
+input or another project directory still continues that chain because input and
+project directory are not compared. Nothing else is read as intent — not the
+turn kind, not the project directory, not a matching workflow name. A recovery
+intent with no open handoff, or one naming another chain, is refused rather than
+downgraded to a normal start. Each terminal handoff can create only one recovery
+run. A repeated recovery command is refused with that run's id, even after the
+run finishes.
+
+Any start without `recovery: true` is an independent root run with its own
+budget, whatever its workflow, input, or project directory; it never consumes
+the handoff. Restarts do not take a recovery flag: when the session has an open
+terminal handoff, restart must target that exact terminal run. Recovery launches
+through `recovery: true` and restarts admitted against the open terminal handoff
+count toward a shared limit of two recovery launches per chain. Each terminal
+turn has a 15-minute active-time limit. Disconnects and server downtime do not
+consume that time. Saved launch counts and active elapsed time survive
+reconnects. An interrupted recovery turn stops with a visible blocker rather
+than silently replaying work. A later explicit user request can authorize new
+work.
 
 Queued follow-ups wait for the source's terminal turn to finish successfully. Another
 workflow started during recovery must also release the session before a follow-up
@@ -930,10 +935,19 @@ The model sees one `workflow` tool. Its `action` field supports:
 - `validate` with a workflow name or path and optional structured input, which
   loads and compiles the workflow and reports every authoring fault without
   creating a run (see [Validating a workflow](#validating-a-workflow));
-- `start` with a workflow name or path and structured input;
+- `start` with a workflow name or path, structured input, and optional
+  `recovery: true` to continue this session's open terminal handoff as recovery
+  of the same workflow chain;
+- `restart` with an exact terminal `runId` and `expectedRevision` from the run
+  view's `runRevision`; it starts fresh with the original input and counts as a
+  recovery launch when admitted against the open terminal handoff;
 - `status` for every run of the session or a supplied run ID;
 - `pause` and `resume` for the selected or current run, or a supplied run ID;
 - `cancel` for the active run or a supplied run ID;
+- `change-settings` with an RFC 6902 JSON Patch and optional `runId`, `scopeId`,
+  and `expectedChangeNumber`;
+- `queue-follow-up` and `remove-follow-up` for post-completion prompts on the
+  selected or current run, or a supplied run ID;
 - `answer` with an exact checkpoint `requestId` and input;
 - `update` with an exact agent `requestId` and a non-completing update;
 - `submit` with an exact agent `requestId` and its output.

@@ -294,7 +294,7 @@ A settings scope uses its resource revision as its public change number. Each ac
 - An ambiguous external effect is shown as unresolved.
 
 Recovery uses existing records. `runs.recovery_root_run_id` and
-`runs.recovery_source_message_id` bind an automatic start or restart to the exact
+`runs.recovery_source_message_id` bind a recovery start or restart to the exact
 terminal message and original chain. A unique source-message index permits only
 one new run per handoff, including after that run finishes. Counting the child rows
 enforces the shared two-launch limit. Pruning treats the chain as one connected run tree.

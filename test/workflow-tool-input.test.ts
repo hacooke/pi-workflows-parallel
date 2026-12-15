@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseWorkflowSubmissionInput,
   parseWorkflowToolInput,
+  WorkflowActionSchemas,
   WorkflowSubmissionToolParameters,
   WorkflowToolParameters,
 } from "../src/workflows/tool-input.js";
@@ -244,6 +245,23 @@ describe("workflow tool input", () => {
     expect(() => parseWorkflowSubmissionInput({ action: "start", workflow: "monitor" })).toThrow(
       "Invalid workflow submission tool input",
     );
+  });
+
+  it("describes start/validate requirements and explicit recovery intent", () => {
+    const description = (action: keyof typeof WorkflowActionSchemas, field: string): string => {
+      const properties = WorkflowActionSchemas[action].properties as unknown as Record<
+        string,
+        { description?: string }
+      >;
+      return properties[field]?.description ?? "";
+    };
+    expect(description("start", "workflow")).toContain("required for start and validate");
+    expect(description("validate", "workflow")).toContain("required for start and validate");
+    expect(description("start", "recovery")).toContain("same workflow chain");
+    expect(description("start", "recovery")).toContain("independent root run");
+    expect(description("restart", "expectedRevision")).toContain("explicitly requests a fresh run");
+    expect(description("restart", "expectedRevision")).toContain("safe recovery");
+    expect(description("restart", "expectedRevision")).toContain("existing user permission");
   });
 
   it("publishes provider-compatible object roots", () => {

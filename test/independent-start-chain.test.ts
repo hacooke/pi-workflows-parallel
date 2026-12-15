@@ -278,6 +278,47 @@ describe("independent starts with an open terminal turn", () => {
     }
   }, 30_000);
 
+  it("continues the same chain with recovery: true despite corrected input and another project directory", async () => {
+    const projectA = await makeTempDir("independent-chain-corrected-project");
+    const projectB = await makeTempDir("independent-chain-corrected-other-project");
+    const databasePath = path.join(
+      await makeTempDir("independent-chain-corrected-state"),
+      "state.sqlite",
+    );
+    const chainA = await writeComputeWorkflow(projectA, "chain-a");
+    const server = new WorkflowServer({ databasePath, claimPollMs: 60_000 });
+    await server.start();
+    const client = new WorkflowClient({ databasePath, clientId: "independent-chain-test" });
+    try {
+      const terminalMessageId = await seedTerminalRun(
+        client,
+        projectA,
+        databasePath,
+        "run-a",
+        chainA,
+      );
+      // The workflow file (source ref and digest) is the same chain, while the
+      // input and project directory both differ. Explicit recovery still
+      // continues that chain instead of starting an independent root run.
+      expect(
+        await startRun(client, {
+          cwd: projectB,
+          runId: "recovery-corrected",
+          workflowPath: chainA,
+          input: { task: "corrected input" },
+          recovery: true,
+        }),
+      ).toEqual({ outcome: "accepted" });
+      expect(recoveryColumns(databasePath, projectB, "recovery-corrected")).toEqual({
+        root: "run-a",
+        source: terminalMessageId,
+      });
+    } finally {
+      await client.close();
+      await server.stop();
+    }
+  }, 30_000);
+
   it("refuses a recovery intent when no terminal handoff is open", async () => {
     const cwd = await makeTempDir("independent-chain-no-handoff");
     const databasePath = path.join(

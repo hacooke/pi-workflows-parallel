@@ -66,6 +66,16 @@ function makePi(options: {
   const shortcuts = new Map<string, (ctx: unknown) => void>();
   const listeners = new Map<string, Array<(event: unknown, ctx: FakeContext) => Promise<void>>>();
   const commands = new Map<string, (args: string, ctx: FakeContext) => Promise<void>>();
+  const commandSpecs = new Map<
+    string,
+    {
+      description?: string;
+      getArgumentCompletions?: (
+        prefix: string,
+      ) => Promise<Array<{ value: string; label: string }> | null>;
+    }
+  >();
+  let toolDescription: string | undefined;
   let tool:
     | ((
         toolCallId: string,
@@ -107,11 +117,19 @@ function makePi(options: {
     registerMessageRenderer() {},
     registerCommand(
       name: string,
-      spec: { handler: (args: string, ctx: FakeContext) => Promise<void> },
+      spec: {
+        description?: string;
+        getArgumentCompletions?: (
+          prefix: string,
+        ) => Promise<Array<{ value: string; label: string }> | null>;
+        handler: (args: string, ctx: FakeContext) => Promise<void>;
+      },
     ) {
       commands.set(name, spec.handler);
+      commandSpecs.set(name, spec);
     },
-    registerTool(spec: { execute: typeof tool }) {
+    registerTool(spec: { description?: string; execute: typeof tool }) {
+      toolDescription = spec.description;
       tool = spec.execute;
     },
     registerShortcut(shortcut: string, spec: { handler: (context: unknown) => void }) {
@@ -171,6 +189,10 @@ function makePi(options: {
       if (tool === undefined) throw new Error("workflow tool was not registered");
       return await tool(toolCallId, params, new AbortController().signal, () => {}, ctx);
     },
+    toolDescription: () => toolDescription,
+    commandDescription: (name: string) => commandSpecs.get(name)?.description,
+    commandCompletions: async (name: string, prefix: string) =>
+      (await commandSpecs.get(name)?.getArgumentCompletions?.(prefix)) ?? null,
     emit: async (name: string, event: unknown = {}) => {
       for (const listener of listeners.get(name) ?? []) await listener(event, ctx);
     },
@@ -1429,6 +1451,21 @@ describe("pi-workflows workflow server extension", () => {
     }, 30_000);
     await fake.emit("session_shutdown");
   }, 60_000);
+
+  it("describes validate coverage, explicit recovery, and --recovery help accurately", async () => {
+    const cwd = await makeTempDir("pw-ext-tool-text");
+    const fake = makePi({ cwd });
+    const description = fake.toolDescription() ?? "";
+    expect(description).toContain("recovery: true");
+    expect(description).toContain("open terminal handoff of the same workflow chain");
+    expect(description).not.toContain("reports the first composition or definition fault");
+    expect(fake.commandDescription("workflow")).toContain("--recovery");
+    // `--recovery` completes after a workflow ref, never as the first token: a
+    // bare `/workflow --recovery` parses as a workflow named "--recovery".
+    expect(await fake.commandCompletions("workflow", "--r")).toBeNull();
+    const completions = await fake.commandCompletions("workflow", "echo --r");
+    expect(completions?.map((item) => item.value)).toEqual(["--recovery"]);
+  });
 
   it("sends a recovery intent only when the start asks for one", async () => {
     const { cwd } = await setupProject();

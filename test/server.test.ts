@@ -3694,6 +3694,12 @@ export { default } from ${JSON.stringify(path.resolve("examples/workflows/echo.w
       expect(messages.map((message) => message.kind)).toEqual(["notification", "terminal"]);
       expect(messages[0]?.content.content).toBe("ServerBacked progress.");
       expect(messages[1]?.content.content).toContain('"finalOutput":{"delivered":true}');
+      expect(messages[1]?.content.content).toContain(
+        "Return responsibility to the regular Pi model.",
+      );
+      expect(messages[1]?.content.content).toContain("recovery: true");
+      expect(messages[1]?.content.content).toContain("--recovery");
+      expect(messages[1]?.content.content).not.toContain("Automatic recovery permits");
       expect(messages[1]?.content).toMatchObject({ display: true, triggerTurn: true });
 
       // The detailed viewer reads the complete message history through the

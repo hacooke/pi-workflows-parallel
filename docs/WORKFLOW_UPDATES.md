@@ -33,8 +33,7 @@ An agent publishes the same update through the existing `workflow` tool:
 ```json
 {
   "action": "update",
-  "step": "process",
-  "attempt": "017f5d57-83f1-4d2d-88e6-3dbf878fed17",
+  "requestId": "<exact pending request id>",
   "update": {
     "type": "progress",
     "key": "runner-a",
@@ -191,19 +190,16 @@ The `workflow` tool adds this input variant:
 ```ts
 {
   action: "update";
-  step: string;
-  attempt: string;
+  requestId: string;
   update: WorkflowUpdateInput;
 }
 ```
 
-The engine accepts it only when:
+The `requestId` identifies this session's pending submitted agent request; it fixes the active node and attempt. `step` and `attempt` fields are rejected. The engine accepts it only when:
 
-- an agent step is active
-- `step` matches the active node id
-- `attempt` matches the active attempt id
-- the attempt has not timed out, failed, completed, or been cancelled
-- the caller still owns the run claim
+- the agent request with that exact `requestId` is pending and its run is not paused
+- the request has not timed out, failed, completed, or been cancelled
+- the caller still owns the session and request authority
 - the update passes envelope and type-specific validation
 
 A successful call returns `WorkflowUpdateReceipt`. It leaves the agent step open. Invalid calls return a tool error and do not write a trace event.
