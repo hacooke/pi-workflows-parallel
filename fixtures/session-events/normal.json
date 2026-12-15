@@ -253,9 +253,7 @@
       "payload": {
         "turnIndex": 0,
         "messageId": "m1",
-        "toolCallIds": [
-          "call-1"
-        ]
+        "toolCallIds": ["call-1"]
       }
     }
   ],
@@ -338,9 +336,7 @@
             }
           }
         ],
-        "settledEntryIds": [
-          "entry-1"
-        ],
+        "settledEntryIds": ["entry-1"],
         "diagnostics": []
       }
     }
