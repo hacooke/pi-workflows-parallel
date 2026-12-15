@@ -438,6 +438,9 @@ describe("session attribution", () => {
       details: { workflowMessageId: "second-m1" },
       message: { role: "user" },
     });
+    // An operator user entry inside the second run's range belongs to that run;
+    // it must not flip the first recorder back into writing its own segment.
+    branch.push({ id: "second-operator", message: { role: "user" } });
     branch.push({ id: "second-assistant", message: { role: "assistant" } });
     // The first recorder must not capture entries from the second run's range.
     await expect(first.record(ctx)).resolves.toEqual([]);
@@ -471,14 +474,16 @@ describe("session attribution", () => {
     ]);
     expect(secondLoaded?.sessionEntries.map((record) => record.entry.id)).toEqual([
       "second-prompt",
+      "second-operator",
       "second-assistant",
     ]);
     expect(secondLoaded?.sessionEntries.map((record) => record.owner)).toEqual([
       { kind: "step", nodeId: "work", attemptId: "second-attempt-1" },
       { kind: "step", nodeId: "work", attemptId: "second-attempt-1" },
+      { kind: "step", nodeId: "work", attemptId: "second-attempt-1" },
     ]);
     expect(firstLoaded?.sessionCapture).toMatchObject({ entryCount: 4 });
-    expect(secondLoaded?.sessionCapture).toMatchObject({ entryCount: 2 });
+    expect(secondLoaded?.sessionCapture).toMatchObject({ entryCount: 3 });
     store.close();
   });
 
