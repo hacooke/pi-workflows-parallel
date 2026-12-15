@@ -389,7 +389,11 @@ function hasWorkflowUiState(rpc, workflowName, status, start = 0) {
     (event) =>
       event.method === "setStatus" &&
       event.statusKey === "pi-workflows" &&
-      event.statusText === `${workflowName} [${status}]`,
+      typeof event.statusText === "string" &&
+      // A run with a current or waiting node appends its id after the status
+      // bracket; the suite asserts the run identity and status, not the focus.
+      (event.statusText === `${workflowName} [${status}]` ||
+        event.statusText.startsWith(`${workflowName} [${status}] `)),
   );
   const widgetSeen = events.some(
     (event) =>
