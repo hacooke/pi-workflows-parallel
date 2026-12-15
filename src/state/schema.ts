@@ -5,6 +5,24 @@ export const STATE_SCHEMA_NAME = "pi-workflows-state";
 export const STATE_SCHEMA_VERSION = 1;
 export const STATE_APP_VERSION = "0.14.0";
 
+/** Persisted session segment kinds. The DDL CHECK constraint pins this list. */
+export const SESSION_SEGMENT_KINDS = ["origin", "child", "postWorkflow"] as const;
+export type SessionSegmentKind = (typeof SESSION_SEGMENT_KINDS)[number];
+
+/** Guard for a persisted session segment kind. */
+export function isSessionSegmentKind(value: unknown): value is SessionSegmentKind {
+  return (SESSION_SEGMENT_KINDS as readonly unknown[]).includes(value);
+}
+
+/** Persisted owner kinds for recorded conversation entries and events. */
+export const SESSION_OWNER_KINDS = ["step", "postWorkflow", "operator"] as const;
+export type SessionOwnerKind = (typeof SESSION_OWNER_KINDS)[number];
+
+/** Guard for a persisted session owner kind. */
+export function isSessionOwnerKind(value: unknown): value is SessionOwnerKind {
+  return (SESSION_OWNER_KINDS as readonly unknown[]).includes(value);
+}
+
 export const STATE_SCHEMA_SQL = String.raw`
 CREATE TABLE schema_meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -475,6 +493,8 @@ CREATE INDEX workflow_updates_key_idx ON workflow_updates(attempt_id, update_typ
 CREATE TABLE session_segments (
   segment_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('origin', 'child', 'postWorkflow')),
+  node_id TEXT,
   attempt_id TEXT REFERENCES node_attempts(attempt_id),
   capture_key TEXT,
   session_id TEXT NOT NULL,
@@ -485,9 +505,17 @@ CREATE TABLE session_segments (
   event_count INTEGER NOT NULL DEFAULT 0 CHECK (event_count >= 0),
   failure_hash BLOB REFERENCES blobs(blob_hash),
   created_at INTEGER NOT NULL,
-  finished_at INTEGER
+  finished_at INTEGER,
+  UNIQUE (run_id, capture_key),
+  CHECK (
+    (kind = 'child' AND attempt_id IS NOT NULL AND node_id IS NOT NULL)
+    OR
+    (kind <> 'child' AND attempt_id IS NULL AND node_id IS NULL)
+  )
 ) STRICT;
 
+CREATE UNIQUE INDEX session_segments_primary_origin_idx
+  ON session_segments(run_id) WHERE capture_key IS NULL;
 CREATE INDEX session_segments_run_idx ON session_segments(run_id, created_at);
 
 CREATE TABLE session_entries (
@@ -497,10 +525,18 @@ CREATE TABLE session_entries (
   run_seq INTEGER NOT NULL CHECK (run_seq > 0),
   entry_id TEXT NOT NULL,
   entry_hash BLOB NOT NULL REFERENCES blobs(blob_hash),
+  owner_kind TEXT NOT NULL CHECK (owner_kind IN ('step', 'postWorkflow', 'operator')),
+  owner_node_id TEXT,
+  owner_attempt_id TEXT,
   recorded_at INTEGER NOT NULL,
   PRIMARY KEY (segment_id, entry_seq),
   UNIQUE (segment_id, entry_id),
-  UNIQUE (run_id, run_seq)
+  UNIQUE (run_id, run_seq),
+  CHECK (
+    (owner_kind = 'step' AND owner_node_id IS NOT NULL AND owner_attempt_id IS NOT NULL)
+    OR
+    (owner_kind <> 'step' AND owner_node_id IS NULL AND owner_attempt_id IS NULL)
+  )
 ) STRICT;
 
 CREATE INDEX session_entries_run_idx ON session_entries(run_id, run_seq);
@@ -523,15 +559,21 @@ CREATE TABLE session_events (
   event_seq INTEGER NOT NULL CHECK (event_seq > 0),
   run_seq INTEGER NOT NULL CHECK (run_seq > 0),
   event_type TEXT NOT NULL,
-  node_id TEXT,
-  attempt_id TEXT,
+  owner_kind TEXT NOT NULL CHECK (owner_kind IN ('step', 'postWorkflow', 'operator')),
+  owner_node_id TEXT,
+  owner_attempt_id TEXT,
   turn_id TEXT,
   message_id TEXT,
   tool_call_id TEXT,
   payload_hash BLOB NOT NULL REFERENCES blobs(blob_hash),
   recorded_at INTEGER NOT NULL,
   PRIMARY KEY (segment_id, event_seq),
-  UNIQUE (run_id, run_seq)
+  UNIQUE (run_id, run_seq),
+  CHECK (
+    (owner_kind = 'step' AND owner_node_id IS NOT NULL AND owner_attempt_id IS NOT NULL)
+    OR
+    (owner_kind <> 'step' AND owner_node_id IS NULL AND owner_attempt_id IS NULL)
+  )
 ) STRICT;
 
 CREATE INDEX session_events_run_idx ON session_events(run_id, run_seq);

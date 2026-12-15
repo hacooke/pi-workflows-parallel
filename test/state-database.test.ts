@@ -8,7 +8,12 @@ import {
 } from "../src/state/co-agent.js";
 import { StateDatabase, workflowStatePath } from "../src/state/database.js";
 import { StateMutationStore, StaleResourceError } from "../src/state/mutation.js";
-import { STATE_APPLICATION_ID, STATE_SCHEMA_VERSION } from "../src/state/schema.js";
+import {
+  SESSION_OWNER_KINDS,
+  SESSION_SEGMENT_KINDS,
+  STATE_APPLICATION_ID,
+  STATE_SCHEMA_VERSION,
+} from "../src/state/schema.js";
 import { makeTempDir } from "./helpers.js";
 
 const opened: StateDatabase[] = [];
@@ -126,6 +131,121 @@ describe("StateDatabase", () => {
         insert.run("a-bad-session", "r-bad-session", "node", sessionId, sessionDir, sessionFile),
       ).toThrow(/CHECK constraint failed/);
     }
+  });
+
+  it("pins session segment and owner vocabularies to the schema CHECK constraints", async () => {
+    const state = open(path.join(await makeTempDir("state-session-checks"), "state.sqlite"));
+    state.connection.pragma("foreign_keys = OFF");
+    const insertSegment = state.connection.prepare(
+      `INSERT INTO session_segments(
+         segment_id, run_id, kind, node_id, attempt_id, capture_key,
+         session_id, resource_id, status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'recording', 0)`,
+    );
+    for (const kind of SESSION_SEGMENT_KINDS) {
+      const child = kind === "child";
+      insertSegment.run(
+        `segment-${kind}`,
+        `run-${kind}`,
+        kind,
+        child ? "node" : null,
+        child ? "attempt" : null,
+        kind === "origin" ? null : kind === "postWorkflow" ? "postWorkflow" : "child:attempt",
+        "session",
+        `resource-${kind}`,
+      );
+    }
+    expect(() =>
+      insertSegment.run(
+        "segment-bad",
+        "run-bad",
+        "bogus",
+        null,
+        null,
+        "bogus",
+        "session",
+        "resource-bad",
+      ),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      insertSegment.run(
+        "segment-child-missing",
+        "run-child-missing",
+        "child",
+        null,
+        "attempt",
+        "child:attempt",
+        "session",
+        "resource-child-missing",
+      ),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      insertSegment.run(
+        "segment-origin-child",
+        "run-origin-child",
+        "origin",
+        "node",
+        "attempt",
+        "origin:tenure",
+        "session",
+        "resource-origin-child",
+      ),
+    ).toThrow(/CHECK constraint failed/);
+
+    const insertEntry = state.connection.prepare(
+      `INSERT INTO session_entries(
+         segment_id, run_id, entry_seq, run_seq, entry_id, entry_hash,
+         owner_kind, owner_node_id, owner_attempt_id, recorded_at
+       ) VALUES ('segment-origin', 'run-origin', ?, ?, ?, ?, ?, ?, ?, 0)`,
+    );
+    for (const [index, ownerKind] of SESSION_OWNER_KINDS.entries()) {
+      const step = ownerKind === "step";
+      insertEntry.run(
+        index + 1,
+        index + 1,
+        `entry-${ownerKind}`,
+        Buffer.alloc(32),
+        ownerKind,
+        step ? "node" : null,
+        step ? "attempt" : null,
+      );
+    }
+    expect(() =>
+      insertEntry.run(10, 10, "entry-bad", Buffer.alloc(32), "bogus", null, null),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      insertEntry.run(11, 11, "entry-step-bad", Buffer.alloc(32), "step", null, null),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      insertEntry.run(12, 12, "entry-owner-bad", Buffer.alloc(32), "operator", "node", "attempt"),
+    ).toThrow(/CHECK constraint failed/);
+
+    const insertEvent = state.connection.prepare(
+      `INSERT INTO session_events(
+         segment_id, run_id, event_seq, run_seq, event_type,
+         owner_kind, owner_node_id, owner_attempt_id, payload_hash, recorded_at
+       ) VALUES ('segment-origin', 'run-origin', ?, ?, 'turn_started', ?, ?, ?, ?, 0)`,
+    );
+    for (const [index, ownerKind] of SESSION_OWNER_KINDS.entries()) {
+      const step = ownerKind === "step";
+      insertEvent.run(
+        index + 1,
+        index + 1,
+        ownerKind,
+        step ? "node" : null,
+        step ? "attempt" : null,
+        Buffer.alloc(32),
+      );
+    }
+    expect(() => insertEvent.run(10, 10, "bogus", null, null, Buffer.alloc(32))).toThrow(
+      /CHECK constraint failed/,
+    );
+    expect(() => insertEvent.run(11, 11, "step", null, null, Buffer.alloc(32))).toThrow(
+      /CHECK constraint failed/,
+    );
+    expect(() =>
+      insertEvent.run(12, 12, "postWorkflow", "node", "attempt", Buffer.alloc(32)),
+    ).toThrow(/CHECK constraint failed/);
   });
 
   it("stores canonical JSON and text by content hash", async () => {

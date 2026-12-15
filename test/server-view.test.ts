@@ -414,8 +414,7 @@ describe("workflow server display reducer", () => {
           {
             seq,
             at: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, seq - 1)).toISOString(),
-            nodeId: "reply",
-            attemptId,
+            owner: { kind: "step", nodeId: "reply", attemptId },
             messageId,
             type: "message_started",
             payload: { role: "assistant" },
@@ -423,8 +422,7 @@ describe("workflow server display reducer", () => {
           {
             seq: seq + 1,
             at: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, seq)).toISOString(),
-            nodeId: "reply",
-            attemptId,
+            owner: { kind: "step", nodeId: "reply", attemptId },
             messageId,
             type: "assistant_event",
             payload: { type: "text_start", contentIndex: 0 },
@@ -432,8 +430,7 @@ describe("workflow server display reducer", () => {
           {
             seq: seq + 2,
             at: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, seq + 1)).toISOString(),
-            nodeId: "reply",
-            attemptId,
+            owner: { kind: "step", nodeId: "reply", attemptId },
             messageId,
             type: "assistant_event",
             payload: { type: "text_end", contentIndex: 0, content },
@@ -449,8 +446,7 @@ describe("workflow server display reducer", () => {
         return {
           seq: index + streamingEvents.length + 1,
           at: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, index + streamingEvents.length)).toISOString(),
-          nodeId: "reply",
-          attemptId,
+          owner: { kind: "step", nodeId: "reply", attemptId },
           turnId: `turn-${turn}`,
           type: started ? "turn_started" : "turn_finished",
           payload: started

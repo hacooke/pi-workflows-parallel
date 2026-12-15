@@ -817,8 +817,20 @@ degraded, never failed: the row keeps the id and directory and the file stays
 unknown. `pi-workflows co-agent list` prints the identity, and states a missing
 file instead of implying one.
 
-This is identity only. Capturing conversation events, projecting child sessions
-in `piw`, and resuming a reviewed child session belong to HCO-100 and later.
+The child Pi session is addressable as a `child` capture segment of its run: a
+child conversation writer uses the segment key `child:<nodeAttemptId>` in the
+`session.record` `attemptId` field. The store takes the node ID from
+`node_attempts` and the session ID from `co_agent_attempts.session_id`, refusing
+to create the segment when the child session identity is not recorded. The
+segment may exist with zero entries (for example a worker that produced no
+settled entries before it stalled); a zero-entry child segment is a present
+segment with `entryCount = 0`, distinct from a run that has no child segment.
+Its entries carry an explicit owner (`step` with the exact attempt, or
+`operator`/`postWorkflow`) and never extend the run's origin execution
+conversation.
+
+The capture producer itself, projecting child sessions in `piw`, and resuming a
+reviewed child session belong to HCO-100 and later.
 
 ## Recovery, adoption, and ambiguity
 

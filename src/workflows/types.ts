@@ -1,3 +1,5 @@
+import type { SessionSegmentKind } from "../state/schema.js";
+
 export type MaybePromise<T> = T | Promise<T>;
 
 /**
@@ -1114,17 +1116,41 @@ export type WorkflowSessionBinding = {
   boundAt: string;
 };
 
+/** A run conversation segment an owner tenure or child worker writes. */
+export type WorkflowSessionSegmentRef =
+  | { kind: "origin"; captureKey?: string }
+  | { kind: "child"; attemptId: string }
+  | { kind: "postWorkflow"; captureKey?: string };
+
+/**
+ * Who produced a recorded conversation entry or event. A step names its exact
+ * workflow node attempt; every other owner is the post-workflow supervisor or
+ * an operator action and never names a step.
+ */
+export type WorkflowSessionOwner =
+  | { kind: "step"; nodeId: string; attemptId: string }
+  | { kind: "postWorkflow" }
+  | { kind: "operator" };
+
 /**
  * One line of `session/entries.ndjson`: a verbatim Pi session entry recorded
- * while the run was active. The inner entry shape is owned by Pi.
+ * while the segment was active. The inner entry shape is owned by Pi.
  */
 export type WorkflowSessionEntryRecord = {
-  /** Starts at 1, increases by exactly 1 within the file. */
+  /** Starts at 1, increases by exactly 1 within the segment. */
   seq: number;
   /** When the entry was recorded in workflow state. */
   at: string;
   /** Verbatim Pi session entry (has its own id/parentId/timestamp). */
   entry: Record<string, unknown>;
+  /** Who produced the entry. */
+  owner: WorkflowSessionOwner;
+};
+
+/** The pair the recorder writes for one settled Pi entry. */
+export type WorkflowSessionEntryEnvelope = {
+  entry: Record<string, unknown>;
+  owner: WorkflowSessionOwner;
 };
 
 export type WorkflowSessionEventType =
@@ -1138,12 +1164,12 @@ export type WorkflowSessionEventType =
 
 /** One normalized temporal Pi event in `session/events.ndjson`. */
 export type WorkflowSessionEventRecord = {
-  /** Starts at 1 and increases by exactly 1 within the file. */
+  /** Starts at 1 and increases by exactly 1 within the segment. */
   seq: number;
   /** Time when the extension received the public Pi event. */
   at: string;
-  nodeId: string;
-  attemptId: string;
+  /** Who produced the event. */
+  owner: WorkflowSessionOwner;
   turnId?: string;
   messageId?: string;
   toolCallId?: string;
@@ -1166,6 +1192,22 @@ export type WorkflowSessionCapture = {
   entryCount: number;
   lastEventSeq: number;
   failure?: WorkflowSessionCaptureFailure;
+};
+
+export type SessionCaptureIntegrity = {
+  status: "unavailable" | "recording" | "complete" | "failed" | "invalid";
+  diagnostics: string[];
+};
+
+/** Compact status of one conversation segment without loading its entries. */
+export type SessionSegmentSummary = {
+  kind: SessionSegmentKind;
+  captureKey: string | null;
+  attemptId: string | null;
+  nodeId: string | null;
+  sessionId: string;
+  session: WorkflowSessionCapture;
+  integrity: SessionCaptureIntegrity;
 };
 
 export type WorkflowTraceEventDraft = Omit<WorkflowTraceEvent, "seq" | "at" | "runId">;

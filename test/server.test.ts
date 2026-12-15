@@ -1453,9 +1453,12 @@ setInterval(() => {}, 1000);
       });
       for (let index = 0; index < 17; index += 1) {
         await runStore.appendSessionEntry("large-resume-run", {
-          id: `entry-${index}`,
-          type: "message",
-          content: `${index}:${"x".repeat(128 * 1024)}`,
+          entry: {
+            id: `entry-${index}`,
+            type: "message",
+            content: `${index}:${"x".repeat(128 * 1024)}`,
+          },
+          owner: { kind: "operator" },
         });
       }
       expect(
@@ -1493,9 +1496,12 @@ setInterval(() => {}, 1000);
       const pendingSecondInteraction = secondInteraction;
       const incrementalStore = new WorkflowRunStore(databasePath);
       await incrementalStore.appendSessionEntry("large-resume-run", {
-        id: "entry-after-first-resume",
-        type: "message",
-        content: "small unique change after the first resume",
+        entry: {
+          id: "entry-after-first-resume",
+          type: "message",
+          content: "small unique change after the first resume",
+        },
+        owner: { kind: "operator" },
       });
       incrementalStore.close();
       const secondResponse = await client.request({

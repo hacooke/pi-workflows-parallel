@@ -77,8 +77,7 @@ fn event_integrity_diagnostics(
     let mut diagnostics = Vec::new();
     for event in events {
         if event.at.is_empty()
-            || event.node_id.is_empty()
-            || event.attempt_id.is_empty()
+            || !event.owner.is_valid()
             || event.event_type.is_empty()
             || !event.payload.is_object()
         {
@@ -678,18 +677,80 @@ mod tests {
         }
     }
 
+    use crate::state::types::SessionEventOwner;
+
     fn event(event_type: &str) -> SessionEventRecord {
         SessionEventRecord {
             seq: 1,
             at: "2026-01-01T00:00:00.000Z".into(),
-            node_id: "node".into(),
-            attempt_id: "attempt".into(),
+            owner: SessionEventOwner::Step {
+                node_id: "node".into(),
+                attempt_id: "attempt".into(),
+            },
             turn_id: None,
             message_id: None,
             tool_call_id: None,
             event_type: event_type.into(),
             payload: json!({}),
         }
+    }
+
+    #[test]
+    fn session_events_deserialize_every_owner_envelope() {
+        // A step owner names its node and attempt; the post-workflow and operator
+        // owners carry none. The wire shape is the durable owner envelope, not the
+        // removed flat nodeId/attemptId fields.
+        let step: SessionEventRecord = serde_json::from_value(serde_json::json!({
+            "seq": 1,
+            "at": "2026-01-01T00:00:00.000Z",
+            "owner": { "kind": "step", "nodeId": "review", "attemptId": "a1" },
+            "type": "turn_started",
+            "payload": {}
+        }))
+        .unwrap();
+        assert_eq!(step.owner.node_id(), Some("review"));
+        assert_eq!(step.owner.attempt_id(), Some("a1"));
+        assert!(step.owner.is_valid());
+
+        for (kind, json_owner) in [
+            (
+                "postWorkflow",
+                serde_json::json!({ "kind": "postWorkflow" }),
+            ),
+            ("operator", serde_json::json!({ "kind": "operator" })),
+        ] {
+            let event: SessionEventRecord = serde_json::from_value(serde_json::json!({
+                "seq": 2,
+                "at": "2026-01-01T00:00:00.000Z",
+                "owner": json_owner,
+                "type": "turn_started",
+                "payload": {}
+            }))
+            .unwrap();
+            assert!(event.owner.is_valid(), "{kind}");
+            assert_eq!(event.owner.node_id(), None, "{kind}");
+        }
+
+        // A step owner with an empty id is an invalid envelope, and the old flat
+        // shape (nodeId/attemptId with no owner) no longer deserializes at all.
+        let empty_step: SessionEventRecord = serde_json::from_value(serde_json::json!({
+            "seq": 3,
+            "at": "2026-01-01T00:00:00.000Z",
+            "owner": { "kind": "step", "nodeId": "", "attemptId": "a1" },
+            "type": "turn_started",
+            "payload": {}
+        }))
+        .unwrap();
+        assert!(!empty_step.owner.is_valid());
+        let old_shape = serde_json::from_value::<SessionEventRecord>(serde_json::json!({
+            "seq": 4,
+            "at": "2026-01-01T00:00:00.000Z",
+            "nodeId": "review",
+            "attemptId": "a1",
+            "type": "turn_started",
+            "payload": {}
+        }));
+        assert!(old_shape.is_err());
     }
 
     #[test]

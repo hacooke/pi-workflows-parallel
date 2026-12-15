@@ -19,7 +19,8 @@ use crate::render::{
 use crate::session::{assess_capture, CaptureIntegrity};
 use crate::state::types::{
     DefinitionSnapshot, EdgeDef, NodeOutcome, RunState, RunStatus, SessionCapture,
-    SessionEntryRecord, SessionEventRecord, StepRecord, WorkflowDisplay, SESSION_BINDING_SCHEMA,
+    SessionEntryRecord, SessionEventOwner, SessionEventRecord, StepRecord, WorkflowDisplay,
+    SESSION_BINDING_SCHEMA,
 };
 use crate::theme::{self, Palette, ThemeConfig};
 use anyhow::Result;
@@ -1014,8 +1015,7 @@ impl App {
                         .session_events
                         .iter()
                         .rposition(|event| {
-                            event.get("attemptId").and_then(Value::as_str)
-                                == Some(step.attempt_id.as_str())
+                            SessionEventOwner::matches_attempt(event, step.attempt_id.as_str())
                         })
                         .map(|index| data.session_event_start as i64 + index as i64);
                     (data.step_start as i64 + index as i64, temporal)
@@ -1842,8 +1842,7 @@ fn draw(frame: &mut Frame, app: &mut App, summaries: &[RunSummary]) {
         usize::try_from(position - data.session_event_start as i64)
             .ok()
             .and_then(|index| data.session_events.get(index))
-            .and_then(|event| event.get("nodeId"))
-            .and_then(Value::as_str)
+            .and_then(|event| SessionEventOwner::node_id_of(event))
     });
     let followed_node_id = if at_latest {
         data.display

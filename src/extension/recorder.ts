@@ -5,6 +5,7 @@ import {
   SESSION_CAPTURE_SCHEMA,
   SESSION_EVENT_MAX_BYTES,
   SESSION_EVENT_SCHEMA,
+  encodeSessionSegmentKey,
 } from "../workflows/store.js";
 import type {
   AgentStepContract,
@@ -12,8 +13,11 @@ import type {
   WorkflowSessionBinding,
   WorkflowSessionCapture,
   WorkflowSessionCaptureFailure,
+  WorkflowSessionEntryEnvelope,
   WorkflowSessionEventRecord,
   WorkflowSessionEventType,
+  WorkflowSessionOwner,
+  WorkflowSessionSegmentRef,
 } from "../workflows/types.js";
 import {
   messageRole,
@@ -39,8 +43,8 @@ const FLUSH_MAX_BYTES = 256 * 1024;
 const QUEUE_MAX_RECORDS = 8_192;
 const QUEUE_MAX_BYTES = 16 * 1024 * 1024;
 
-type AttemptOwner = { nodeId: string; attemptId: string };
-type TurnOwner = AttemptOwner & { turnId: string; turnIndex: number };
+type OwnerEpoch = { owner: WorkflowSessionOwner; afterEntryId: string | null };
+type TurnOwner = { owner: WorkflowSessionOwner; turnId: string; turnIndex: number };
 type MessageOwner = TurnOwner & { messageId: string; role: string };
 type QueuedEvent = { record: WorkflowSessionEventRecord; bytes: number };
 type PendingMessageEnd = { queued: QueuedEvent; role: string; message: unknown };
@@ -76,6 +80,22 @@ function failureMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function workflowMessageIdOfEntry(entry: Record<string, unknown>): string | undefined {
+  const details = entry.details;
+  if (typeof details !== "object" || details === null || Array.isArray(details)) return undefined;
+  const workflowMessageId = (details as { workflowMessageId?: unknown }).workflowMessageId;
+  return typeof workflowMessageId === "string" && workflowMessageId.length > 0
+    ? workflowMessageId
+    : undefined;
+}
+
+function isOperatorUserEntry(entry: Record<string, unknown>): boolean {
+  if (entry.type === "custom_message") return false;
+  if (entry.role === "user") return true;
+  const message = objectKey(entry.message);
+  return message !== null && (message as { role?: unknown }).role === "user";
+}
+
 export type SessionRecordingStore = {
   hasSessionBinding(runId: string): Promise<boolean>;
   writeSessionBinding(
@@ -90,8 +110,8 @@ export type SessionRecordingStore = {
   ): Promise<void>;
   appendSessionEntry(
     runId: string,
-    entry: Record<string, unknown>,
-    attemptId?: string,
+    record: WorkflowSessionEntryEnvelope,
+    segmentKey?: string,
   ): Promise<number>;
   appendSessionEventBatch(
     runId: string,
@@ -108,8 +128,9 @@ export type SessionRecordingStore = {
 export class SessionRecorder {
   private readonly store: SessionRecordingStore;
   private readonly runId: string;
-  /** Capture segment for this recorder after an ownership handoff. */
-  private segmentId: string | undefined;
+  private readonly segmentRef: WorkflowSessionSegmentRef;
+  /** Encoded capture segment key; undefined is the primary origin segment. */
+  private segmentKey: string | undefined;
   private cursor: string | null = null;
   private readonly recorded: string[] = [];
   private readonly unclaimedEntries: RecordedEntry[] = [];
@@ -122,10 +143,12 @@ export class SessionRecorder {
   private nextEventSeq = 1;
   private nextTurnId = 1;
   private nextMessageId = 1;
-  private currentAttempt: AttemptOwner | null = null;
+  private readonly defaultOwner: WorkflowSessionOwner;
+  private currentOwner: WorkflowSessionOwner;
+  private readonly epochs: OwnerEpoch[] = [];
+  private readonly workflowMessageOwners = new Map<string, WorkflowSessionOwner>();
   private currentTurn: TurnOwner | null = null;
   private currentMessage: MessageOwner | null = null;
-  private lastFinishedAttempt: AttemptOwner | null = null;
   private finishPromise: Promise<void> | null = null;
   private resolveFinish: (() => void) | null = null;
   private finishTimer: NodeJS.Timeout | null = null;
@@ -142,9 +165,18 @@ export class SessionRecorder {
   private flushPromise: Promise<void> | null = null;
   private captureFailure: WorkflowSessionCaptureFailure | null = null;
 
-  constructor(store: SessionRecordingStore, runId: string) {
+  constructor(
+    store: SessionRecordingStore,
+    runId: string,
+    segment: WorkflowSessionSegmentRef = { kind: "origin" },
+  ) {
     this.store = store;
     this.runId = runId;
+    this.segmentRef = segment;
+    this.segmentKey = encodeSessionSegmentKey(segment);
+    this.defaultOwner =
+      segment.kind === "postWorkflow" ? { kind: "postWorkflow" } : { kind: "operator" };
+    this.currentOwner = this.defaultOwner;
   }
 
   async bind(ctx: ExtensionContext): Promise<void> {
@@ -154,9 +186,16 @@ export class SessionRecorder {
     this.bound = true;
     this.cursor = ctx.sessionManager.getLeafId();
     const sessionFile = ctx.sessionManager.getSessionFile();
-    // An existing binding belongs to an earlier capture segment.
-    if (await this.store.hasSessionBinding(this.runId)) {
-      this.segmentId = randomUUID();
+    // An existing binding belongs to an earlier origin capture tenure.
+    if (
+      this.segmentRef.kind === "origin" &&
+      this.segmentRef.captureKey === undefined &&
+      (await this.store.hasSessionBinding(this.runId))
+    ) {
+      this.segmentKey = encodeSessionSegmentKey({
+        kind: "origin",
+        captureKey: randomUUID(),
+      });
     }
     await this.store.writeSessionBinding(
       this.runId,
@@ -168,7 +207,7 @@ export class SessionRecorder {
         cwd: ctx.cwd,
         boundAt: new Date().toISOString(),
       },
-      this.segmentId,
+      this.segmentKey,
     );
     await this.store.writeSessionCapture(
       this.runId,
@@ -180,45 +219,61 @@ export class SessionRecorder {
         entryCount: 0,
         lastEventSeq: 0,
       },
-      this.segmentId,
+      this.segmentKey,
     );
   }
 
+  /** Set the owner and record a boundary at the current Pi branch leaf. */
+  setOwner(owner: WorkflowSessionOwner, ctx?: ExtensionContext, workflowMessageId?: string): void {
+    this.currentOwner = owner;
+    if (workflowMessageId !== undefined) {
+      this.workflowMessageOwners.set(workflowMessageId, owner);
+    }
+    this.epochs.push({
+      owner,
+      afterEntryId: ctx === undefined ? null : ctx.sessionManager.getLeafId(),
+    });
+  }
+
   /** Fix the owner before the executor delivers an agent-step prompt. */
-  beginAttempt(contract: AgentStepContract): void {
-    this.currentAttempt = { nodeId: contract.nodeId, attemptId: contract.attemptId };
+  beginAttempt(
+    contract: AgentStepContract,
+    ctx?: ExtensionContext,
+    workflowMessageId?: string,
+  ): void {
+    this.setOwner(
+      { kind: "step", nodeId: contract.nodeId, attemptId: contract.attemptId },
+      ctx,
+      workflowMessageId,
+    );
   }
 
-  /** Record a workflow-owned turn that is not tied to one engine node attempt. */
-  beginFollowUp(workflowMessageId: string): void {
-    this.currentAttempt = { nodeId: "followUp", attemptId: workflowMessageId };
+  /** Record the post-workflow supervisor turn that belongs to no workflow step. */
+  beginPostWorkflow(ctx?: ExtensionContext, workflowMessageId?: string): void {
+    this.setOwner({ kind: "postWorkflow" }, ctx, workflowMessageId);
   }
 
-  beginTerminal(workflowMessageId: string): void {
-    this.currentAttempt = { nodeId: "terminal", attemptId: workflowMessageId };
+  /** Record an operator or follow-up turn that belongs to no workflow step. */
+  beginOperatorTurn(ctx?: ExtensionContext, workflowMessageId?: string): void {
+    this.setOwner({ kind: "operator" }, ctx, workflowMessageId);
   }
 
   /** Release ownership of the turn that Pi has fully settled. */
-  settleAttempt(): void {
-    const finished = this.lastFinishedAttempt;
-    this.lastFinishedAttempt = null;
-    if (
-      this.currentTurn === null &&
-      (finished === null ||
-        (this.currentAttempt?.nodeId === finished.nodeId &&
-          this.currentAttempt.attemptId === finished.attemptId))
-    ) {
-      this.currentAttempt = null;
-    }
+  settleAttempt(ctx?: ExtensionContext): void {
+    this.currentOwner = { kind: "operator" };
+    this.epochs.push({
+      owner: this.currentOwner,
+      afterEntryId: ctx === undefined ? null : ctx.sessionManager.getLeafId(),
+    });
   }
 
-  handleTurnStart(event: TurnStartEventLike): void {
-    const owner = this.currentAttempt;
+  handleTurnStart(event: TurnStartEventLike, _ctx?: ExtensionContext): void {
+    const owner = this.currentOwner;
     if (!owner) {
       return;
     }
     const turn: TurnOwner = {
-      ...owner,
+      owner,
       turnId: `t${this.nextTurnId}`,
       turnIndex: event.turnIndex,
     };
@@ -246,7 +301,6 @@ export class SessionRecorder {
     }
     this.currentTurn = null;
     this.currentMessage = null;
-    this.lastFinishedAttempt = { nodeId: turn.nodeId, attemptId: turn.attemptId };
     if (this.finishPromise) {
       await this.stop();
     }
@@ -371,15 +425,65 @@ export class SessionRecorder {
         }
         startIndex = cursorIndex + 1;
       }
+      const epochPositions: Array<{ owner: WorkflowSessionOwner; index: number }> = [];
+      for (const epoch of this.epochs) {
+        if (epoch.afterEntryId === null) {
+          epochPositions.push({ owner: epoch.owner, index: -1 });
+          continue;
+        }
+        const index = branch.findIndex((entry) => entry.id === epoch.afterEntryId);
+        if (index !== -1) epochPositions.push({ owner: epoch.owner, index });
+      }
+      // Only entries inside this recorder's workflow-message ranges belong here.
+      // A shared session can hold several runs whose turns interleave on the same
+      // branch; another run's workflow message starts a foreign range that this
+      // recorder advances past without writing into its own segment.
+      let ownedRange = this.segmentRef.kind !== "postWorkflow";
+      let sawOwnedMessage = false;
+      // A foreign workflow message opens another run's range. An operator user
+      // entry inside that range belongs to the foreign run, so it must not flip
+      // this recorder back into writing; only an owned message range does.
+      let foreignRange = false;
+      for (let index = startIndex - 1; index >= 0; index -= 1) {
+        const previous = branch[index];
+        if (previous === undefined) continue;
+        const messageId = workflowMessageIdOfEntry(previous);
+        if (messageId !== undefined) {
+          ownedRange = this.workflowMessageOwners.has(messageId);
+          foreignRange = !ownedRange;
+          if (ownedRange) sawOwnedMessage = true;
+          break;
+        }
+      }
       const appended: RecordedEntry[] = [];
-      for (const entry of branch.slice(startIndex)) {
-        await this.store.appendSessionEntry(this.runId, entry, this.segmentId);
+      for (let index = startIndex; index < branch.length; index += 1) {
+        const entry = branch[index];
+        if (entry === undefined) continue;
+        const messageId = workflowMessageIdOfEntry(entry);
+        if (messageId !== undefined) {
+          ownedRange = this.workflowMessageOwners.has(messageId);
+          foreignRange = !ownedRange;
+          if (ownedRange) sawOwnedMessage = true;
+        } else if (
+          !foreignRange &&
+          isOperatorUserEntry(entry) &&
+          (this.segmentRef.kind !== "postWorkflow" || sawOwnedMessage)
+        ) {
+          ownedRange = true;
+        }
+        if (!ownedRange) {
+          this.cursor = entry.id;
+          continue;
+        }
+        const owner = this.ownerForEntry(entry, index, epochPositions);
+        await this.store.appendSessionEntry(this.runId, { entry, owner }, this.segmentKey);
         const recorded = { id: entry.id, entry, claimed: false };
         appended.push(recorded);
         this.unclaimedEntries.push(recorded);
         this.recorded.push(entry.id);
         this.cursor = entry.id;
       }
+      this.pruneEpochs(branch);
       return appended;
     });
     this.entryChain = task.catch((error: unknown) => {
@@ -455,7 +559,7 @@ export class SessionRecorder {
       try {
         await this.flushAllEvents();
         await this.entryChain;
-        const counts = await this.store.sessionCounts(this.runId, this.segmentId);
+        const counts = await this.store.sessionCounts(this.runId, this.segmentKey);
         await this.store.writeSessionCapture(
           this.runId,
           {
@@ -465,14 +569,14 @@ export class SessionRecorder {
             ...counts,
             ...(this.captureFailure ? { failure: this.captureFailure } : {}),
           },
-          this.segmentId,
+          this.segmentKey,
         );
       } catch (error) {
         // Capture is observational. A finalization failure must never reject
         // the workflow's terminal persistence hook.
         this.failCapture("capture_finalize_failed", failureMessage(error));
         try {
-          const counts = await this.store.sessionCounts(this.runId, this.segmentId);
+          const counts = await this.store.sessionCounts(this.runId, this.segmentKey);
           await this.store.writeSessionCapture(
             this.runId,
             {
@@ -486,7 +590,7 @@ export class SessionRecorder {
                 message: failureMessage(error),
               },
             },
-            this.segmentId,
+            this.segmentKey,
           );
         } catch {
           // The viewer will report the missing/invalid capture file.
@@ -515,6 +619,33 @@ export class SessionRecorder {
       firstEntryId: this.recorded[mark] as string,
       lastEntryId: this.recorded.at(-1) as string,
     };
+  }
+
+  private ownerForEntry(
+    entry: Record<string, unknown>,
+    entryIndex: number,
+    epochPositions: Array<{ owner: WorkflowSessionOwner; index: number }>,
+  ): WorkflowSessionOwner {
+    const workflowMessageId = workflowMessageIdOfEntry(entry);
+    if (workflowMessageId !== undefined) {
+      const mapped = this.workflowMessageOwners.get(workflowMessageId);
+      if (mapped !== undefined) return mapped;
+    }
+    let resolved = this.defaultOwner;
+    for (const epoch of epochPositions) {
+      if (epoch.index < entryIndex) resolved = epoch.owner;
+    }
+    return resolved;
+  }
+
+  private pruneEpochs(branch: Array<Record<string, unknown> & { id: string }>): void {
+    const ids = new Set(branch.map((entry) => entry.id));
+    for (let index = this.epochs.length - 1; index >= 0; index -= 1) {
+      const epoch = this.epochs[index];
+      if (epoch !== undefined && epoch.afterEntryId !== null && !ids.has(epoch.afterEntryId)) {
+        this.epochs.splice(index, 1);
+      }
+    }
   }
 
   private ownerForMessage(message: unknown): MessageOwner | null {
@@ -557,8 +688,7 @@ export class SessionRecorder {
     const record: WorkflowSessionEventRecord = {
       seq: this.nextEventSeq,
       at,
-      nodeId: owner.nodeId,
-      attemptId: owner.attemptId,
+      owner: owner.owner,
       turnId: owner.turnId,
       ...(messageId === undefined ? {} : { messageId }),
       ...(extra.toolCallId === undefined ? {} : { toolCallId: extra.toolCallId }),
@@ -633,7 +763,7 @@ export class SessionRecorder {
       .appendSessionEventBatch(
         this.runId,
         batch.map((queued) => queued.record),
-        this.segmentId,
+        this.segmentKey,
       )
       .catch((error: unknown) => {
         const message = failureMessage(error);

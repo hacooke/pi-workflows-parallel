@@ -49,7 +49,10 @@ describe("RemoteSessionRecordingStore", () => {
     await store.writeSessionBinding("run-1", binding, "segment-1");
     await store.writeSessionCapture("run-1", capture);
     await expect(
-      store.appendSessionEntry("run-1", { id: "entry-1", message: { role: "assistant" } }),
+      store.appendSessionEntry("run-1", {
+        entry: { id: "entry-1", message: { role: "assistant" } },
+        owner: { kind: "operator" },
+      }),
     ).resolves.toBe(4);
     await store.appendSessionEventBatch(
       "run-1",
@@ -57,8 +60,7 @@ describe("RemoteSessionRecordingStore", () => {
         {
           seq: 1,
           at: "2026-09-02T00:00:00.000Z",
-          nodeId: "step",
-          attemptId: "attempt-1",
+          owner: { kind: "step", nodeId: "step", attemptId: "attempt-1" },
           turnId: "turn-1",
           type: "turn_started",
           payload: { turnIndex: 1 },
@@ -115,7 +117,10 @@ describe("RemoteSessionRecordingStore", () => {
         "bound" in receipt
           ? store.hasSessionBinding("run-1")
           : "entrySequence" in receipt
-            ? store.appendSessionEntry("run-1", { id: "entry-1" })
+            ? store.appendSessionEntry("run-1", {
+                entry: { id: "entry-1" },
+                owner: { kind: "operator" },
+              })
             : store.sessionCounts("run-1");
       await expect(operation).rejects.toThrow("Session recording");
     }

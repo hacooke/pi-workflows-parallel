@@ -196,19 +196,33 @@ describe("WorkflowRunStore SQLite", () => {
           const promptId = "prompt-entry";
           const responseId = "response-entry";
           await store.appendSessionEntry(request.contract.runId, {
-            id: promptId,
-            type: "custom_message",
-            customType: "pi-workflows-step",
-            content: request.prompt,
-            details: { contract: { attemptId: request.contract.attemptId } },
+            entry: {
+              id: promptId,
+              type: "custom_message",
+              customType: "pi-workflows-step",
+              content: request.prompt,
+              details: { contract: { attemptId: request.contract.attemptId } },
+            },
+            owner: {
+              kind: "step",
+              nodeId: request.contract.nodeId,
+              attemptId: request.contract.attemptId,
+            },
           });
           await store.appendSessionEntry(request.contract.runId, {
-            id: responseId,
-            type: "message",
-            message: {
-              role: "assistant",
-              stopReason: "stop",
-              content: [{ type: "text", text: visibleOutput }],
+            entry: {
+              id: responseId,
+              type: "message",
+              message: {
+                role: "assistant",
+                stopReason: "stop",
+                content: [{ type: "text", text: visibleOutput }],
+              },
+            },
+            owner: {
+              kind: "step",
+              nodeId: request.contract.nodeId,
+              attemptId: request.contract.attemptId,
             },
           });
           return {
@@ -287,13 +301,19 @@ describe("WorkflowRunStore SQLite", () => {
       boundAt: "2026-08-23T00:00:00.000Z",
     } as const;
     await store.writeSessionBinding(result.runId, binding);
-    await store.appendSessionEntry(result.runId, { id: "entry-1", type: "message" });
+    await store.appendSessionEntry(result.runId, {
+      entry: { id: "entry-1", type: "message" },
+      owner: { kind: "operator" },
+    });
     await store.appendSessionEventBatch(result.runId, [
       {
         seq: 1,
         at: "2026-08-23T00:00:01.000Z",
-        nodeId: "reply",
-        attemptId: result.state.steps[0]?.attemptId ?? "attempt",
+        owner: {
+          kind: "step",
+          nodeId: "reply",
+          attemptId: result.state.steps[0]?.attemptId ?? "attempt",
+        },
         turnId: "turn-1",
         type: "turn_started",
         payload: { turnIndex: 1 },
