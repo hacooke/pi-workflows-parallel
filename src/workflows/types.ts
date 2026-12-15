@@ -1,4 +1,11 @@
 import type { SessionSegmentKind } from "../state/schema.js";
+import type {
+  HumanReviewContractDefinition,
+  HumanReviewContractRecord,
+  HumanReviewPrompt,
+  HumanReviewResponse,
+} from "./human-review-contract.js";
+import type { ReviewBriefInput } from "./review-brief.js";
 
 export type MaybePromise<T> = T | Promise<T>;
 
@@ -265,12 +272,22 @@ export type DecisionPresentationPreformatted = {
   text: string;
 };
 
+export type DecisionPresentationFigure = {
+  kind: "figure";
+  caption: string;
+  contentRef: string;
+  digest: string;
+  mediaType: string;
+  byteSize: number;
+};
+
 export type DecisionPresentationBlock =
   | DecisionPresentationParagraph
   | DecisionPresentationSection
   | DecisionPresentationBullets
   | DecisionPresentationFields
-  | DecisionPresentationPreformatted;
+  | DecisionPresentationPreformatted
+  | DecisionPresentationFigure;
 
 export type DecisionPresentation = {
   schema: "pi-workflows.decision-presentation.v1";
@@ -308,6 +325,23 @@ export type HumanDecisionNodeContract = {
   onTimeout?: HumanDecisionTimeoutPolicy;
 };
 
+export type HumanReviewTimeout = {
+  afterMs: number;
+  response: HumanDecisionResponse;
+};
+
+export type HumanReviewTimeoutPolicy =
+  | HumanReviewTimeout
+  | ((context: WorkflowNodeContext) => MaybePromise<HumanReviewTimeout | undefined>);
+
+export type HumanReviewNodeContract = {
+  audience: HumanDecisionAudience;
+  choices: HumanDecisionChoiceMap;
+  review: HumanReviewContractDefinition;
+  request: (context: WorkflowNodeContext) => MaybePromise<HumanReviewPrompt>;
+  onTimeout?: HumanReviewTimeoutPolicy;
+};
+
 type HumanDecisionRequestCommon = {
   decisionId: string;
   requestDigest: string;
@@ -330,6 +364,7 @@ export type HumanDecisionRequest = HumanDecisionRequestCommon & {
   revision: number;
   subjectDigest: string;
   presentationDigest: string;
+  review?: HumanReviewContractRecord;
 };
 
 /**
@@ -342,11 +377,13 @@ export type HumanDecisionChannelRequest = HumanDecisionRequestCommon & {
   presentation: DecisionPresentation;
   presentationDigest: string;
   revision: number;
+  review?: HumanReviewContractRecord;
 };
 
 export type HumanDecisionResponse = {
   choice: string;
   input?: Record<string, string>;
+  review?: HumanReviewResponse;
 };
 
 export type HumanDecisionAnswerSource = {
@@ -462,6 +499,8 @@ export type CheckpointNodeDefinition = WorkflowNodeCommon & {
   run?: (context: WorkflowNodeContext) => MaybePromise<unknown>;
   /** Typed verified-human request. Still executes as a checkpoint node. */
   humanDecision?: HumanDecisionNodeContract;
+  /** Typed human review request. Still executes as a checkpoint node. */
+  humanReview?: HumanReviewNodeContract;
 };
 
 /** Terminal worker retention after a co-agent node ends. */
@@ -1062,6 +1101,23 @@ export type WorkflowNodeSnapshot = {
     dynamicAudience?: boolean;
     choices: HumanDecisionChoiceMap;
     onTimeout?: HumanDecisionTimeout;
+    dynamicTimeout?: boolean;
+  };
+  humanReview?: {
+    audience: string;
+    dynamicAudience?: boolean;
+    choices: HumanDecisionChoiceMap;
+    review: {
+      schema?: HumanReviewContractDefinition["schema"];
+      bundleId: string;
+      bundleRevision: number;
+      artifactIds: string[];
+      tourId: string;
+      responseSchema: HumanReviewContractDefinition["responseSchema"];
+      responseSchemaDigest: string;
+      brief?: ReviewBriefInput;
+    };
+    onTimeout?: HumanReviewTimeout;
     dynamicTimeout?: boolean;
   };
 };

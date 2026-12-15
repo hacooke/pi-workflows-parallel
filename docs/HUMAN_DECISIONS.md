@@ -7,7 +7,9 @@ This document defines that behavior. The implementation is tracked in the [human
 The [human decision presentation contract](HUMAN_DECISION_PRESENTATIONS.md)
 separates canonical subject data from the complete readable message shown in Pi
 and Telegram. Its [implementation plan](plans/2026-08-19-human-decision-presentations-plan.md)
-preserves v1 records without rewriting them.
+preserves v1 records without rewriting them. Review checkpoints extend this
+contract with a typed review brief and bounded response schema; see
+[Human review checkpoints](HUMAN_REVIEW_CHECKPOINTS.md).
 
 ## Goals
 

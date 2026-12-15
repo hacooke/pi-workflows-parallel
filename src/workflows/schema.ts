@@ -9,6 +9,11 @@ import {
   isPlainJsonObject,
 } from "./co-agent/report-schema.js";
 import { coAgentSkillShapeIssues } from "./co-agent/skills.js";
+import {
+  validateHumanDecisionChoices,
+  validateHumanDecisionResponseForChoices,
+} from "./human-decision-contract.js";
+import { humanReviewNodeAuthoringProblems } from "./human-review-contract.js";
 import { hasParentSegment } from "./path-rules.js";
 import { PI_THINKING_LEVELS } from "./types.js";
 import type {
@@ -18,6 +23,7 @@ import type {
   CoAgentNodeDefinition,
   ComputeNodeDefinition,
   FunctionActionNodeDefinition,
+  HumanReviewNodeContract,
   NotifyNodeDefinition,
   ShellActionNodeDefinition,
   WorkflowDefinition,
@@ -329,6 +335,20 @@ export function assertValidCheckpointNode(node: CheckpointNodeDefinition, nodeId
     failNode(nodeId, "summary", `node ${label} summary must be a string`);
   }
   assertOptionalFunction(node.run, `node ${label} run`);
+  if ("review" in (node as unknown as Record<string, unknown>)) {
+    invalid(`node ${label} review is not supported anymore; use humanReview()`, {
+      code: "removedAuthoringField",
+      ...(nodeId === undefined ? {} : { nodeId }),
+      field: "review",
+    });
+  }
+  if (node.humanDecision !== undefined && node.humanReview !== undefined) {
+    failNode(
+      nodeId,
+      "humanReview",
+      `node ${label} cannot declare both humanDecision and humanReview`,
+    );
+  }
   if (node.humanDecision !== undefined) {
     assertRecord(node.humanDecision, `node ${label} humanDecision`);
     if (
@@ -379,7 +399,54 @@ export function assertValidCheckpointNode(node: CheckpointNodeDefinition, nodeId
       );
     }
   }
+  if (node.humanReview !== undefined) {
+    assertValidHumanReviewNode(node.humanReview, nodeId, label);
+  }
   assertCommonNodeFields(node, nodeId, label);
+}
+
+function assertValidHumanReviewNode(
+  contract: HumanReviewNodeContract,
+  nodeId: string | undefined,
+  label: string,
+): void {
+  const problems = humanReviewNodeAuthoringProblems(contract, "humanReview");
+  const problem = problems[0];
+  if (problem !== undefined) {
+    if (problem.code === "removedAuthoringField") {
+      invalid(`node ${label} ${problem.field} is not supported anymore; ${problem.message}`, {
+        code: problem.code,
+        ...(nodeId === undefined ? {} : { nodeId }),
+        field: problem.field,
+      });
+    }
+    failNode(nodeId, problem.field, `node ${label} ${problem.field} ${problem.message}`);
+  }
+  try {
+    validateHumanDecisionChoices(contract.choices);
+  } catch (error) {
+    failNode(
+      nodeId,
+      "humanReview.choices",
+      `node ${label} humanReview choices ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const staticTimeout =
+    contract.onTimeout !== undefined && typeof contract.onTimeout !== "function"
+      ? contract.onTimeout
+      : undefined;
+  if (staticTimeout === undefined) return;
+  try {
+    validateHumanDecisionResponseForChoices(contract.choices, staticTimeout.response, {
+      responseSchema: contract.review.responseSchema,
+    });
+  } catch (error) {
+    failNode(
+      nodeId,
+      "humanReview.onTimeout.response",
+      `node ${label} humanReview onTimeout response ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 /**

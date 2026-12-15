@@ -56,6 +56,24 @@ function briefDigestInput(blocks: readonly ReviewBriefBlock[]): Record<string, u
   return { schema: REVIEW_BRIEF_SCHEMA, blocks };
 }
 
+/** Plain text for an inert figure block: caption and declared identity fields. */
+export function reviewFigureBlockText(block: {
+  caption: string;
+  contentRef?: unknown;
+  digest?: unknown;
+  mediaType?: unknown;
+  byteSize?: unknown;
+}): string {
+  const lines = [`Figure: ${block.caption}`];
+  if (typeof block.contentRef === "string") {
+    lines.push(`Content reference: ${block.contentRef}`);
+  }
+  if (typeof block.digest === "string") lines.push(`Digest: ${block.digest}`);
+  if (typeof block.mediaType === "string") lines.push(`Media type: ${block.mediaType}`);
+  if (typeof block.byteSize === "number") lines.push(`Byte size: ${block.byteSize}`);
+  return lines.join("\n");
+}
+
 function parseBriefBlockAt(
   value: unknown,
   path: string,
@@ -95,8 +113,8 @@ function parseHeadingBlock(
   return text === undefined ? undefined : { kind: "heading", text };
 }
 
-function parseFigureBlock(
-  value: Record<string, unknown>,
+function parseFigureBlockValue(
+  value: unknown,
   path: string,
   issues: ReviewIssue[],
 ): ReviewBriefFigureBlock | undefined {
@@ -108,6 +126,9 @@ function parseFigureBlock(
     issues,
   );
   if (record === undefined) return undefined;
+  if (record.kind !== "figure") {
+    issues.push({ path: `${path}.kind`, message: "Expected a figure block" });
+  }
   const caption = reviewTextField(record, "caption", path, issues);
   const contentRef = parseReviewContentRef(
     reviewField(record, "contentRef", path, issues),
@@ -135,6 +156,25 @@ function parseFigureBlock(
     return undefined;
   }
   return { kind: "figure", caption, contentRef, digest, mediaType, byteSize };
+}
+
+function parseFigureBlock(
+  value: Record<string, unknown>,
+  path: string,
+  issues: ReviewIssue[],
+): ReviewBriefFigureBlock | undefined {
+  return parseFigureBlockValue(value, path, issues);
+}
+
+/** Validate one standalone figure block with the same rules as a brief block. */
+export function parseReviewBriefFigureBlock(
+  value: unknown,
+  path = "figure",
+): ReviewParseResult<ReviewBriefFigureBlock> {
+  const issues: ReviewIssue[] = [];
+  const block = parseFigureBlockValue(value, path, issues);
+  if (block === undefined || issues.length > 0) return reviewFailed(issues);
+  return reviewOk(block);
 }
 
 function parseBriefBlocks(

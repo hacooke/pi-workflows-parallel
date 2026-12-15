@@ -269,6 +269,12 @@ Reading or finding a row never gives write authority.
 
 The global server is the sole live database owner and the normal state writer. Its protected stores check ownership and renew the exact live claim in the same transaction as the write. A stale or expired owner cannot renew itself. Pi extensions, CLI commands, Herdr adapters, and the Rust `piw` program use the versioned client protocol for live reads and controls. They do not open the active database. Only explicit inactive backup verification remains a direct read-only SQLite operation.
 
+Human review checkpoint contracts, typed responses, and anchored or unanchored
+comments persist inside the existing immutable `human_decisions` request blobs,
+`human_decision_resolutions` response blobs, and the redacted decision receipt.
+They reuse the same `interactive_requests` and settlement records; no review
+table, DDL change, or schema CHECK vocabulary is added.
+
 ## Competing outcomes
 
 Each domain has one atomic winning fact.

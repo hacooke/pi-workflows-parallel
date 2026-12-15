@@ -708,7 +708,41 @@ The waiting run stores the request and asks every channel configured for the aud
 
 The model-facing workflow tool cannot answer a protected human decision. The origin Pi session displays the request without starting a model turn. A person uses `/workflow answer <requestId> <response>` to send the answer through the server-owned path. Ordinary checkpoints can also use the model-facing `answer` action.
 
-See [Human decisions](HUMAN_DECISIONS.md) for channels, recovery, persistence, and plan approval.
+A review checkpoint is the matching authoring layer for a typed review brief
+and bounded response schema:
+
+```typescript
+humanReview({
+  audience: "operator",
+  choices,
+  review: {
+    bundleId: "bundle-1",
+    bundleRevision: 1,
+    artifactIds: ["diff-1"],
+    tourId: "tour-1",
+    responseSchema: {
+      type: "object",
+      properties: { verdict: { type: "string" } },
+      required: ["verdict"],
+      additionalProperties: false,
+    },
+  },
+  request: () => ({
+    title: "Review the change",
+    subject: { files: ["src/a.ts"] },
+    summary: "Review the change.",
+    brief: { blocks: [{ kind: "paragraph", text: "Inspect the diff." }] },
+  }),
+});
+```
+
+It still uses `nodeType: "checkpoint"` and `humanDecisionEdge()`. Its response
+includes a typed `review` payload with optional anchored or unanchored comments,
+and its declared timeout default settles through the existing timeout policy.
+The model-facing workflow tool cannot answer it; only a verified human channel
+or the declared timeout default can.
+
+See [Human decisions](HUMAN_DECISIONS.md) for channels, recovery, persistence, and plan approval, and [Human review checkpoints](HUMAN_REVIEW_CHECKPOINTS.md) for the review contract, bounded JSON Schema subset, comments, and authoring errors.
 
 ### decision
 

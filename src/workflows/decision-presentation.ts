@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { parseHumanReviewContractRecord } from "./human-review-contract.js";
+import { parseReviewBriefFigureBlock, reviewFigureBlockText } from "./review-brief.js";
 import type {
   DecisionPresentation,
   DecisionPresentationBlock,
@@ -53,6 +55,15 @@ export function decisionPresentationDigest(presentation: DecisionPresentation): 
   return digestCanonical(normalizeDecisionPresentation(presentation));
 }
 
+function normalizeRequestReview(value: unknown): Record<string, unknown> {
+  const parsed = parseHumanReviewContractRecord(value, "review");
+  if (!parsed.ok) {
+    const details = parsed.issues.map((issue) => `${issue.path}: ${issue.message}`).join("; ");
+    throw new Error(`Human decision request review contract is invalid: ${details}`);
+  }
+  return parsed.value as unknown as Record<string, unknown>;
+}
+
 export function validateHumanDecisionRequestIntegrity(
   request: HumanDecisionRequest,
 ): HumanDecisionRequest {
@@ -69,6 +80,7 @@ export function validateHumanDecisionRequestIntegrity(
     );
   }
   const presentation = normalizeDecisionPresentation(request.presentation);
+  const review = request.review === undefined ? undefined : normalizeRequestReview(request.review);
   const subjectDigest = digestCanonical(request.subject);
   const presentationDigest = digestCanonical(presentation);
   const requestDigest = digestCanonical({
@@ -82,6 +94,7 @@ export function validateHumanDecisionRequestIntegrity(
     choices: request.choices,
     ...(request.expiresAt !== undefined ? { expiresAt: request.expiresAt } : {}),
     ...(request.defaultResponse !== undefined ? { defaultResponse: request.defaultResponse } : {}),
+    ...(review !== undefined ? { review } : {}),
     subject: request.subject,
     presentation,
     revision: request.revision,
@@ -122,6 +135,7 @@ export function humanDecisionChannelRequest(
     createdAt: request.createdAt,
     ...(request.expiresAt !== undefined ? { expiresAt: request.expiresAt } : {}),
     ...(request.defaultResponse !== undefined ? { defaultResponse: request.defaultResponse } : {}),
+    ...(request.review !== undefined ? { review: request.review } : {}),
   };
 }
 
@@ -156,6 +170,8 @@ export function decisionDocumentSegments(
         kind: block.kind,
         text: block.items.map(({ label, value }) => `${label}: ${value}`).join("\n"),
       });
+    } else if (block.kind === "figure") {
+      segments.push({ kind: block.kind, text: reviewFigureBlockText(block) });
     } else {
       segments.push({ kind: block.kind, text: block.text });
     }
@@ -223,7 +239,29 @@ function normalizeBlock(value: unknown, label: string): DecisionPresentationBloc
     requireExactKeys(block, ["kind", "text"], label);
     return { kind: "preformatted", text: normalizeMultilineString(block.text, `${label} text`) };
   }
+  if (block.kind === "figure") return normalizeFigureBlock(block, label);
   throw new Error(`${label} kind is not supported`);
+}
+
+function normalizeFigureBlock(
+  block: Record<string, unknown>,
+  label: string,
+): DecisionPresentationBlock {
+  const parsed = parseReviewBriefFigureBlock(block, label);
+  if (!parsed.ok) {
+    const details = parsed.issues.map((issue) => `${issue.path}: ${issue.message}`).join("; ");
+    throw new Error(`${label} ${details}`);
+  }
+  const caption = normalizeDisplayString(parsed.value.caption, `${label} caption`);
+  const mediaType = normalizeDisplayString(parsed.value.mediaType, `${label} mediaType`);
+  return {
+    kind: "figure",
+    caption,
+    contentRef: parsed.value.contentRef,
+    digest: parsed.value.digest,
+    mediaType,
+    byteSize: parsed.value.byteSize,
+  };
 }
 
 function normalizeItems<T>(
@@ -325,10 +363,22 @@ function valueBlockFitsSchema(block: DecisionPresentationBlock): boolean {
   if (block.kind === "bullets") {
     return block.items.every((item) => item.length <= MAX_PRESENTATION_STRING_CODE_UNITS);
   }
+  if (block.kind === "figure") return figureBlockFitsSchema(block);
   return block.items.every(
     (item) =>
       item.label.length <= MAX_PRESENTATION_STRING_CODE_UNITS &&
       item.value.length <= MAX_PRESENTATION_STRING_CODE_UNITS,
+  );
+}
+
+function figureBlockFitsSchema(block: {
+  caption: string;
+  contentRef: string;
+  digest: string;
+  mediaType: string;
+}): boolean {
+  return [block.caption, block.contentRef, block.digest, block.mediaType].every(
+    (text) => text.length <= MAX_PRESENTATION_STRING_CODE_UNITS,
   );
 }
 
@@ -337,6 +387,15 @@ function presentationBlockCodeUnits(block: DecisionPresentationBlock): number {
   if (block.kind === "section") return block.title.length;
   if (block.kind === "bullets") {
     return block.items.reduce((sum, item) => sum + item.length, 0);
+  }
+  if (block.kind === "figure") {
+    return (
+      block.caption.length +
+      block.contentRef.length +
+      block.digest.length +
+      block.mediaType.length +
+      String(block.byteSize).length
+    );
   }
   return block.items.reduce((sum, item) => sum + item.label.length + item.value.length, 0);
 }

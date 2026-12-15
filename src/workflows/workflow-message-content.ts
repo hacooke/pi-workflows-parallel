@@ -4,6 +4,7 @@ import {
   type WorkflowMessageContent,
   type WorkflowStepReason,
 } from "../state/workflow-messages.js";
+import { reviewFigureBlockText } from "./review-brief.js";
 import type { AgentStepContract } from "./types.js";
 
 export const WORKFLOW_STEP_MESSAGE_TYPE = "pi-workflows-step";
@@ -240,6 +241,9 @@ function decisionBlockText(value: unknown): string[] {
         )
         .join("\n"),
     ];
+  }
+  if (value.kind === "figure" && typeof value.caption === "string") {
+    return [reviewFigureBlockText({ ...value, caption: value.caption })];
   }
   return [];
 }

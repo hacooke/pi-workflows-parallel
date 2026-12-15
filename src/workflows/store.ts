@@ -38,6 +38,7 @@ import { compileWorkflowDefinition, compositionMetadata } from "./composition.js
 import { ClaimLostError } from "./errors.js";
 import { HumanDecisionStore } from "./human-decision.js";
 import { applyJsonPatch, validateJsonPatch } from "./json-patch.js";
+import { reviewJsonDigest } from "./review-canonical.js";
 import {
   reduceSessionEvents,
   reduceSessionEventsFromCheckpoint,
@@ -2844,7 +2845,9 @@ export class WorkflowRunStore {
         }
         if (transition.kind === "waitForInput") {
           const node = snapshot.nodes[transition.event.nodeId ?? ""];
-          if ((node?.humanDecision !== undefined) !== (transition.requestKind === "decision")) {
+          const protectedDecision =
+            node?.humanDecision !== undefined || node?.humanReview !== undefined;
+          if (protectedDecision !== (transition.requestKind === "decision")) {
             throw new Error("Checkpoint response authority does not match its definition");
           }
           if (transition.requestKind === "decision") {
@@ -6784,18 +6787,42 @@ function snapshotNode(
     }
   }
   if (node.nodeType === "checkpoint" && node.summary !== undefined) common.summary = node.summary;
-  if (node.nodeType === "checkpoint" && node.humanDecision !== undefined) {
+  const checkpointHuman =
+    node.nodeType === "checkpoint" ? (node.humanReview ?? node.humanDecision) : undefined;
+  if (node.nodeType === "checkpoint" && checkpointHuman !== undefined) {
+    const human = checkpointHuman;
     common.humanDecision = {
-      audience:
-        typeof node.humanDecision.audience === "string" ? node.humanDecision.audience : "<dynamic>",
-      ...(typeof node.humanDecision.audience === "function" ? { dynamicAudience: true } : {}),
-      choices: structuredClone(node.humanDecision.choices),
-      ...(node.humanDecision.onTimeout !== undefined &&
-      typeof node.humanDecision.onTimeout !== "function"
-        ? { onTimeout: structuredClone(node.humanDecision.onTimeout) }
+      audience: typeof human.audience === "string" ? human.audience : "<dynamic>",
+      ...(typeof human.audience === "function" ? { dynamicAudience: true } : {}),
+      choices: structuredClone(human.choices),
+      ...(human.onTimeout !== undefined && typeof human.onTimeout !== "function"
+        ? { onTimeout: structuredClone(human.onTimeout) }
         : {}),
-      ...(typeof node.humanDecision.onTimeout === "function" ? { dynamicTimeout: true } : {}),
+      ...(typeof human.onTimeout === "function" ? { dynamicTimeout: true } : {}),
     };
+    if (node.humanReview !== undefined) {
+      const review = node.humanReview.review;
+      common.humanReview = {
+        audience: common.humanDecision.audience,
+        ...(common.humanDecision.dynamicAudience === true ? { dynamicAudience: true } : {}),
+        choices: structuredClone(node.humanReview.choices),
+        review: {
+          ...(review.schema === undefined ? {} : { schema: review.schema }),
+          bundleId: review.bundleId,
+          bundleRevision: review.bundleRevision,
+          artifactIds: [...review.artifactIds],
+          tourId: review.tourId,
+          responseSchema: structuredClone(review.responseSchema),
+          responseSchemaDigest: reviewJsonDigest(review.responseSchema),
+          ...(review.brief === undefined ? {} : { brief: structuredClone(review.brief) }),
+        },
+        ...(node.humanReview.onTimeout !== undefined &&
+        typeof node.humanReview.onTimeout !== "function"
+          ? { onTimeout: structuredClone(node.humanReview.onTimeout) }
+          : {}),
+        ...(typeof node.humanReview.onTimeout === "function" ? { dynamicTimeout: true } : {}),
+      };
+    }
   }
   if (node.nodeType === "action") {
     common.actionExecution = "exec" in node ? "shell" : "function";
