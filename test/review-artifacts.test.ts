@@ -18,6 +18,7 @@ import {
   parseReviewBrief,
   parseReviewBundle,
   parseReviewComment,
+  parseReviewBriefFigureBlock,
   parseReviewTourSteps,
   resolveReviewRevisionByDigest,
   reviewJsonDigest,
@@ -29,6 +30,7 @@ import {
   type ReviewIssue,
   type ReviewParseResult,
 } from "../src/workflows/index.js";
+import { reviewFigureBlockText } from "../src/workflows/review-brief.js";
 
 const CONTENT_REF = `sha256:${"a".repeat(64)}`;
 const ARTIFACT_DIGEST = "b".repeat(64);
@@ -595,5 +597,52 @@ describe("review brief contract", () => {
     expect(
       issuePaths(advanceReviewBrief(first, { blocks: [] as never[], extra: 1 } as never)),
     ).toEqual(["brief.extra"]);
+  });
+
+  it("supports optional figure block ids with uniqueness and digest sensitivity", () => {
+    const withId = blocks();
+    withId[2] = {
+      ...(withId[2] as Extract<ReviewBriefBlock, { kind: "figure" }>),
+      blockId: "fig-1",
+    };
+    const brief = ok(createReviewBrief({ blocks: withId }));
+    const figure = brief.blocks[2];
+    expect(figure).toMatchObject({ kind: "figure", blockId: "fig-1" });
+    expect(
+      reviewFigureBlockText(figure as Extract<ReviewBriefBlock, { kind: "figure" }>),
+    ).toContain("Block id: fig-1");
+    expect(brief.blocks[1]).not.toHaveProperty("blockId");
+    expect(brief.presentationDigest).not.toBe(
+      ok(createReviewBrief({ blocks: blocks() })).presentationDigest,
+    );
+    expect(ok(parseReviewBrief(brief))).toEqual(brief);
+    const renamed = blocks();
+    renamed[2] = {
+      ...(renamed[2] as Extract<ReviewBriefBlock, { kind: "figure" }>),
+      blockId: "fig-2",
+    };
+    expect(ok(createReviewBrief({ blocks: renamed })).presentationDigest).not.toBe(
+      brief.presentationDigest,
+    );
+    const duplicate = blocks();
+    duplicate[2] = {
+      ...(duplicate[2] as Extract<ReviewBriefBlock, { kind: "figure" }>),
+      blockId: "fig-1",
+    };
+    duplicate.push({ ...(duplicate[2] as Extract<ReviewBriefBlock, { kind: "figure" }>) });
+    expect(issuePaths(createReviewBrief({ blocks: duplicate }))).toContain(
+      "brief.blocks[3].blockId",
+    );
+    expect(issuePaths(parseReviewBrief({ ...brief, blocks: duplicate }))).toContain(
+      "brief.blocks[3].blockId",
+    );
+    expect(
+      issuePaths(
+        parseReviewBriefFigureBlock({
+          ...(blocks()[2] as Extract<ReviewBriefBlock, { kind: "figure" }>),
+          blockId: "bad id",
+        }),
+      ),
+    ).toEqual(["figure.blockId"]);
   });
 });

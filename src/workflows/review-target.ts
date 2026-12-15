@@ -1,5 +1,7 @@
 import {
+  REVIEW_BLOCK_ID_PATTERN,
   REVIEW_DIGEST_PATTERN,
+  hasReviewField,
   isReviewPlainRecord,
   normalizeReviewText,
   parseReviewInteger,
@@ -16,7 +18,13 @@ export type ReviewTarget =
   | { kind: "hunk"; path: string; hunkId: string }
   | { kind: "line"; path: string; line: number }
   | { kind: "range"; path: string; startLine: number; endLine: number }
-  | { kind: "section"; path: string; heading: string };
+  | { kind: "section"; path: string; heading: string }
+  | {
+      kind: "figure";
+      blockId: string;
+      presentationDigest?: string;
+      briefRevision?: number;
+    };
 
 export type ReviewTargetOptions = { lineCount?: number };
 
@@ -62,28 +70,41 @@ function validateReviewTarget(
     return undefined;
   }
   const kind = reviewField(value, "kind", path, issues);
-  if (
-    kind !== "file" &&
-    kind !== "hunk" &&
-    kind !== "line" &&
-    kind !== "range" &&
-    kind !== "section"
-  ) {
+  if (!isReviewTargetKind(kind)) {
     issues.push({ path: `${path}.kind`, message: "Unknown review target kind" });
     return undefined;
   }
   const fields = targetFieldsForKind(kind);
-  const record = strictReviewRecord(value, path, fields, [], issues);
+  const record = strictReviewRecord(value, path, fields.required, fields.optional, issues);
   if (record === undefined) return undefined;
   return parseTargetKind(kind, record, path, lineCount, issues);
 }
 
-function targetFieldsForKind(kind: ReviewTarget["kind"]): string[] {
-  if (kind === "file") return ["kind", "path"];
-  if (kind === "hunk") return ["kind", "path", "hunkId"];
-  if (kind === "line") return ["kind", "path", "line"];
-  if (kind === "range") return ["kind", "path", "startLine", "endLine"];
-  return ["kind", "path", "heading"];
+function isReviewTargetKind(value: unknown): value is ReviewTarget["kind"] {
+  return (
+    value === "file" ||
+    value === "hunk" ||
+    value === "line" ||
+    value === "range" ||
+    value === "section" ||
+    value === "figure"
+  );
+}
+
+type ReviewTargetFieldSpec = { required: string[]; optional: string[] };
+
+function targetFieldsForKind(kind: ReviewTarget["kind"]): ReviewTargetFieldSpec {
+  if (kind === "file") return { required: ["kind", "path"], optional: [] };
+  if (kind === "hunk") return { required: ["kind", "path", "hunkId"], optional: [] };
+  if (kind === "line") return { required: ["kind", "path", "line"], optional: [] };
+  if (kind === "range") {
+    return { required: ["kind", "path", "startLine", "endLine"], optional: [] };
+  }
+  if (kind === "section") return { required: ["kind", "path", "heading"], optional: [] };
+  return {
+    required: ["kind", "blockId"],
+    optional: ["presentationDigest", "briefRevision"],
+  };
 }
 
 function parseTargetKind(
@@ -93,6 +114,7 @@ function parseTargetKind(
   lineCount: number | undefined,
   issues: ReviewIssue[],
 ): ReviewTarget | undefined {
+  if (kind === "figure") return parseFigureTarget(record, path, issues);
   const filePath = normalizeReviewText(
     reviewField(record, "path", path, issues),
     `${path}.path`,
@@ -104,6 +126,63 @@ function parseTargetKind(
   if (kind === "line") return parseLineTarget(record, path, filePath, lineCount, issues);
   if (kind === "range") return parseRangeTarget(record, path, filePath, lineCount, issues);
   return parseSectionTarget(record, path, filePath, issues);
+}
+
+function parseFigureTarget(
+  record: Record<string, unknown>,
+  path: string,
+  issues: ReviewIssue[],
+): ReviewTarget | undefined {
+  const blockId = normalizeReviewText(
+    reviewField(record, "blockId", path, issues),
+    `${path}.blockId`,
+    issues,
+  );
+  if (blockId === undefined) return undefined;
+  if (!REVIEW_BLOCK_ID_PATTERN.test(blockId)) {
+    issues.push({ path: `${path}.blockId`, message: "Invalid figure block id" });
+    return undefined;
+  }
+  const presentationDigest = parseFigurePresentationDigest(record, path, issues);
+  const briefRevision = parseFigureBriefRevision(record, path, issues);
+  if (issues.length > 0) return undefined;
+  return {
+    kind: "figure",
+    blockId,
+    ...(presentationDigest === undefined ? {} : { presentationDigest }),
+    ...(briefRevision === undefined ? {} : { briefRevision }),
+  };
+}
+
+function parseFigurePresentationDigest(
+  record: Record<string, unknown>,
+  path: string,
+  issues: ReviewIssue[],
+): string | undefined {
+  if (!hasReviewField(record, "presentationDigest", path, issues)) return undefined;
+  const value = reviewField(record, "presentationDigest", path, issues);
+  if (typeof value !== "string" || !REVIEW_DIGEST_PATTERN.test(value)) {
+    issues.push({
+      path: `${path}.presentationDigest`,
+      message: "Expected a lowercase 64-hex presentation digest",
+    });
+    return undefined;
+  }
+  return value;
+}
+
+function parseFigureBriefRevision(
+  record: Record<string, unknown>,
+  path: string,
+  issues: ReviewIssue[],
+): number | undefined {
+  if (!hasReviewField(record, "briefRevision", path, issues)) return undefined;
+  return parseReviewInteger(
+    reviewField(record, "briefRevision", path, issues),
+    `${path}.briefRevision`,
+    issues,
+    { min: 1 },
+  );
 }
 
 function parseHunkTarget(
