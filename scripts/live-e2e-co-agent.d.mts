@@ -2,6 +2,7 @@ export type CoAgentLiveE2eOptions = {
   help: boolean;
   keep: boolean;
   model?: string;
+  piw?: string;
   sharedPi: boolean;
   listScenarios: boolean;
   /** One parsed `--scenario` value per flag; flatten before use. */

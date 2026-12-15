@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import type Database from "better-sqlite3";
+import {
+  boundedCoAgentText,
+  coAgentSessionSpoolFile,
+  purgeCoAgentCaptureSpool,
+} from "./co-agent-files.js";
 import { StateDatabase } from "./database.js";
 
 const TERMINAL_RUN_STATUSES = new Set(["completed", "failed", "timed_out", "cancelled"]);
@@ -56,6 +61,8 @@ export type StatePruneReport = {
   databaseBytesBefore: number;
   databaseBytesAfter: number;
   applied: boolean;
+  /** Bounded best-effort failures while purging deleted runs' capture spools. */
+  coAgentSpoolErrors?: string[];
 };
 
 export type AutomaticStatePruneOptions = {
@@ -135,12 +142,14 @@ export async function pruneState(
 
     let deleted: DeletedState;
     let deletedRunIds: string[] = [];
+    let spoolIdentities: CoAgentSpoolIdentity[] = [];
     state.connection.exec("BEGIN EXCLUSIVE");
     try {
       const checked = selectRunTrees(state, cutoff);
       if (!sameSelection(checked, selection)) {
         throw new Error("Prune selection changed after backup; run the command again");
       }
+      spoolIdentities = selectCoAgentSpoolIdentities(state.connection, checked.runIds);
       deleted = deleteSelectedState(state.connection, checked.runIds, activeBlobHashes());
       state.connection.exec("COMMIT");
       deletedRunIds = checked.runIds;
@@ -148,6 +157,7 @@ export async function pruneState(
       if (state.connection.inTransaction) state.connection.exec("ROLLBACK");
       throw error;
     }
+    const spoolErrors = purgeCoAgentSpools(spoolIdentities);
     const artifactStats = deleteRunArtifacts(databasePath, deletedRunIds);
     state.connection.pragma("wal_checkpoint(TRUNCATE)");
     state.connection.exec("VACUUM");
@@ -159,6 +169,7 @@ export async function pruneState(
       ...artifactStats,
       databaseBytesAfter: databaseBytes(databasePath),
       applied: true,
+      ...(spoolErrors.length === 0 ? {} : { coAgentSpoolErrors: spoolErrors }),
     };
   } finally {
     if (lock !== undefined) releaseMaintenanceLock(lockPath, lock);
@@ -187,6 +198,7 @@ export async function pruneStateAutomatically(
   let completed = true;
   let compacted = false;
   let compactionError: string | undefined;
+  const spoolErrors: string[] = [];
   let metrics: DatabasePageMetrics = {
     pageCount: 0,
     freePageCount: 0,
@@ -214,10 +226,12 @@ export async function pruneStateAutomatically(
           break;
         }
         const beforeChanges = totalChanges(state.connection);
+        const spoolIdentities = selectCoAgentSpoolIdentities(state.connection, checked.runIds);
         deleteRunAggregates(state.connection, checked.runIds);
         deleteUnusedDefinitionsAndProjects(state.connection);
         deletedRows += totalChanges(state.connection) - beforeChanges;
         state.connection.exec("COMMIT");
+        spoolErrors.push(...purgeCoAgentSpools(spoolIdentities));
         const artifactStats = deleteRunArtifacts(databasePath, checked.runIds);
         deletedArtifacts += artifactStats.deletedArtifacts;
         deletedArtifactBytes += artifactStats.deletedArtifactBytes;
@@ -284,6 +298,7 @@ export async function pruneStateAutomatically(
       compacted,
       ...metrics,
       ...(compactionError === undefined ? {} : { compactionError }),
+      ...(spoolErrors.length === 0 ? {} : { coAgentSpoolErrors: spoolErrors }),
     };
   } finally {
     releaseMaintenanceLock(lockPath, lock);
@@ -296,6 +311,66 @@ export function shouldVacuumStateAutomatically(
   minimumFreeRatio: number = AUTOMATIC_STATE_VACUUM_MIN_FREE_RATIO,
 ): boolean {
   return metrics.reclaimableBytes >= minimumBytes && metrics.freePageRatio >= minimumFreeRatio;
+}
+
+type CoAgentSpoolIdentity = { sessionDir: string; sessionId: string };
+
+/** Spool identities recorded by the co-agent rows of runs about to be deleted. */
+function selectCoAgentSpoolIdentities(
+  database: Database.Database,
+  runIds: readonly string[],
+): CoAgentSpoolIdentity[] {
+  if (runIds.length === 0) return [];
+  const values = placeholders(runIds);
+  const rows = database
+    .prepare(
+      `SELECT session_dir AS sessionDir, session_id AS sessionId
+         FROM co_agent_attempts
+        WHERE run_id IN (${values}) AND session_dir IS NOT NULL AND session_id IS NOT NULL
+       UNION
+       SELECT session_dir AS sessionDir, pi_session_id AS sessionId
+         FROM co_agent_sessions
+        WHERE run_id IN (${values}) AND session_dir IS NOT NULL AND pi_session_id IS NOT NULL`,
+    )
+    .all(...runIds, ...runIds)
+    .filter(
+      (row): row is CoAgentSpoolIdentity =>
+        isRecord(row) && typeof row.sessionDir === "string" && typeof row.sessionId === "string",
+    );
+  const seen = new Set<string>();
+  const identities: CoAgentSpoolIdentity[] = [];
+  for (const row of rows) {
+    let key: string;
+    try {
+      key = coAgentSessionSpoolFile({
+        sessionDir: row.sessionDir,
+        sessionId: row.sessionId,
+      });
+    } catch {
+      key = `${row.sessionDir}\u0000${row.sessionId}`;
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    identities.push(row);
+  }
+  return identities;
+}
+
+/** Purge only workflow-owned capture spools; bounded best-effort errors. */
+function purgeCoAgentSpools(identities: readonly CoAgentSpoolIdentity[]): string[] {
+  const errors: string[] = [];
+  for (const identity of identities) {
+    try {
+      purgeCoAgentCaptureSpool(identity);
+    } catch (error) {
+      errors.push(
+        boundedCoAgentText(
+          `capture spool purge failed: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      );
+    }
+  }
+  return errors;
 }
 
 type DeletedArtifacts = { deletedArtifacts: number; deletedArtifactBytes: number };

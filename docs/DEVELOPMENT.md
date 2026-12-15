@@ -177,10 +177,29 @@ npm run test:e2e:live:multirun   # several interactive runs in one session
 
 `test:e2e:live` keeps its deterministic `--runtime-only` phase and needs `--provider` and `--model`
 for the model phase; [WORKFLOWS.md](WORKFLOWS.md) documents its options. The co-agent suite takes an
-exact `--model PROVIDER/MODEL` and also `--scenario` and `--list-scenarios`. The multirun suite
-takes the same exact `--model` and is currently undocumented beyond its `--help`: it asserts that
-three co-agent runs of one session stay independent while one is paused, resumed, and another is
-cancelled.
+exact `--model PROVIDER/MODEL` and also `--scenario`, `--list-scenarios`, and `--piw PATH` for the
+`child-sessions` scenario. The multirun suite takes the same exact `--model` and is currently
+undocumented beyond its `--help`: it asserts that three co-agent runs of one session stay
+independent while one is paused, resumed, and another is cancelled.
+
+The `child-sessions` scenario is a manual real-model validation that proves one child conversation
+is captured and visible in `piw`, resuming the same child session outside the workflow keeps its
+identity, and two children stay isolated. Build both binaries first and pass an authenticated
+low-cost exact model:
+
+```bash
+npm run build
+cargo build --manifest-path tui/Cargo.toml --release
+npm run test:e2e:live:co-agent -- --model google/gemini-3.6-flash --shared-pi --scenario child-sessions --piw "$PWD/tui/target/release/piw"
+# Substitute another authenticated exact single-slash provider/model id, for example
+# openai/gpt-5.6-luna or opencode-go/deepseek-v4.1-flash, and keep --shared-pi when
+# that provider's auth lives in the Pi profile instead of the environment.
+```
+
+This runs real child terminals through the configured backend, resumes a Pi RPC process with
+`--session <file> --session-dir <dir>`, and renders each child conversation with the built `piw`
+against a temporary-home server. It is a separate manual validation run, never part of automated
+tests, and any step not executed must be reported as unverified.
 
 Every suite writes only inside one guarded temporary root. A successful run removes that root; a
 failure preserves it for diagnosis, and `--keep` preserves it after a pass.

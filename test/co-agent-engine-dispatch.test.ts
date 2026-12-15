@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CoAgentHandle, InboxStore, TerminalInfo, WaitSnapshot } from "@hacooke/pi-co-agent";
 import { beforeAll, describe, expect, it } from "vitest";
@@ -39,6 +39,7 @@ const RUN_ID = "run-co-agent-dispatch";
  * real. No herdr terminal, no backend command, no model.
  */
 async function scriptedClient(options: {
+  runId?: string;
   onWait: (wait: number, send: Send) => Promise<WaitSnapshot>;
   /** Wait hangs until the caller aborts, like a real backend wait. */
   waitUntilAbort?: boolean;
@@ -67,8 +68,9 @@ async function scriptedClient(options: {
   const terminals = new Map<string, TerminalInfo>();
   let waits = 0;
   let childKey = "";
+  const inboxRunKey = coAgentOrchestratorKey(options.runId ?? RUN_ID);
   const send: Send = async (body, type) => {
-    await inbox.send(coAgentOrchestratorKey(RUN_ID), {
+    await inbox.send(inboxRunKey, {
       from: childKey,
       fromKey: childKey,
       type,
@@ -871,14 +873,19 @@ describe("WorkflowEngine co-agent cleanup", () => {
 
   it("imports a child spool written before the terminal report into the child segment", async () => {
     let spoolFile = "";
+    let sessionFile = "";
     const sessionRoot = await makeTempDir("co-agent-dispatch-sessions");
     const harness = await scriptedClient({
       onSpawn: (params) => {
         const spoolDir = params.env?.[CO_AGENT_SESSION_SPOOL_ENV] ?? "";
+        const sessionDir = params.env?.PI_WORKFLOWS_CO_AGENT_SESSION_DIR ?? "";
         const args = params.piArgs ?? [];
         const index = args.indexOf("--session-id");
         const sessionId = index >= 0 ? (args[index + 1] ?? "") : "";
         spoolFile = path.join(spoolDir, `${sessionId}.jsonl`);
+        sessionFile = path.join(sessionDir, `${sessionId}.jsonl`);
+        mkdirSync(sessionDir, { recursive: true });
+        writeFileSync(sessionFile, JSON.stringify({ type: "session", id: sessionId }) + "\n");
       },
       onWait: async (wait, send) => {
         if (wait === 1) {
@@ -950,5 +957,92 @@ describe("WorkflowEngine co-agent cleanup", () => {
       integrity: { status: "complete", diagnostics: [] },
     });
     expect(child?.entries.map((item) => item.entry.id)).toEqual(["dispatch-child-entry"]);
+    // Cleanup purged the workflow-owned spool after import and never touched Pi's file.
+    expect(existsSync(spoolFile)).toBe(false);
+    expect(existsSync(sessionFile)).toBe(true);
+  });
+
+  it("purges a retained child's spool on terminal cleanup and preserves the Pi session file", async () => {
+    let spoolFile = "";
+    let sessionFile = "";
+    const sessionRoot = await makeTempDir("co-agent-dispatch-retained-sessions");
+    const runId = `${RUN_ID}-retained-capture`;
+    const harness = await scriptedClient({
+      runId,
+      onSpawn: (params) => {
+        const spoolDir = params.env?.[CO_AGENT_SESSION_SPOOL_ENV] ?? "";
+        const sessionDir = params.env?.PI_WORKFLOWS_CO_AGENT_SESSION_DIR ?? "";
+        const args = params.piArgs ?? [];
+        const index = args.indexOf("--session-id");
+        const sessionId = index >= 0 ? (args[index + 1] ?? "") : "";
+        spoolFile = path.join(spoolDir, `${sessionId}.jsonl`);
+        sessionFile = path.join(sessionDir, `${sessionId}.jsonl`);
+        mkdirSync(sessionDir, { recursive: true });
+        writeFileSync(sessionFile, JSON.stringify({ type: "session", id: sessionId }) + "\n");
+      },
+      onWait: async (wait, send) => {
+        if (wait === 1) {
+          const encoded = encodeCoAgentCaptureBatch({
+            schema: CO_AGENT_CAPTURE_SPOOL_SCHEMA,
+            seq: 1,
+            at: "2026-12-12T10:00:00.000Z",
+            entries: [
+              {
+                seq: 1,
+                at: "2026-12-12T10:00:00.000Z",
+                entry: {
+                  id: "retained-child-entry",
+                  message: { role: "assistant", content: "retained done" },
+                },
+              },
+            ],
+            events: [
+              {
+                seq: 1,
+                at: "2026-12-12T10:00:00.000Z",
+                turnId: "t1",
+                type: "turn_started",
+                payload: { turnIndex: 1 },
+              },
+            ],
+          });
+          if (!encoded.ok) throw new Error(encoded.message);
+          mkdirSync(path.dirname(spoolFile), { recursive: true });
+          writeFileSync(spoolFile, encoded.line, "utf8");
+          await send(report("completed", "retained"), "report");
+        }
+        return idle();
+      },
+    });
+    const store = new WorkflowRunStore(
+      await makeStateDatabasePath("pi-workflows-co-agent-retained-capture"),
+    );
+    const engine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: {
+        client: harness.client,
+        waitSliceMs: 100,
+        sessionDir: sessionRoot,
+        sessionEnv: {},
+      },
+    });
+    const workflow = oneNodeCoAgentWorkflow("co-agent-retained-capture", {
+      workerRetention: "always",
+    });
+    const result = await engine.run(workflow, {}, { runId });
+    expect(result.state.error).toBeUndefined();
+    expect(result.state.status).toBe("completed");
+    expect(store.findOpenCoAgentAttempts(runId)).toEqual([]);
+    expect(existsSync(spoolFile)).toBe(false);
+    expect(existsSync(sessionFile)).toBe(true);
+    const child = store
+      .readRun(runId)
+      ?.sessionSegments.find(
+        (segment) => segment.captureKey === `child:${result.state.steps.at(-1)?.attemptId}`,
+      );
+    expect(child).toMatchObject({
+      capture: { status: "complete", entryCount: 1, eventCount: 1 },
+    });
   });
 });

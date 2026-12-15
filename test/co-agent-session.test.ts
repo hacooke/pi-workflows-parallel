@@ -74,7 +74,7 @@ describe("deterministic child session identity", () => {
   });
 
   it("keeps one run's sessions in one directory under the state root by default", () => {
-    const root = coAgentSessionRoot({ stateRoot: STATE_ROOT });
+    const root = coAgentSessionRoot({ stateRoot: STATE_ROOT, env: {} });
     expect(root).toBe(path.join(STATE_ROOT, "co-agent-sessions"));
     const identity = coAgentSessionIdentity({ ...IDENTITY, root });
     expect(identity).toEqual({

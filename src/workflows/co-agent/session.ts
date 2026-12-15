@@ -1,8 +1,55 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+} from "node:fs";
+import { join } from "node:path";
+import {
+  CO_AGENT_CAPTURE_SPOOL_EXTENSION,
+  CO_AGENT_SESSION_DIR_ENV,
+  CO_AGENT_SESSION_ID_MAX_LENGTH,
+  CO_AGENT_SESSION_ID_PREFIX,
+  CO_AGENT_SESSION_PATH_MAX_LENGTH,
+  CO_AGENT_SESSION_ROOT_DIRNAME,
+  CO_AGENT_SESSION_SPOOL_DIRNAME,
+  CO_AGENT_SESSION_SPOOL_ENV,
+  assertCoAgentSessionId,
+  assertCoAgentSessionPath,
+  boundedCoAgentText,
+  coAgentCaptureSpoolPath,
+  coAgentSessionFileAvailable,
+  coAgentSessionSpoolDir,
+  coAgentSessionSpoolFile,
+  ensureCoAgentPrivateDir,
+  purgeCoAgentCaptureSpool,
+  sessionFileContainmentError,
+} from "../../state/co-agent-files.js";
 import { assertCoAgentSessionKey } from "../../state/co-agent.js";
 import { canonicalJson } from "../../state/json.js";
+
+export {
+  CO_AGENT_CAPTURE_SPOOL_EXTENSION,
+  CO_AGENT_SESSION_DIR_ENV,
+  CO_AGENT_SESSION_ID_MAX_LENGTH,
+  CO_AGENT_SESSION_ID_PREFIX,
+  CO_AGENT_SESSION_PATH_MAX_LENGTH,
+  CO_AGENT_SESSION_ROOT_DIRNAME,
+  CO_AGENT_SESSION_SPOOL_DIRNAME,
+  CO_AGENT_SESSION_SPOOL_ENV,
+  assertCoAgentSessionId,
+  assertCoAgentSessionPath,
+  coAgentCaptureSpoolPath,
+  coAgentSessionFileAvailable,
+  coAgentSessionSpoolDir,
+  coAgentSessionSpoolFile,
+  ensureCoAgentPrivateDir,
+  purgeCoAgentCaptureSpool,
+  sessionFileContainmentError,
+};
 
 /**
  * Deterministic child Pi session identity for one co-agent attempt (HCO-99).
@@ -16,42 +63,16 @@ import { canonicalJson } from "../../state/json.js";
  * - two attempts, nodes, or runs can never resolve to the same session id;
  * - a resumed runner recomputes the exact identity the launch row recorded.
  *
- * The identity reaches the child through the existing `pi-co-agent` spawn
- * parameters only: `piArgs` carries `--session-dir`/`--session-id` and `env`
- * carries the same directory plus the capture spool path HCO-100 will write to.
- * Nothing here imports Pi, TypeBox, or a transport, so the child bridge and the
- * runner can both load it through a managed install.
+ * Pi owns the resulting session file. Workflow code records its identity,
+ * derives the resume command, captures events through the child spool, and
+ * reads the workflow database; it never modifies a Pi session file.
  */
-
-/** Child environment variable naming the worker's Pi session directory. */
-export const CO_AGENT_SESSION_DIR_ENV = "PI_WORKFLOWS_CO_AGENT_SESSION_DIR";
-
-/**
- * Child environment variable naming the conversation capture spool directory.
- * HCO-99 only passes it; HCO-100 owns writing events into it.
- */
-export const CO_AGENT_SESSION_SPOOL_ENV = "PI_WORKFLOWS_CO_AGENT_SESSION_SPOOL";
 
 /** Versioned schema id of the worker→runner session identity report. */
 export const CO_AGENT_SESSION_IDENTITY_SCHEMA = "pi-workflows.co-agent-session-identity.v1";
 
-/** Prefix of every workflow child session id. */
-export const CO_AGENT_SESSION_ID_PREFIX = "piw-co-agent-";
-
 /** Hex characters of the deterministic attempt digest kept in a session id. */
 export const CO_AGENT_SESSION_HASH_LENGTH = 32;
-
-/** Subdirectory of the transport state root that holds child sessions. */
-export const CO_AGENT_SESSION_ROOT_DIRNAME = "co-agent-sessions";
-
-/** Subdirectory of one attempt's session directory reserved for capture. */
-export const CO_AGENT_SESSION_SPOOL_DIRNAME = "capture";
-
-/** Upper bound on a reported session id; Pi ids are far shorter. */
-export const CO_AGENT_SESSION_ID_MAX_LENGTH = 128;
-
-/** Upper bound on a reported session path. */
-export const CO_AGENT_SESSION_PATH_MAX_LENGTH = 4096;
 
 /** Fields a session identity report may carry. */
 export const CO_AGENT_SESSION_IDENTITY_FIELDS = [
@@ -60,13 +81,6 @@ export const CO_AGENT_SESSION_IDENTITY_FIELDS = [
   "sessionDir",
   "sessionFile",
 ] as const;
-
-/**
- * Pi's own session-id rule. Re-checked here so a derivation mistake fails at
- * launch, with a workflow error naming the node, instead of killing the child
- * process after the launch row was already recorded.
- */
-const PI_SESSION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
 /** Deterministic Pi session identity of one co-agent attempt. */
 export type CoAgentSessionIdentity = {
@@ -149,24 +163,6 @@ export function coAgentPersistentSessionIdentity(
   };
 }
 
-/** Throw unless `value` is a session id Pi would accept. */
-export function assertCoAgentSessionId(value: unknown, label = "session id"): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`Co-agent ${label} must be a non-empty string`);
-  }
-  if (value.length > CO_AGENT_SESSION_ID_MAX_LENGTH) {
-    throw new Error(
-      `Co-agent ${label} must be at most ${CO_AGENT_SESSION_ID_MAX_LENGTH} characters: ${JSON.stringify(value)}`,
-    );
-  }
-  if (!PI_SESSION_ID_PATTERN.test(value)) {
-    throw new Error(
-      `Co-agent ${label} must contain only alphanumeric characters, "-", "_", and "." and start and end with an alphanumeric character: ${JSON.stringify(value)}`,
-    );
-  }
-  return value;
-}
-
 /**
  * Resolve the session root: an explicit value, then the environment, then a
  * directory inside the transport state root. The result is always absolute and
@@ -206,45 +202,6 @@ export function coAgentSessionIdentity(
     sessionId: coAgentSessionId(input),
     sessionDir: join(assertCoAgentSessionPath(input.root, "session root"), runSegment),
   };
-}
-
-/** Extension of the per-session capture spool file. */
-export const CO_AGENT_CAPTURE_SPOOL_EXTENSION = ".jsonl";
-
-/** Capture spool directory of one attempt (HCO-99/HCO-100). */
-export function coAgentSessionSpoolDir(identity: CoAgentSessionIdentity): string {
-  return join(
-    assertCoAgentSessionPath(identity.sessionDir, "session dir"),
-    CO_AGENT_SESSION_SPOOL_DIRNAME,
-  );
-}
-
-/**
- * Resolve one session's capture spool file from its spool directory: always
- * `<spoolDir>/<sessionId>.jsonl`, with both inputs validated and contained so a
- * session id or directory can never escape the workflow-owned capture tree.
- */
-export function coAgentCaptureSpoolPath(input: { spoolDir: string; sessionId: string }): string {
-  const spoolDir = assertCoAgentSessionPath(input.spoolDir, "capture spool directory");
-  const sessionId = assertCoAgentSessionId(input.sessionId);
-  const file = join(spoolDir, `${sessionId}${CO_AGENT_CAPTURE_SPOOL_EXTENSION}`);
-  const containment = sessionFileContainmentError(spoolDir, file);
-  if (containment !== undefined) {
-    throw new Error(
-      `Co-agent capture spool file ${JSON.stringify(file)} escapes spool directory ${JSON.stringify(spoolDir)}`,
-    );
-  }
-  return file;
-}
-
-/** Capture spool file of one attempt, under its workflow-owned session directory. */
-export function coAgentSessionSpoolFile(identity: CoAgentSessionIdentity): string {
-  const sessionDir = assertCoAgentSessionPath(identity.sessionDir, "session dir");
-  const sessionId = assertCoAgentSessionId(identity.sessionId);
-  return coAgentCaptureSpoolPath({
-    spoolDir: coAgentSessionSpoolDir({ sessionId, sessionDir }),
-    sessionId,
-  });
 }
 
 /** Child Pi CLI arguments that pin the session directory and id. */
@@ -287,39 +244,47 @@ export function coAgentSessionFileIssue(
   try {
     file = assertCoAgentSessionPath(sessionFile, "session file");
   } catch (error) {
-    return `invalid session file path: ${error instanceof Error ? error.message : String(error)}`;
+    return boundedCoAgentText(
+      `invalid session file path: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
   if (sessionDir !== undefined) {
     let dir: string;
     try {
       dir = assertCoAgentSessionPath(sessionDir, "session dir");
     } catch (error) {
-      return `invalid session directory: ${error instanceof Error ? error.message : String(error)}`;
+      return boundedCoAgentText(
+        `invalid session directory: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
     const containment = sessionFileContainmentError(dir, file);
-    if (containment !== undefined) return containment;
+    if (containment !== undefined) return boundedCoAgentText(containment);
   }
-  let stat: ReturnType<typeof statSync>;
+  let stat: ReturnType<typeof lstatSync>;
   try {
-    stat = statSync(file);
+    stat = lstatSync(file);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return `session file is missing: ${file}`;
+    if (code === "ENOENT") return boundedCoAgentText(`session file is missing: ${file}`);
     const detail = error instanceof Error ? error.message : String(error);
-    return `session file is unreadable: ${detail}`;
+    return boundedCoAgentText(`session file is unreadable: ${detail}`);
   }
-  if (!stat.isFile()) return `session file is not a regular file: ${file}`;
-  if (stat.size <= 0) return `session file is empty: ${file}`;
+  if (stat.isSymbolicLink()) {
+    return boundedCoAgentText(`session file must not be a symlink: ${file}`);
+  }
+  if (!stat.isFile()) return boundedCoAgentText(`session file is not a regular file: ${file}`);
+  if (stat.size <= 0) return boundedCoAgentText(`session file is empty: ${file}`);
   const firstLine = readFirstLineBounded(file);
-  if (!firstLine.ok) return `session file is corrupt: ${firstLine.error}: ${file}`;
+  if (!firstLine.ok)
+    return boundedCoAgentText(`session file is corrupt: ${firstLine.error}: ${file}`);
   let parsed: unknown;
   try {
     parsed = JSON.parse(firstLine.line) as unknown;
   } catch {
-    return `session file is corrupt: first line is not valid JSON: ${file}`;
+    return boundedCoAgentText(`session file is corrupt: first line is not valid JSON: ${file}`);
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return `session file is corrupt: first line is not a JSON object: ${file}`;
+    return boundedCoAgentText(`session file is corrupt: first line is not a JSON object: ${file}`);
   }
   return undefined;
 }
@@ -330,7 +295,7 @@ type FirstLineRead = { ok: true; line: string } | { ok: false; error: string };
 function readFirstLineBounded(file: string): FirstLineRead {
   let fd: number;
   try {
-    fd = openSync(file, "r");
+    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   } catch (error) {
     return {
       ok: false,
@@ -338,7 +303,11 @@ function readFirstLineBounded(file: string): FirstLineRead {
     };
   }
   try {
-    const size = fstatSync(fd).size;
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) {
+      return { ok: false, error: "not a regular file" };
+    }
+    const size = opened.size;
     const limit = Math.min(size, CO_AGENT_SESSION_FILE_PROBE_MAX_BYTES);
     const buffer = Buffer.alloc(limit);
     let offset = 0;
@@ -410,7 +379,7 @@ export function parseCoAgentSessionIdentity(body: string): CoAgentSessionIdentit
   if (record.schema !== CO_AGENT_SESSION_IDENTITY_SCHEMA) return { kind: "other" };
   for (const field of Object.keys(record)) {
     if (!(CO_AGENT_SESSION_IDENTITY_FIELDS as readonly string[]).includes(field)) {
-      return { kind: "invalid", error: `Co-agent session identity has unknown field: ${field}` };
+      return { kind: "invalid", error: "Co-agent session identity has an unknown field" };
     }
   }
   const identity = normalizeSessionIdentity({
@@ -452,53 +421,6 @@ export function normalizeSessionIdentity(input: {
   }
 }
 
-/**
- * Why `sessionFile` must not be stored under `sessionDir`, or `undefined` when
- * it may. A child's own session file is what HCO-100 captures and what a resume
- * opens, so a path outside the workflow-owned directory is refused instead of
- * recorded and acted on later.
- */
-export function sessionFileContainmentError(
-  sessionDir: string,
-  sessionFile: string,
-): string | undefined {
-  const from = resolve(sessionDir);
-  const to = resolve(sessionFile);
-  const rel = relative(from, to);
-  if (rel.length === 0) {
-    return `Co-agent session file ${JSON.stringify(sessionFile)} must be a file inside session dir ${JSON.stringify(sessionDir)}, not the directory itself`;
-  }
-  if (rel.startsWith("..") || isAbsolute(rel)) {
-    return `Co-agent session file ${JSON.stringify(sessionFile)} is outside session dir ${JSON.stringify(sessionDir)}; the workflow only records sessions it owns`;
-  }
-  return undefined;
-}
-
-/** Throw unless `value` is an absolute, normalized, `..`-free path. */
-export function assertCoAgentSessionPath(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`Co-agent ${label} must be a non-empty absolute path`);
-  }
-  const trimmed = value.trim();
-  if (trimmed.length > CO_AGENT_SESSION_PATH_MAX_LENGTH) {
-    throw new Error(
-      `Co-agent ${label} must be at most ${CO_AGENT_SESSION_PATH_MAX_LENGTH} characters`,
-    );
-  }
-  if (trimmed.includes("\u0000")) {
-    throw new Error(`Co-agent ${label} must not contain a null byte`);
-  }
-  if (!isAbsolute(trimmed)) {
-    throw new Error(`Co-agent ${label} must be an absolute path: ${JSON.stringify(trimmed)}`);
-  }
-  if (hasParentSegment(trimmed)) {
-    throw new Error(
-      `Co-agent ${label} must not contain a '..' segment: ${JSON.stringify(trimmed)}`,
-    );
-  }
-  return resolve(trimmed);
-}
-
 /** One directory-name segment derived from a run id. */
 function assertCoAgentSessionSegment(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0) {
@@ -516,8 +438,4 @@ function assertCoAgentSessionSegment(value: unknown, label: string): string {
     );
   }
   return value;
-}
-
-function hasParentSegment(value: string): boolean {
-  return value.split(/[/\\]/).includes("..");
 }

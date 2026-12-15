@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeAttemptTime, closeRunTime } from "../state/attempt-time.js";
+import { coAgentSessionFileAvailable, coAgentSessionSpoolFile } from "../state/co-agent-files.js";
 import {
   assertCoAgentSessionKey,
   coAgentAdoptedInboxKey,
@@ -43,7 +44,7 @@ import {
   type CoAgentCaptureLinkEntry,
 } from "./co-agent/capture.js";
 import { coAgentReportContract } from "./co-agent/report-contract.js";
-import { coAgentSessionSpoolFile, normalizeSessionIdentity } from "./co-agent/session.js";
+import { normalizeSessionIdentity } from "./co-agent/session.js";
 import { compileWorkflowDefinition, compositionMetadata } from "./composition.js";
 import { ClaimLostError } from "./errors.js";
 import { HumanDecisionStore } from "./human-decision.js";
@@ -908,6 +909,7 @@ export type SessionCaptureSegment = {
   sessionId: string;
   sessionKey: string | null;
   sessionFile: string | null;
+  sessionFileAvailable: boolean;
   sessionResumeCommand: string | null;
   binding: WorkflowSessionBinding | null;
   entries: WorkflowSessionEntryRecord[];
@@ -6708,19 +6710,26 @@ export class WorkflowRunStore {
   private segmentSessionProjection(segment: SegmentRow): {
     sessionKey: string | null;
     sessionFile: string | null;
+    sessionFileAvailable: boolean;
     sessionResumeCommand: string | null;
   } {
     let sessionKey: string | null = null;
     let sessionFile: string | null = null;
+    let sessionDir: string | null = null;
     if (segment.kind === "child" && segment.captureKey?.startsWith("child-session:")) {
       sessionKey = segment.captureKey.slice("child-session:".length);
-      sessionFile = this.coAgentSessionRow(segment.runId, sessionKey)?.piSessionFile ?? null;
+      const session = this.coAgentSessionRow(segment.runId, sessionKey);
+      sessionFile = session?.piSessionFile ?? null;
+      sessionDir = session?.sessionDir ?? null;
     } else if (segment.kind === "child" && segment.attemptId !== null) {
-      sessionFile = this.coAgentAttemptRow(segment.attemptId)?.sessionFile ?? null;
+      const attempt = this.coAgentAttemptRow(segment.attemptId);
+      sessionFile = attempt?.sessionFile ?? null;
+      sessionDir = attempt?.sessionDir ?? null;
     }
     return {
       sessionKey,
       sessionFile,
+      sessionFileAvailable: coAgentSessionFileAvailable(sessionFile, sessionDir),
       sessionResumeCommand: sessionFile === null ? null : coAgentSessionResumeCommand(sessionFile),
     };
   }
@@ -7390,6 +7399,7 @@ function emptySegment(): SessionCaptureSegment {
     sessionId: "",
     sessionKey: null,
     sessionFile: null,
+    sessionFileAvailable: false,
     sessionResumeCommand: null,
     binding: null,
     entries: [],

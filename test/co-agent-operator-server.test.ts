@@ -1,9 +1,15 @@
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { WorkflowClient } from "../src/client/client.js";
 import { WorkflowServer } from "../src/server/server.js";
-import { coAgentAttemptToken } from "../src/state/co-agent.js";
+import { coAgentAttemptToken, coAgentSessionResumeCommand } from "../src/state/co-agent.js";
+import {
+  CO_AGENT_CAPTURE_SPOOL_SCHEMA,
+  encodeCoAgentCaptureBatch,
+} from "../src/workflows/co-agent/capture.js";
 import { coAgentSpawnName } from "../src/workflows/co-agent/naming.js";
+import { coAgentSessionId, coAgentSessionSpoolFile } from "../src/workflows/co-agent/session.js";
 import { agent, compute, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { WorkflowRunStore } from "../src/workflows/store.js";
@@ -1070,5 +1076,132 @@ describe("co-agent operator command over the client protocol", () => {
         client.closeCoAgentAttempt({ runId: fixture.runId, nodeId: "missing-node" }),
       ).rejects.toThrow(/has no co-agent attempt/);
     });
+  });
+
+  /** Attach one Pi session identity, real session file, and optional capture spool. */
+  function attachSession(
+    fixture: AttemptFixture,
+    options: { sessionDirName?: string; withSpool?: boolean } = {},
+  ): {
+    sessionId: string;
+    sessionDir: string;
+    sessionFile: string;
+    spoolFile: string;
+  } {
+    const sessionDir = path.join(
+      fixture.databasePath,
+      "..",
+      options.sessionDirName ?? "child session's dir",
+    );
+    const sessionId = coAgentSessionId({
+      runId: fixture.runId,
+      nodeId: fixture.nodeId,
+      attemptId: fixture.attemptId,
+    });
+    const sessionFile = path.join(sessionDir, `${sessionId}.jsonl`);
+    const spoolFile = coAgentSessionSpoolFile({ sessionId, sessionDir });
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(sessionFile, '{"type":"session","id":"s1"}\n', "utf8");
+    if (options.withSpool === true) {
+      const encoded = encodeCoAgentCaptureBatch({
+        schema: CO_AGENT_CAPTURE_SPOOL_SCHEMA,
+        seq: 1,
+        at: "2026-12-12T10:00:00.000Z",
+        entries: [
+          {
+            seq: 1,
+            at: "2026-12-12T10:00:00.000Z",
+            entry: {
+              id: "child-entry",
+              message: { role: "assistant", content: "captured child content" },
+            },
+          },
+        ],
+        events: [
+          {
+            seq: 1,
+            at: "2026-12-12T10:00:00.000Z",
+            turnId: "t1",
+            type: "turn_started",
+            payload: { turnIndex: 1 },
+          },
+        ],
+      });
+      if (!encoded.ok) throw new Error(encoded.message);
+      mkdirSync(path.dirname(spoolFile), { recursive: true });
+      writeFileSync(spoolFile, encoded.line, "utf8");
+    }
+    const store = new WorkflowRunStore(fixture.databasePath);
+    try {
+      store.recordCoAgentSessionIdentity(fixture.runId, {
+        attemptId: fixture.attemptId,
+        sessionId,
+        sessionDir,
+        sessionFile,
+      });
+    } finally {
+      store.close();
+    }
+    return { sessionId, sessionDir, sessionFile, spoolFile };
+  }
+
+  it("shows session availability and a shell-safe resume command on every read, even after deletion", async () => {
+    const fixture = await retainedFixture("co-agent-operator-availability");
+    const session = attachSession(fixture);
+    await withServer(fixture, async (client) => {
+      const before = await client.listCoAgentAttempts(fixture.runId);
+      expect(before.attempts[0]).toMatchObject({
+        sessionId: session.sessionId,
+        sessionDir: session.sessionDir,
+        sessionFile: session.sessionFile,
+        sessionFileAvailable: true,
+        sessionResumeCommand: coAgentSessionResumeCommand(session.sessionFile),
+      });
+      expect(before.attempts[0]?.sessionResumeCommand).toContain("'/");
+
+      rmSync(session.sessionFile);
+      const after = await client.listCoAgentAttempts(fixture.runId);
+      expect(after.attempts[0]).toMatchObject({
+        sessionId: session.sessionId,
+        sessionFile: session.sessionFile,
+        sessionFileAvailable: false,
+        sessionResumeCommand: coAgentSessionResumeCommand(session.sessionFile),
+      });
+      expect(after.runStatus).toBe("completed");
+      expect(after.openAttemptCount).toBe(1);
+    });
+  });
+
+  it("purges the capture spool on operator close and never deletes the Pi session file", async () => {
+    const fixture = await retainedFixture("co-agent-operator-spool-purge");
+    const session = attachSession(fixture, { withSpool: true });
+    expect(existsSync(session.spoolFile)).toBe(true);
+    await withServer(fixture, async (client) => {
+      await client.closeCoAgentAttempt({
+        runId: fixture.runId,
+        nodeId: fixture.nodeId,
+        attemptId: fixture.attemptId,
+      });
+      expect(existsSync(session.spoolFile)).toBe(false);
+      expect(existsSync(path.dirname(session.spoolFile))).toBe(false);
+      expect(existsSync(session.sessionFile)).toBe(true);
+    });
+    const store = new WorkflowRunStore(fixture.databasePath, { readOnly: true });
+    try {
+      const summary = store.readChildSessionSegmentSummary(
+        fixture.runId,
+        `child:${fixture.attemptId}`,
+      );
+      expect(summary).toMatchObject({
+        captureKey: `child:${fixture.attemptId}`,
+        sessionId: session.sessionId,
+        sessionFile: session.sessionFile,
+        sessionFileAvailable: true,
+        session: { status: "complete", entryCount: 1 },
+      });
+      expect(summary?.sessionResumeCommand).toBe(coAgentSessionResumeCommand(session.sessionFile));
+    } finally {
+      store.close();
+    }
   });
 });

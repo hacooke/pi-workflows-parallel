@@ -14,10 +14,12 @@ import {
   type ScenarioResult,
 } from "../scripts/co-agent-e2e-scenarios.mjs";
 import { scenarioRunId } from "../scripts/live-e2e-co-agent.mjs";
+import { coAgentSessionFileAvailable } from "../src/state/co-agent-files.js";
+import { coAgentAttemptList, type CoAgentAttemptRowInput } from "../src/state/co-agent.js";
 import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { discoverWorkflows, loadWorkflowFile } from "../src/workflows/loader.js";
-import { WorkflowRunStore } from "../src/workflows/store.js";
+import { coAgentAttemptRowInput, WorkflowRunStore } from "../src/workflows/store.js";
 import type { WorkflowDefinition } from "../src/workflows/types.js";
 import { createScenarioClient, type ScenarioWorkerAction } from "./co-agent-helpers.js";
 import { makeTempDir, ScriptedExecutor } from "./helpers.js";
@@ -79,6 +81,8 @@ type ContextOptions = {
   client: CoAgentClient;
   runner?: ScenarioContext["runner"];
   operator?: ScenarioContext["operator"];
+  resumeChildSession?: ScenarioContext["resumeChildSession"];
+  piwChildSnapshot?: ScenarioContext["piwChildSnapshot"];
   waitSliceMs?: number;
   stageLines?: string[];
 };
@@ -112,6 +116,12 @@ function buildContext(options: ContextOptions): ScenarioContext {
     }),
     ...(options.runner === undefined ? {} : { runner: options.runner }),
     ...(options.operator === undefined ? {} : { operator: options.operator }),
+    ...(options.resumeChildSession === undefined
+      ? {}
+      : { resumeChildSession: options.resumeChildSession }),
+    ...(options.piwChildSnapshot === undefined
+      ? {}
+      : { piwChildSnapshot: options.piwChildSnapshot }),
   };
 }
 
@@ -411,6 +421,105 @@ describe("co-agent E2E scenarios with a scripted transport", () => {
         failureDetail(results),
       ).toBe(true);
       expect(harness.calls.spawns).toHaveLength(2);
+    } finally {
+      restore();
+    }
+  });
+
+  it("captures two isolated child sessions and checks their resume and piw snapshots", async () => {
+    const workspace = await makeTempDir("co-agent-scenario-child-sessions");
+    const storeDir = await makeTempDir("co-agent-scenario-child-sessions-store");
+    const restore = setScenarioEnv(workspace);
+    const databasePath = path.join(storeDir, "child-sessions.db");
+    const tokens = {
+      first: "CHILD-SESSION-TOKEN-ALPHA",
+      second: "CHILD-SESSION-TOKEN-BETA",
+    };
+    try {
+      const harness = await createScenarioClient({
+        actions: [],
+        workspace,
+        actionFor: (params) => {
+          const token = params.prompt.includes(tokens.first) ? tokens.first : tokens.second;
+          return {
+            captureToken: token,
+            report: {
+              state: "completed",
+              message: `${token} done`,
+              data: { token },
+            },
+          };
+        },
+      });
+      const operator: NonNullable<ScenarioContext["operator"]> = {
+        list: async (runId) => {
+          const store = new WorkflowRunStore(databasePath, { readOnly: true });
+          try {
+            const attempts = store
+              .listCoAgentAttempts(runId)
+              .map((attempt): CoAgentAttemptRowInput & { sessionFileAvailable: boolean } => ({
+                ...coAgentAttemptRowInput(attempt),
+                sessionFileAvailable: coAgentSessionFileAvailable(
+                  attempt.sessionFile,
+                  attempt.sessionDir,
+                ),
+              }));
+            return coAgentAttemptList({ runId, runStatus: "completed", attempts });
+          } finally {
+            store.close();
+          }
+        },
+        close: async () => {
+          throw new Error("not used");
+        },
+      };
+      const resumeInputs: string[] = [];
+      const snapshotInputs: string[] = [];
+      const results = await runScenarios(
+        ["child-sessions"],
+        buildContext({
+          workspace,
+          storeDir,
+          client: harness.client,
+          operator,
+          resumeChildSession: async (input) => {
+            resumeInputs.push(input.attemptId);
+            return {
+              sessionId: input.sessionId,
+              sessionFile: input.sessionFile,
+              sessionDir: input.sessionDir,
+            };
+          },
+          piwChildSnapshot: async (input) => {
+            snapshotInputs.push(input.attemptId);
+            const store = new WorkflowRunStore(databasePath, { readOnly: true });
+            try {
+              const attempt = store
+                .listCoAgentAttempts(input.runId)
+                .find((candidate) => candidate.attemptId === input.attemptId);
+              if (attempt === undefined) throw new Error("missing attempt for snapshot");
+              const token = attempt.nodeId === "first" ? tokens.first : tokens.second;
+              return [
+                `session ${attempt.sessionId}`,
+                `file ${attempt.sessionFile}`,
+                "file status available",
+                token,
+              ].join(" ");
+            } finally {
+              store.close();
+            }
+          },
+        }),
+      );
+      expect(
+        results.every((result) => result.passed),
+        failureDetail(results),
+      ).toBe(true);
+      expect(harness.calls.spawns).toHaveLength(2);
+      expect(resumeInputs).toHaveLength(2);
+      expect(snapshotInputs).toHaveLength(2);
+      expect(new Set(resumeInputs).size).toBe(2);
+      expect(new Set(snapshotInputs).size).toBe(2);
     } finally {
       restore();
     }

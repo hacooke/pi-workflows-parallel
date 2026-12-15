@@ -25,6 +25,7 @@ import {
   type WorkflowSessionRunView,
   type WorkflowSessionView,
 } from "../client/view.js";
+import { coAgentSessionFileAvailable } from "../state/co-agent-files.js";
 import {
   isCoAgentAttemptLaunchStatus,
   isCoAgentAttemptReportState,
@@ -228,16 +229,22 @@ export class ServerViewStore {
       const cached = this.runCache.get(runId);
       if (cached?.version === version) {
         refreshCacheEntry(this.runCache, runId, cached);
+        refreshSegmentAvailability(cached.view);
         return cached.view;
       }
       const view = this.readRun(runId);
+      refreshSegmentAvailability(view);
       rememberCacheEntry(this.runCache, runId, { version, view });
       return view;
     });
   }
 
   page(runId: string, request: RunPageRequest): WorkflowRunView | null {
-    return this.state.readTransaction(() => this.readRun(runId, request));
+    return this.state.readTransaction(() => {
+      const view = this.readRun(runId, request);
+      refreshSegmentAvailability(view);
+      return view;
+    });
   }
 
   /**
@@ -2513,6 +2520,26 @@ function boundedNodeWindow(
     items.push(row);
   }
   return { start: windowStart, total, items };
+}
+
+/**
+ * Refresh derived session-file availability on every run read, including cached
+ * snapshots whose run revision did not change. Only metadata is probed; Pi
+ * session content is never read.
+ */
+function refreshSegmentAvailability(view: WorkflowRunView | null): void {
+  if (view === null) return;
+  const session = view.session;
+  if (typeof session !== "object" || session === null || Array.isArray(session)) return;
+  const segments = (session as { segments?: unknown }).segments;
+  if (!Array.isArray(segments)) return;
+  for (const segment of segments) {
+    if (typeof segment !== "object" || segment === null || Array.isArray(segment)) continue;
+    const record = segment as { sessionFile?: unknown; sessionFileAvailable?: unknown };
+    record.sessionFileAvailable = coAgentSessionFileAvailable(
+      typeof record.sessionFile === "string" ? record.sessionFile : null,
+    );
+  }
 }
 
 function toJson(value: unknown): JsonValue {

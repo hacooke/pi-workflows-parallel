@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -750,4 +750,116 @@ describe("piw child conversation projection", () => {
       await server.stop();
     }
   }, 30_000);
+
+  it("reports missing or deleted session files as unavailable while DB capture still replays", async () => {
+    const store = await newStore("piw-child-availability");
+    const runId = "run-child-availability";
+    await seedRun(store, runId);
+    const dir = await tempDir("piw-child-availability-session");
+    const sessionFile = path.join(dir, "pi-session.jsonl");
+    writeFileSync(sessionFile, '{"type":"session","id":"s1"}\n', "utf8");
+    const attempt = await seedAttempt(store, {
+      runId,
+      attemptId: "attempt-a",
+      sessionDir: dir,
+      sessionFile,
+    });
+    writeSpool(attempt, conversationSpool("a"));
+    await store.importCoAgentSession(runId, {
+      attemptId: "attempt-a",
+      segmentKey: "child:attempt-a",
+    });
+
+    expect(store.readChildSessionSegmentSummary(runId, "child:attempt-a")).toMatchObject({
+      sessionFile,
+      sessionFileAvailable: true,
+      sessionResumeCommand: `pi --session ${sessionFile}`,
+    });
+    expect(
+      store
+        .readRun(runId)
+        ?.sessionSegments.find((segment) => segment.captureKey === "child:attempt-a"),
+    ).toMatchObject({ sessionFileAvailable: true });
+
+    const databasePath = (store.state as unknown as { filePath: string }).filePath;
+    const queue = {
+      getWorkflowRunView: (candidate: string) =>
+        candidate === runId
+          ? {
+              runId,
+              workflowName: workflow.name,
+              workflowSourceRef: "builtin:echo",
+              workflowSource: {
+                root: { kind: "builtin", id: "echo", revision: "test" },
+                mounted: [],
+              },
+              initialized: true,
+              definitionDigest: "digest",
+              runStateStatus: "completed",
+              paused: false,
+              status: "completed",
+              originSessionId: null,
+              executionMode: "headless",
+              parentRunId: null,
+              rootRunId: runId,
+              lineageKind: null,
+              restartNumber: 0,
+              parentRunRevision: null,
+              errorCode: null,
+              errorMessage: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              startedAt: NOW,
+              finishedAt: NOW,
+            }
+          : undefined,
+    } as unknown as WorkflowRunQueueStore;
+    const serverState = new ServerStateStore(databasePath, { state: store.state });
+    const views = new ServerViewStore(
+      store.state,
+      queue,
+      serverState,
+      store,
+      () => false,
+      () => false,
+    );
+    const cachedView = views.run(runId);
+    if (cachedView === null) throw new Error("cached run view is missing");
+    const cachedSegment = (
+      cachedView.session as { segments: Array<{ sessionFileAvailable: boolean }> }
+    ).segments.find((segment) => segment.sessionFileAvailable === true);
+    expect(cachedSegment?.sessionFileAvailable).toBe(true);
+
+    unlinkSync(sessionFile);
+    const afterDelete = store.readChildSessionSegmentSummary(runId, "child:attempt-a");
+    expect(afterDelete).toMatchObject({
+      sessionFile,
+      sessionFileAvailable: false,
+      session: { status: "complete", entryCount: 2 },
+    });
+    expect(afterDelete?.sessionResumeCommand).toBe(`pi --session ${sessionFile}`);
+    // Same cached run revision: availability is refreshed on every read.
+    const refreshed = views.run(runId);
+    if (refreshed === null) throw new Error("refreshed run view is missing");
+    const refreshedSegment = (
+      refreshed.session as { segments: Array<{ sessionFileAvailable: boolean }> }
+    ).segments[0];
+    expect(refreshed.revision).toBe(cachedView.revision);
+    expect(refreshedSegment?.sessionFileAvailable).toBe(false);
+    expect(views.page(runId, { kind: "steps", cursor: 0 })).toMatchObject({
+      session: { segments: [{ sessionFileAvailable: false }] },
+    });
+    expect(
+      store
+        .readChildSessionSegmentEntries(runId, "child:attempt-a", "attempt-a", {
+          start: 0,
+          limit: 10,
+        })
+        .map((entry) => entry.entry.id),
+    ).toEqual(["a-prompt", "a-response"]);
+    expect(store.readChildSessionSegmentCounts(runId, "child:attempt-a", "attempt-a")).toEqual({
+      entries: 2,
+      events: 6,
+    });
+  });
 });

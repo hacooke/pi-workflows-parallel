@@ -72,6 +72,7 @@ export function parseArgs(argv) {
     help: false,
     sharedPi: false,
     listScenarios: false,
+    piw: undefined,
     scenarios: [],
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -86,6 +87,13 @@ export function parseArgs(argv) {
         throw new Error("--scenario needs a value: all, or a comma-separated list of names");
       }
       options.scenarios.push(parseScenarioSelection(value));
+      index += 1;
+    } else if (argument === "--piw") {
+      const value = argv[index + 1];
+      if (value === undefined || value.startsWith("--")) {
+        throw new Error("--piw requires an absolute or relative path to the piw binary");
+      }
+      options.piw = path.resolve(value);
       index += 1;
     } else if (argument === "--model") {
       const value = argv[index + 1];
@@ -133,6 +141,8 @@ Options:
                           profile. Needed when provider auth lives there (for
                           example an OAuth or gateway provider). The default is
                           an isolated profile under the temporary root.
+  --piw PATH              Built piw binary for the child-sessions scenario
+                          (default: PIW_BINARY or tui/target/release/piw).
   --help                  Show this text.
 
 This script spawns real co-agent terminals through the configured pi-co-agent
@@ -469,7 +479,7 @@ export function scenarioRunId(key) {
  * gets its own file.
  */
 export function scenarioStorePath(root, key) {
-  return key === "retained-worker"
+  return key === "retained-worker" || key === "child-sessions"
     ? path.join(root, "home", ".pi", "agent", "workflows", "state.sqlite")
     : path.join(root, "scenarios", `${key}.db`);
 }
@@ -499,6 +509,212 @@ async function loadScenarioWorkflow(modules, key) {
     throw new Error(`Scenario ${JSON.stringify(key)} has no workflow file`);
   }
   return await modules.loadWorkflowFile(path.join(SCENARIO_DIR, scenario.file));
+}
+
+function providerModelParts(exactModel) {
+  const slash = exactModel.indexOf("/");
+  if (slash <= 0 || slash === exactModel.length - 1) {
+    throw new Error(`Expected an exact provider/model value, saw ${exactModel}`);
+  }
+  return { provider: exactModel.slice(0, slash), modelId: exactModel.slice(slash + 1) };
+}
+
+/** Run one short RPC exchange against a real Pi process and close it. */
+async function withPiRpc(binary, args, cwd, operation) {
+  const child = spawn(binary, args, {
+    cwd,
+    env: process.env,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let stdoutBuffer = "";
+  let stderr = "";
+  let nextId = 0;
+  const pending = new Map();
+  child.stdout.on("data", (chunk) => {
+    stdoutBuffer += chunk.toString("utf8");
+    for (;;) {
+      const newline = stdoutBuffer.indexOf("\n");
+      if (newline < 0) return;
+      const line = stdoutBuffer.slice(0, newline).trim();
+      stdoutBuffer = stdoutBuffer.slice(newline + 1);
+      if (line.length === 0) continue;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (message.type === "response" && typeof message.id === "string") {
+        const waiter = pending.get(message.id);
+        if (waiter !== undefined) {
+          pending.delete(message.id);
+          clearTimeout(waiter.timer);
+          if (message.success === true) waiter.resolve(message.data);
+          else waiter.reject(new Error(message.error ?? `Pi RPC ${message.command} failed`));
+        }
+      }
+    }
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+  const request = (type, fields = {}, timeoutMs = 30_000) => {
+    const id = `live-co-agent-child-${++nextId}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Pi RPC ${type} timed out: ${tail(stderr)}`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      child.stdin.write(`${JSON.stringify({ id, type, ...fields })}\n`);
+    });
+  };
+  try {
+    return await operation({ request, stderr: () => stderr });
+  } finally {
+    for (const waiter of pending.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error("Pi RPC stopped"));
+    }
+    pending.clear();
+    child.stdin.end();
+    child.kill("SIGTERM");
+    const closed = await Promise.race([
+      once(child, "close").then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 3_000)),
+    ]);
+    if (!closed && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }
+}
+
+async function resumeChildSessionLive(input, options) {
+  const { provider, modelId } = providerModelParts(options.model);
+  const binary = options.piBinary ?? "pi";
+  const args = [
+    "--mode",
+    "rpc",
+    "--session",
+    input.sessionFile,
+    "--session-dir",
+    input.sessionDir,
+    "--provider",
+    provider,
+    "--model",
+    modelId,
+    "--no-extensions",
+    "--no-skills",
+    "--no-themes",
+    "--no-prompt-templates",
+    "--no-context-files",
+  ];
+  return await withPiRpc(binary, args, options.workspace, async ({ request }) => {
+    const state = await request("get_state");
+    const entriesData = await request("get_entries");
+    assert.equal(state.sessionId, input.sessionId, "resumed Pi session changed its session id");
+    assert.equal(
+      state.sessionFile,
+      input.sessionFile,
+      "resumed Pi session changed its session file",
+    );
+    assert.ok(
+      Array.isArray(entriesData.entries) && entriesData.entries.length > 0,
+      "resumed Pi session has no conversation entries",
+    );
+    return {
+      sessionId: state.sessionId,
+      sessionFile: state.sessionFile,
+      sessionDir: input.sessionDir,
+      entries: entriesData.entries.length,
+    };
+  });
+}
+
+/**
+ * The scenario engine runs directly rather than through the server queue, so a
+ * completed run has no run_queue row. The shipped server view reads runs
+ * through that queue; add the terminal row the server would normally own.
+ */
+async function ensureServerRunQueueRow(databasePath, runId) {
+  const { default: Database } = await import("better-sqlite3");
+  const database = new Database(databasePath);
+  try {
+    if (database.prepare("SELECT 1 FROM run_queue WHERE run_id = ?").get(runId) !== undefined) {
+      return;
+    }
+    const run = database
+      .prepare(
+        `SELECT r.status, r.created_at AS createdAt, r.updated_at AS updatedAt,
+                r.finished_at AS finishedAt, b.origin_session_id AS originSessionId
+           FROM runs r LEFT JOIN run_bindings b ON b.run_id = r.run_id
+          WHERE r.run_id = ?`,
+      )
+      .get(runId);
+    if (run === undefined) throw new Error(`Workflow run not found for piw snapshot: ${runId}`);
+    if (run.originSessionId === null) {
+      database
+        .prepare(
+          `INSERT INTO run_bindings(run_id, origin_session_id, execution_mode, created_at)
+           VALUES (?, ?, 'headless', ?)`,
+        )
+        .run(runId, runId, run.createdAt);
+      run.originSessionId = runId;
+    }
+    const status =
+      run.status === "completed"
+        ? "done"
+        : run.status === "failed" || run.status === "timed_out"
+          ? "failed"
+          : run.status === "cancelled"
+            ? "cancelled"
+            : "done";
+    const finishedAt = run.finishedAt ?? run.updatedAt;
+    database
+      .prepare(
+        `INSERT INTO run_queue(
+           run_id, status, available_at, origin_session_id, created_at, updated_at,
+           started_at, finished_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        runId,
+        status,
+        finishedAt,
+        run.originSessionId ?? null,
+        run.createdAt,
+        run.updatedAt,
+        run.createdAt,
+        finishedAt,
+      );
+  } finally {
+    database.close();
+  }
+}
+
+async function piwChildSnapshotLive(input, options) {
+  const home = path.join(options.root, "home");
+  const env = { ...process.env, HOME: home };
+  const socketPath = path.join(home, ".pi", "agent", "workflows", "server", "server.sock");
+  try {
+    await fs.access(options.piwBinary);
+  } catch {
+    throw new Error(
+      `Built piw binary is missing at ${options.piwBinary}; run cargo build --manifest-path tui/Cargo.toml --release`,
+    );
+  }
+  await ensureServerRunQueueRow(scenarioStorePath(options.root, "child-sessions"), input.runId);
+  await execFileAsync(process.execPath, [CLI_ENTRY, "server", "start"], {
+    cwd: options.workspace,
+    env,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const args = [input.runId, "--once", "--conversation", input.segmentKey];
+  const { stdout } = await execFileAsync(options.piwBinary, args, {
+    cwd: options.workspace,
+    env: { ...env, PIW_SOCKET: socketPath, PIW_NO_AUTOSTART: "1" },
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return stdout;
 }
 
 /**
@@ -600,12 +816,32 @@ function createScenarioContext(options) {
       },
     },
     operator: {
-      async list(runId) {
-        return await runOperatorCli(["co-agent", "list", runId, "--open", "--json"]);
+      async list(runId, listOptions = {}) {
+        return await runOperatorCli([
+          "co-agent",
+          "list",
+          runId,
+          ...(listOptions.open === false ? [] : ["--open"]),
+          "--json",
+        ]);
       },
       async close(runId, nodeId) {
         return await runOperatorCli(["co-agent", "close", runId, nodeId, "--json"]);
       },
+    },
+    async resumeChildSession(input) {
+      return await resumeChildSessionLive(input, {
+        model: options.model,
+        piBinary: options.piBinary,
+        workspace,
+      });
+    },
+    async piwChildSnapshot(input) {
+      return await piwChildSnapshotLive(input, {
+        root,
+        workspace,
+        piwBinary: options.piwBinary,
+      });
     },
   };
 }
@@ -638,8 +874,12 @@ export async function main(argv = process.argv.slice(2)) {
   // user's global Pi config. `--shared-pi` is for providers whose auth lives in
   // that profile (OAuth or a local gateway), where isolation has no auth at all.
   const piBinary = options.sharedPi ? undefined : await isolatedPiWrapper(root);
+  const piwBinary =
+    options.piw ??
+    process.env.PIW_BINARY ??
+    path.join(REPO_ROOT, "tui", "target", "release", "piw");
   stage(
-    `backend=${backend} stateRoot=${stateRoot} model=${options.model} pi=${piBinary ?? "shared"}`,
+    `backend=${backend} stateRoot=${stateRoot} model=${options.model} pi=${piBinary ?? "shared"} piw=${piwBinary}`,
   );
   if (backend !== "herdr") stage(`warning: backend ${backend} is not the reference herdr backend`);
 
@@ -689,6 +929,9 @@ export async function main(argv = process.argv.slice(2)) {
         spawned,
         engineOptions,
         stage,
+        model: options.model,
+        piBinary,
+        piwBinary,
       });
       stage(`scenarios=${names.join(",")} model=${options.model}`);
       const results = await runScenarios(names, context);
@@ -930,7 +1173,10 @@ export async function main(argv = process.argv.slice(2)) {
     }
     // The operator scenario starts the shipped workflow server on the temporary
     // HOME; stop it before the temp root goes away.
-    if (options.scenarios.flat().includes("retained-worker")) {
+    if (
+      options.scenarios.flat().includes("retained-worker") ||
+      options.scenarios.flat().includes("child-sessions")
+    ) {
       try {
         await execFileAsync(process.execPath, [CLI_ENTRY, "server", "stop"], {
           cwd: workspace,

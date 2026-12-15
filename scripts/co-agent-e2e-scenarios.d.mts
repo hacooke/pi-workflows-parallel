@@ -24,9 +24,23 @@ export type ScenarioContext = {
     resume: (key: string) => Promise<any>;
   };
   operator?: {
-    list: (runId: string) => Promise<any>;
+    list: (runId: string, options?: { open?: boolean }) => Promise<any>;
     close: (runId: string, nodeId: string) => Promise<any>;
   };
+  resumeChildSession?: (input: {
+    runId: string;
+    nodeId: string;
+    attemptId: string;
+    sessionId: string;
+    sessionDir: string;
+    sessionFile: string;
+    resumeCommand: string;
+  }) => Promise<{ sessionId?: string; sessionFile?: string; sessionDir?: string }>;
+  piwChildSnapshot?: (input: {
+    runId: string;
+    attemptId: string;
+    segmentKey: string;
+  }) => Promise<string>;
 };
 
 export type ScenarioResult = {

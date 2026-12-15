@@ -26,6 +26,21 @@ describe("co-agent live E2E script", () => {
     );
   });
 
+  it("accepts the built piw path for the child-sessions scenario", () => {
+    const options = parseArgs([
+      "--model",
+      "openai/gpt-5.6-luna",
+      "--scenario",
+      "child-sessions",
+      "--piw",
+      "./tui/target/release/piw",
+    ]);
+    expect(options.piw).toBe(path.resolve("./tui/target/release/piw"));
+    expect(options.scenarios).toEqual([["child-sessions"]]);
+    expect(() => parseArgs(["--model", "openai/gpt-5.6-luna", "--piw"])).toThrow("--piw requires");
+    expect(runnableScenarioNames()).toContain("child-sessions");
+  });
+
   it("allows help without a model", () => {
     expect(parseArgs(["--help"])).toMatchObject({ help: true, model: undefined });
   });
@@ -75,6 +90,10 @@ describe("co-agent live E2E script", () => {
     );
     // The operator scenario must use the database the shipped CLI reads.
     expect(scenarioStorePath(root, "retained-worker")).toBe(
+      path.join(root, "home", ".pi", "agent", "workflows", "state.sqlite"),
+    );
+    // The child-sessions scenario renders through the shipped server and piw.
+    expect(scenarioStorePath(root, "child-sessions")).toBe(
       path.join(root, "home", ".pi", "agent", "workflows", "state.sqlite"),
     );
   });

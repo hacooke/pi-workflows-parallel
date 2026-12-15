@@ -27,7 +27,7 @@ The Rust client gives each selected run one decode state:
 - pending while the first snapshot or requested referenced content is incomplete; or
 - invalid when a required document or field cannot be decoded.
 
-Only the pending state shows `Loading run…`. The invalid state shows a safe error that names the failed section without including the run payload, session text, or artifact content. A newer snapshot or completed content request replaces the cached result, so a valid update clears an old error. Local sockets and WebSockets use the same decoder. `session.segments` selector fields and attempt links are validated strictly, while a missing or malformed child capture or integrity summary degrades to a visible status and diagnostic instead of invalidating the whole run.
+Only the pending state shows `Loading run…`. The invalid state shows a safe error that names the failed section without including the run payload, session text, or artifact content. A newer snapshot or completed content request replaces the cached result, so a valid update clears an old error. Local sockets and WebSockets use the same decoder. `session.segments` selector fields and attempt links are validated strictly, while a missing or malformed child capture or integrity summary degrades to a visible status and diagnostic instead of invalidating the whole run. `sessionFileAvailable` is decoded as a boolean and a missing or non-boolean value degrades to `unavailable`.
 
 The JSON wire shape and all version-1 schema identifiers remain unchanged. This behavior needs no state migration or compatibility path. See [Fix piw snapshot decoding](plans/2026-09-11-piw-snapshot-decoding-plan.md).
 
@@ -247,7 +247,9 @@ child row. Selection resets to origin on a run change or when the selected row
 disappears.
 
 A selected child view shows the segment key, attempt id when scoped, Pi session
-id, session file path (or `unavailable`), persistent session key and resume
+id, session file path (or `unavailable`), the derived session file status
+(`available` when the recorded Pi session file currently exists as a non-empty
+regular file, otherwise `unavailable`), persistent session key and resume
 command when known, capture status (`complete`, `recording`, `failed`,
 `unavailable`, or `invalid`), failure code and message, integrity diagnostics,
 and the attempt's first and last entry links before the captured entries. The
@@ -256,9 +258,19 @@ starts from the checkpoint sequence before its first event so shared segments
 do not report a false sequence gap. Entries and events replay from the workflow
 database through `view.page` only, never from a live terminal or Pi session
 file. Missing, loading, failed, or corrupt child capture shows a clear status or
-`No captured entries.` message and never falls back to origin entries. Child
-conversation events stay outside the run timeline and run-wide replay. Nested
-child scopes are later work.
+`No captured entries.` message and never falls back to origin entries. A
+missing or deleted Pi session file keeps its recorded path and resume command,
+shows `unavailable`, and still replays the captured conversation from the
+workflow database as far as it is available. Failure diagnostics stay bounded
+and do not include captured session content. Child conversation events stay
+outside the run timeline and run-wide replay. Nested child scopes are later
+work.
+
+`piw <runId> --once --conversation <segmentKey>` (with optional `--attempt
+<attemptId>`) renders the existing child conversation inspector for that
+selector and exits, waiting a bounded time for the requested child page. It is
+rejected outside `--once` and used by the manual child-sessions live E2E; it
+does not live-request Pi session content.
 
 ## Replay semantics
 

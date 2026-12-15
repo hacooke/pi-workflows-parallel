@@ -5,6 +5,7 @@
  * `--json` output and the text output can never disagree about what the server
  * recorded.
  */
+import { boundedCoAgentText, sanitizeCoAgentText } from "../state/co-agent-files.js";
 import type {
   CoAgentAdoptReceipt,
   CoAgentAttemptList,
@@ -49,13 +50,20 @@ export function renderCoAgentAttemptList(receipt: CoAgentAttemptList): string {
       // file once the worker reported it. A missing file is stated, never
       // implied, because it means the bridge did not report (HCO-99). A
       // persistent role session also states its key and resume command (HCO-110).
-      const key = attempt.sessionKey === null ? "" : ` key=${attempt.sessionKey}`;
+      const key =
+        attempt.sessionKey === null ? "" : ` key=${boundedCoAgentText(attempt.sessionKey)}`;
+      const fileStatus = attempt.sessionFileAvailable ? "available" : "unavailable";
+      const sessionText =
+        attempt.sessionId === null ? "unknown" : boundedCoAgentText(attempt.sessionId);
+      const dirText =
+        attempt.sessionDir === null ? "unknown" : boundedCoAgentText(attempt.sessionDir);
+      const fileText =
+        attempt.sessionFile === null ? "not reported" : boundedCoAgentText(attempt.sessionFile);
       lines.push(
-        `  session=${attempt.sessionId ?? "unknown"} dir=${attempt.sessionDir ?? "unknown"} ` +
-          `file=${attempt.sessionFile ?? "not reported"}${key}`,
+        `  session=${sessionText} dir=${dirText} ` + `file=${fileText} status=${fileStatus}${key}`,
       );
       if (attempt.sessionResumeCommand !== null) {
-        lines.push(`  resume=${attempt.sessionResumeCommand}`);
+        lines.push(`  resume=${boundedCoAgentText(attempt.sessionResumeCommand)}`);
       }
     }
     if (attempt.error !== null) lines.push(`  error=${oneLine(attempt.error)}`);
@@ -171,5 +179,5 @@ function yesNo(value: boolean): string {
 }
 
 function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+  return boundedCoAgentText(sanitizeCoAgentText(text).replace(/\s+/g, " ").trim());
 }
