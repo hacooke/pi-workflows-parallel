@@ -1112,7 +1112,9 @@ function validateCss(css: string, baseIndex: number): HtmlError | undefined {
       message: "CSS expression() is not allowed",
     };
   }
-  const bindingIndex = lower.search(/(?:^|[;{])\s*(?:behavior|-ms-behavior|-moz-binding)\s*:/u);
+  const bindingIndex = lower.search(
+    /^\s*[*_]?(?:behavior|-ms-behavior|-moz-binding)\s*:|[;{]\s*[*_]?(?:behavior|-ms-behavior|-moz-binding)\s*:/u,
+  );
   if (bindingIndex >= 0) {
     return { index: baseIndex + bindingIndex, message: "CSS behavior binding is not allowed" };
   }
@@ -1254,7 +1256,7 @@ function validateInertMetaTag(attrs: Map<string, string>): string | undefined {
     }
     const content = attrs.get("content") ?? "";
     const trimmed = content.trim();
-    if (trimmed.length === 0 || trimmed.length > META_VIEWPORT_CONTENT_MAX_LENGTH) {
+    if (trimmed.length === 0 || content.length > META_VIEWPORT_CONTENT_MAX_LENGTH) {
       return `meta viewport content must be non-empty and at most ${META_VIEWPORT_CONTENT_MAX_LENGTH} characters`;
     }
     const compact = compactAscii(decodeHtmlEntities(content)).toLowerCase();

@@ -1433,9 +1433,10 @@ The graph:
    `@import`/`expression()`/external `url()`, inline SVG without scripts or
    `foreignObject`, and `data:image/(png|jpeg|gif|webp);base64` images. The only
    allowed meta tags are the exact `Content-Security-Policy` meta tag,
-   `<meta charset="...">` with a bounded charset token, and
-   `<meta name="viewport" content="...">` with non-empty bounded content that
-   carries no URL or unsafe scheme; every other `<meta http-equiv>`, `<meta name>`,
+   `<meta charset="...">` with a charset token of at most 40 characters
+   (`[A-Za-z0-9][A-Za-z0-9._-]*`), and `<meta name="viewport" content="...">`
+   with non-empty content of at most 256 characters that carries no URL or
+   unsafe scheme; every other `<meta http-equiv>`, `<meta name>`,
    or `<meta property>` is refused, and `http-equiv="refresh"` and URLs in meta
    content are refused. Inline CSS refuses only the full `behavior`,
    `-ms-behavior`, and `-moz-binding` properties; `scroll-behavior` and other

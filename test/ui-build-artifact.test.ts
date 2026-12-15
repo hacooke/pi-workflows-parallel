@@ -513,6 +513,81 @@ describe("static HTML allowlist validation", () => {
       compliantHtml.replace("color: #111;", "-moz-binding: url(x.xml#x);"),
       /CSS behavior binding is not allowed/,
     ],
+    [
+      "star-hack behavior binding",
+      compliantHtml.replace("color: #111;", "*behavior: url(#default#time2);"),
+      /CSS behavior binding is not allowed/,
+    ],
+    [
+      "underscore behavior binding",
+      compliantHtml.replace("color: #111;", "_behavior: url(#default#time2);"),
+      /CSS behavior binding is not allowed/,
+    ],
+    [
+      "behavior inside a media query",
+      `${compliantHtml.replace("</style>", "@media (min-width: 1px) { .x { behavior: url(x.htc); } }\n</style>")}`,
+      /CSS behavior binding is not allowed/,
+    ],
+    [
+      "entity-encoded javascript scheme in viewport",
+      compliantHtml.replace(
+        "<title>",
+        '<meta name="viewport" content="&#106;avascript:alert(1)"><title>',
+      ),
+      /meta viewport content must not contain a URL or unsafe scheme/,
+    ],
+    [
+      "mixed-case javascript scheme in viewport",
+      compliantHtml.replace(
+        "<title>",
+        '<meta name="viewport" content="JaVaScRiPt:alert(1)"><title>',
+      ),
+      /meta viewport content must not contain a URL or unsafe scheme/,
+    ],
+    [
+      "protocol-relative viewport content",
+      compliantHtml.replace("<title>", '<meta name="viewport" content="//evil.test"><title>'),
+      /meta viewport content must not contain a URL or unsafe scheme/,
+    ],
+    [
+      "data html viewport content",
+      compliantHtml.replace(
+        "<title>",
+        '<meta name="viewport" content="data:text/html;base64,PHNjcmlwdD4="><title>',
+      ),
+      /meta viewport content must not contain a URL or unsafe scheme/,
+    ],
+    [
+      "viewport extra attribute",
+      compliantHtml.replace(
+        "<title>",
+        '<meta name="viewport" id="v" content="width=device-width"><title>',
+      ),
+      /meta viewport accepts only name and content/,
+    ],
+    [
+      "padded oversized viewport content",
+      compliantHtml.replace(
+        "<title>",
+        `<meta name="viewport" content="${" ".repeat(300)}width=device-width"><title>`,
+      ),
+      /meta viewport content must be non-empty and at most 256 characters/,
+    ],
+    [
+      "oversized charset token",
+      compliantHtml.replace("<title>", `<meta charset="${"a".repeat(41)}"><title>`),
+      /meta charset must be a bounded charset token/,
+    ],
+    [
+      "charset token with a scheme character",
+      compliantHtml.replace("<title>", '<meta charset="utf-8:evil"><title>'),
+      /meta charset must be a bounded charset token/,
+    ],
+    [
+      "meta property",
+      compliantHtml.replace("<title>", '<meta property="og:title" content="x"><title>'),
+      /only the required Content-Security-Policy meta tag is allowed/,
+    ],
   ])("rejects %s", (_label, content, expected) => {
     const errors = validateStaticHtml(content, "design-plan-r1.html");
     expect(errors.length).toBeGreaterThan(0);
