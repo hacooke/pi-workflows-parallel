@@ -62,6 +62,25 @@ export {
   type CoAgentWorkerProofCandidate,
 } from "./co-agent.js";
 export {
+  REVIEW_ARTIFACT_KINDS,
+  REVIEW_ARTIFACT_KIND_CHECK_SQL,
+  REVIEW_ARTIFACT_REDACTIONS,
+  REVIEW_AUTHOR_KINDS,
+  REVIEW_DIFF_LINE_KINDS,
+  REVIEW_TEST_STATUSES,
+  isReviewArtifactKind,
+  isReviewArtifactRedaction,
+  isReviewAuthorKind,
+  isReviewDiffLineKind,
+  isReviewTestStatus,
+  reviewArtifactKindCheck,
+  type ReviewArtifactKind,
+  type ReviewArtifactRedaction,
+  type ReviewAuthorKind,
+  type ReviewDiffLineKind,
+  type ReviewTestStatus,
+} from "./review.js";
+export {
   StateMutationStore,
   StaleResourceError,
   resourceIdFor,
