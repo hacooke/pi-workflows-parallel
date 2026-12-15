@@ -20,7 +20,9 @@ Use the smallest applicable action:
 - `status` lists every run in the session, reads the current run, or reads the exact run named by `runId`.
 - `pause`, `resume`, and `cancel` control the current run, or the exact run named by `runId`.
 - `answer` completes the exact ordinary checkpoint request in the same run. It cannot complete an agent step or satisfy a protected `humanDecision()` gate.
-- `restart` creates fresh work when explicitly requested or when safe recovery is covered by existing user permission. Explicit user cancellation stops automatic recovery. Preserve accepted work and inspect uncertain side effects before deciding to restart; do not blindly repeat them. Supply the exact terminal `runId` and use the view's `runRevision` as `expectedRevision`, not its presentation `revision`. It does not copy old steps, settings changes, approvals, or effects.
+- `restart` creates fresh work when explicitly requested or when safe recovery is covered by existing user permission. Explicit user cancellation stops automatic recovery. Preserve accepted work and inspect uncertain side effects before deciding to restart; do not blindly repeat them. Supply the exact terminal `runId` and use the view's `runRevision` as `expectedRevision`, not its presentation `revision`. It keeps the original input and does not copy old steps, settings changes, approvals, or effects.
+- `change-settings` applies an RFC 6902 JSON Patch to the selected settings scope for later attempts, with optional `scopeId` and `expectedChangeNumber` from the current settings view.
+- `queue-follow-up` saves a post-completion prompt for the selected or named run; `remove-follow-up` removes one exact queued follow-up before it is sent.
 - `update` publishes a non-completing durable update for the active step attempt.
 - `submit` completes an active submitted agent step with its required output. An assistant-message step completes through its normal visible reply instead.
 
@@ -56,7 +58,7 @@ When a workflow step message arrives:
 
 A missing-submission reminder targets the same pending request. Submit or correct that exact result; do not start another workflow to avoid it. The server allows two reminders before reporting failure.
 
-Terminal recovery allows at most two automatic starts or restarts in one chain and 15 minutes of active time per terminal turn. A `start` counts as recovery only when you pass `recovery: true` for the open terminal handoff of the same workflow chain; an ordinary `start` (no flag) is always an independent root run, even from that terminal turn. Check saved results, command outcomes, and unsettled effects before retrying. A changed workflow name does not reset the launch limit. Explicit cancellation stops automatic continuation. If safe recovery is unavailable or exhausted, state what succeeded, what remains, and the exact blocker.
+Terminal recovery allows at most two recovery launches per workflow chain and 15 minutes of active time per terminal turn. A `start` counts as recovery only with `recovery: true` for the open terminal handoff of the same workflow chain (on the slash command the same intent is `/workflow <name-or-path> --recovery`); same workflow name, source ref, and definition digest still continue that chain with corrected input, while an ordinary start without the intent is always an independent root run. A restart of the exact terminal run keeps the original input and counts toward the same limit. Check saved results, command outcomes, and unsettled effects before retrying, and preserve accepted work. A changed workflow name does not reset the launch limit. Explicit cancellation stops automatic continuation. If safe recovery is unavailable or exhausted, state what succeeded, what remains, and the exact blocker.
 
 A node can run more than once in a loop. Each attempt has a new `requestId`. Never use a request ID from an earlier attempt.
 
@@ -86,7 +88,7 @@ Follow these rules:
 - Set explicit step and command timeouts.
 - Bound ordinary loops with `maxSteps` or another clear finish rule.
 - Use a controller instead of a workflow for indefinite resource reconciliation.
-- Make model work explicit and bounded. Preserve the required post-workflow recovery turn and missing-submission reminders in [Design philosophy](../../docs/DESIGN_PHILOSOPHY.md#required-recovery-behavior). A summary node or passive terminal notice does not replace recovery. Do not remove these behaviors to simplify the graph or message delivery. Their general runtime restoration is still pending; do not claim that narrower repair steps provide it.
+- Make model work explicit and bounded. Preserve the required post-workflow recovery turn and missing-submission reminders in [Design philosophy](../../docs/DESIGN_PHILOSOPHY.md#required-recovery-behavior). A summary node or passive terminal notice does not replace recovery. Do not remove these behaviors to simplify the graph or message delivery.
 - Assume a Pi session may hold several interactive workflow runs at once. Never depend on being the session's only run, and never assume your step is next: the session takes one model turn at a time across every run and delivers one workflow message at a time, so steps interleave and other runs may be inspected, paused, or cancelled beside yours.
 
 Use the `workflow-author` skill for a complete starting point: it pairs [../../examples/workflows/authoring-template.workflow.ts](../../examples/workflows/authoring-template.workflow.ts) with the copy-ready test scaffold at [../../examples/workflows/authoring-template.test.ts](../../examples/workflows/authoring-template.test.ts), and it validates the file before the single start call.
