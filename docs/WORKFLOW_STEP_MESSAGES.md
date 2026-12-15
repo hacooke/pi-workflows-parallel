@@ -159,8 +159,9 @@ recorded active turn, run, session, and message, with no later user or custom
 input in the active branch. Neither a session view nor an old branch entry alone
 proves that a message caused the current turn.
 
-Only pending, unpaused agent requests and explicit follow-ups can open model
-turns. Decisions, notifications, and terminal notices cannot. A stale start can
+Only pending, unpaused agent requests, explicit follow-ups, and a non-cancelled
+terminal result can open model turns. Decisions, notifications, and cancelled
+terminal notices cannot. A stale start can
 adopt an already closed result but cannot create new activity. An identity
 mismatch is rejected before a turn changes.
 
@@ -218,9 +219,9 @@ A non-cancelled terminal result starts an owned model turn for explanation and
 safe recovery. It stays in the origin-session view while pending or active and
 for 60 seconds after settlement. Cancellation produces a passive terminal result.
 A restart targets the terminal run and revision and creates fresh work without
-copying old steps, changed settings, approvals, or effects. Automatic starts and
-restarts from terminal turns share a two-launch limit per recovery chain. Each
-terminal turn has a 15-minute active-time limit.
+copying old steps, changed settings, approvals, or effects. Explicit `recovery: true`
+starts and admitted restarts from a terminal turn share a two-launch limit per
+recovery chain. Each terminal turn has a 15-minute active-time limit.
 
 Explicit follow-ups wait for their own run's successful completion, successful
 terminal-turn settlement, and prior follow-up settlement in that run. Another
@@ -268,7 +269,7 @@ Tests must prove:
 - server restart does not close a live Pi turn, while an idle-session branch report can close an unended turn as lost;
 - repeated missing submissions remain pending without automatic extra model turns;
 - initial and resumed prompts use the same step kind and differ only by reason;
-- terminal messages never start turns, and follow-ups start only at their declared boundary;
+- cancelled terminal messages never start turns, non-cancelled ones start the owned post-workflow turn, and follow-ups start only at their declared boundary;
 - a branch switch creates one resumed-reason step only when that branch has no entry for the interaction;
 - a missing protected decision creates another decision message, not a step;
 - branch evidence changes a cancelled message to sent;

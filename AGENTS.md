@@ -100,8 +100,8 @@ These are part of the product design, not optional presentation features:
   change. A refactor, alpha hard cut, or general architectural principle is not that approval.
 - Test the actual model handoff, correction, bounded recovery, and cancellation behavior. The presence
   of restart APIs or tests that merely assert no further turn occurs is not proof of preservation.
-- The general post-workflow turn and missing-submission reminders still require runtime restoration.
-  Do not mark that work complete based on documentation changes or narrower repair paths.
+- Preserve both behaviors; the implemented runtime restoration and its validation are recorded in
+  docs/2026-09-08-workflow-recovery-plan.md and docs/DESIGN_PHILOSOPHY.md#required-recovery-behavior.
 
 ## Built-in workflow skill style
 

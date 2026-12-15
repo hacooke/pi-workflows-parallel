@@ -10,7 +10,10 @@ import { canonicalJson } from "../src/state/json.js";
 import { WorkflowMessageStore } from "../src/state/workflow-messages.js";
 import { WorkflowRunQueueStore } from "../src/workflows/queue.js";
 import { createDefinitionSnapshot } from "../src/workflows/store.js";
-import { terminalWorkflowMessageContent } from "../src/workflows/workflow-message-content.js";
+import {
+  terminalStatusPrompt,
+  terminalWorkflowMessageContent,
+} from "../src/workflows/workflow-message-content.js";
 import { makeTempDir } from "./helpers.js";
 
 async function fixture() {
@@ -258,6 +261,55 @@ it("reports interrupted recovery without replaying the model turn", async () => 
   } finally {
     f.queue.close();
   }
+});
+
+it("builds the non-cancelled terminal prompt with explicit recovery guidance", () => {
+  const prompt = terminalStatusPrompt({
+    workflowName: "echo",
+    status: "failed",
+    launchCount: 1,
+    maxLaunches: 2,
+  });
+  expect(prompt).toContain("Workflow echo: failed.");
+  expect(prompt).toContain("Return responsibility to the regular Pi model.");
+  expect(prompt).toContain("recovery: true");
+  expect(prompt).toContain("--recovery");
+  expect(prompt).toContain(
+    "At most 2 recovery launches are allowed per chain; 1 has been admitted.",
+  );
+  expect(prompt).toMatch(/corrected input.*recovery: true/u);
+  expect(prompt).not.toContain("Automatic recovery permits");
+  expect(prompt).not.toContain("corrected input requires a new start");
+  const content = terminalWorkflowMessageContent({
+    workflowMessageId: "terminal-failed",
+    runId: "run-failed",
+    content: prompt,
+    details: { status: "failed" },
+  });
+  expect(content.triggerTurn).toBe(true);
+});
+
+it("keeps the cancelled terminal prompt passive and free of recovery guidance", () => {
+  const prompt = terminalStatusPrompt({
+    workflowName: "echo",
+    status: "cancelled",
+    launchCount: 0,
+    maxLaunches: 2,
+  });
+  expect(prompt).toContain("Workflow echo: cancelled.");
+  expect(prompt).toContain("Do not continue or restart automatically.");
+  expect(prompt).not.toContain("Return responsibility to the regular Pi model.");
+  expect(prompt).not.toContain("recovery: true");
+  expect(prompt).not.toContain("--recovery");
+  expect(prompt).not.toMatch(/launches|admitted/u);
+  expect(prompt).not.toMatch(/inspect failures|correct mistakes|continue as recovery/u);
+  const content = terminalWorkflowMessageContent({
+    workflowMessageId: "terminal-cancelled",
+    runId: "run-cancelled",
+    content: prompt,
+    details: { status: "cancelled" },
+  });
+  expect(content.triggerTurn).toBe(false);
 });
 
 it("renders a compact terminal card and keeps the complete source expandable", () => {

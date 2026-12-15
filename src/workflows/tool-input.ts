@@ -6,7 +6,7 @@ const noExtraProperties = { additionalProperties: false } as const;
 
 const offsetSchema = Type.Integer({ minimum: 0, description: "Workflow list offset" });
 const workflowSchema = Type.String({
-  description: "Discovered workflow name or workflow file path; required when action is start",
+  description: "Discovered workflow name or workflow file path; required for start and validate",
 });
 const inputSchema = Type.Unknown({
   description:
@@ -45,7 +45,7 @@ export const WorkflowActionSchemas = {
       recovery: Type.Optional(
         Type.Boolean({
           description:
-            "Set true only to continue this session's open workflow terminal handoff as its recovery run. An ordinary start omits it and always creates an independent root run.",
+            "Set true only to continue this session's open workflow terminal handoff as recovery of the same workflow chain. An ordinary start omits it and always creates an independent root run.",
         }),
       ),
     },
@@ -66,7 +66,7 @@ export const WorkflowActionSchemas = {
       expectedRevision: Type.Integer({
         minimum: 0,
         description:
-          "Use runRevision from the terminal run view, not its presentation revision. Restart only when the user explicitly requests a fresh run.",
+          "Use runRevision from the terminal run view, not its presentation revision. Restart only when the user explicitly requests a fresh run or safe recovery is covered by existing user permission.",
       }),
     },
     noExtraProperties,
@@ -75,9 +75,20 @@ export const WorkflowActionSchemas = {
     {
       action: Type.Literal("change-settings"),
       runId: Type.Optional(runIdSchema),
-      scopeId: Type.Optional(Type.String()),
-      expectedChangeNumber: Type.Optional(Type.Integer({ minimum: 0 })),
-      patch: Type.Unknown(),
+      scopeId: Type.Optional(
+        Type.String({
+          description: "Settings scope id when the workflow has more than one settings scope",
+        }),
+      ),
+      expectedChangeNumber: Type.Optional(
+        Type.Integer({
+          minimum: 0,
+          description: "Expected current settings change number; rejects a stale change",
+        }),
+      ),
+      patch: Type.Unknown({
+        description: "RFC 6902 JSON Patch array for the selected settings scope",
+      }),
     },
     noExtraProperties,
   ),
@@ -85,7 +96,10 @@ export const WorkflowActionSchemas = {
     {
       action: Type.Literal("queue-follow-up"),
       runId: Type.Optional(runIdSchema),
-      prompt: Type.String({ minLength: 1 }),
+      prompt: Type.String({
+        minLength: 1,
+        description: "Post-completion prompt to run after this workflow finishes successfully",
+      }),
     },
     noExtraProperties,
   ),
@@ -93,7 +107,9 @@ export const WorkflowActionSchemas = {
     {
       action: Type.Literal("remove-follow-up"),
       runId: Type.Optional(runIdSchema),
-      followUpId: Type.String(),
+      followUpId: Type.String({
+        description: "Exact queued follow-up id to remove before it is sent",
+      }),
     },
     noExtraProperties,
   ),

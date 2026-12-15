@@ -95,8 +95,9 @@ versioned local client protocol. See [SQLite state](docs/SQLITE_STATE.md).
 One message path handles steps, resumed work, human decisions, notifications,
 terminal results, and explicit follow-ups. The extension tracks exact Pi branch
 and turn evidence. Checkpoints stay in the same run, responses target exact
-requests, and terminal notices do not start model turns. Execution status stays
-separate from model activity.
+requests, non-cancelled terminal results start the post-workflow model turn,
+and cancelled terminal notices are passive. Execution status stays separate
+from model activity.
 
 ## Quick start
 
@@ -141,8 +142,11 @@ and `status` accept a run id; without one they act on the selected or current
 run and say which run they used when the session holds more than one.
 
 Trailing text becomes `{ task: "..." }`, and `--input-json {"key": "value"}`
-passes arbitrary input. The names `answer`, `cancel`, `list`, `pause`, `resume`,
-`select`, and `status` are reserved and rejected as workflow names.
+passes arbitrary input. `--recovery` on `/workflow <name-or-path> --recovery
+...` continues this session's open terminal handoff as recovery of the same
+workflow chain; without it, a start is an independent root run. The names
+`answer`, `cancel`, `list`, `pause`, `resume`, `select`, and `status` are
+reserved and rejected as workflow names.
 
 A workflow can also expose [settings that change during a
 run](docs/2026-08-25-workflow-settings.md) and queue [normal follow-up work
@@ -217,13 +221,16 @@ mistake such as an unknown ref or an unreadable input file.
 
 ## Agent-managed workflows
 
-The model can use the `workflow` tool to validate, list, start, inspect, pause,
-resume, cancel, and answer ordinary checkpoints. It cannot answer a protected human
-decision. A person must answer that request through `/workflow answer` in the
-origin Pi session. The model uses `update` for durable progress from the current
-attempt and `submit` for structured step output. Assistant-message steps require
-a normal visible assistant response instead. The extension sends all lifecycle
-mutations to the server and reports success only after the server commits them.
+The model can use the `workflow` tool to validate, list, start, restart, inspect,
+pause, resume, cancel, change settings, queue or remove follow-ups, and answer
+ordinary checkpoints. A start is recovery only with `recovery: true` for an open
+terminal handoff of the same workflow chain; restart keeps the original input. It
+cannot answer a protected human decision. A person must answer that request
+through `/workflow answer` in the origin Pi session. The model uses `update` for
+durable progress from the current attempt and `submit` for structured step
+output. Assistant-message steps require a normal visible assistant response
+instead. The extension sends all lifecycle mutations to the server and reports
+success only after the server commits them.
 
 A model-started workflow is saved before the tool reports it as accepted, so
 the returned run ID works with `workflow status` and `workflow cancel`

@@ -47,4 +47,24 @@ describe("bundled workflow skills", () => {
     expect(skill("autoimplement")).toContain("Do not devise an initial plan");
     expect(skill("autodoc")).toContain("It does not choose, devise, improve, or revise");
   });
+
+  it("keeps the pi-workflows recovery guidance current", () => {
+    const text = skill("pi-workflows");
+    expect(text).toContain("recovery: true");
+    expect(text).toContain("--recovery");
+    expect(text).not.toContain("restoration is still pending");
+  });
+
+  it.each([
+    "autodoc",
+    "autoimplement",
+    "autoplan",
+    "build",
+    "monitor",
+    "sanity-check",
+    "ui-build",
+    "workflow-author",
+  ])("puts the workflow start call near the top of the %s skill", (name) => {
+    expect(skill(name)).toContain("## Start the workflow");
+  });
 });
