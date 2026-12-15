@@ -829,8 +829,39 @@ Its entries carry an explicit owner (`step` with the exact attempt, or
 `operator`/`postWorkflow`) and never extend the run's origin execution
 conversation.
 
-The capture producer itself, projecting child sessions in `piw`, and resuming a
-reviewed child session belong to HCO-100 and later.
+### Child conversation capture (HCO-100)
+
+The co-agent bridge loads the child capture module
+(`src/extension/co-agent-capture.ts`). It reuses the origin recorder's event
+shaping, captures new settled Pi entries from the child branch, and appends
+bounded JSONL batches to
+`<PI_WORKFLOWS_CO_AGENT_SESSION_SPOOL>/<sessionId>.jsonl` (the `capture/`
+directory under the child session directory). Capture is off when
+`PI_WORKFLOWS_CO_AGENT_SESSION_SPOOL` is unset or blank. It records turn,
+message, assistant, and tool start/finish events only, never token deltas or
+incremental tool progress. Batch/entry/event sequences are contiguous, each
+line and event is at most 1 MiB, each entry or payload is at most 64 KiB, and
+each batch is written atomically with fsync. A torn trailing line is dropped;
+a corrupt or gapped spool produces a bounded capture failure. Capture errors
+never throw into Pi hooks or `workflow_status`, and the bridge flushes pending
+capture before it delivers a terminal report.
+
+After the node attempt settles (including failed, cancelled, replayed, and
+adopted-worker paths), the runtime calls `importCoAgentSession(runId, {
+attemptId: boundAttemptId, segmentKey: 'child:<boundAttemptId>' })` best-effort.
+The store derives the spool path from the recorded attempt identity, imports
+the valid prefix into the child segment with `step` ownership for that attempt,
+links the attempt's `first`/`last`/`prompt`/`response` entries in
+`attempt_entries`, and finalizes the child segment capture as `complete` or
+`failed`. Capture failure is recorded only on the segment and never fails the
+run. The full spool/import contract lives in
+[SESSION_EVENT_JOURNAL.md](SESSION_EVENT_JOURNAL.md#child-conversation-capture).
+
+Persistent-session reuse (future HCO-110) will keep one child segment per
+run+sessionKey while each attempt links its own entry range inside that segment;
+the import request already keeps `segmentKey` separate from `attemptId` for this
+extension. Projecting child sessions in `piw` and resuming a reviewed child
+session remain later work.
 
 ## Recovery, adoption, and ambiguity
 

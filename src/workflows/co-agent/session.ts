@@ -165,9 +165,43 @@ export function coAgentSessionIdentity(
   };
 }
 
-/** Capture spool directory of one attempt, reserved for HCO-100. */
+/** Extension of the per-session capture spool file. */
+export const CO_AGENT_CAPTURE_SPOOL_EXTENSION = ".jsonl";
+
+/** Capture spool directory of one attempt (HCO-99/HCO-100). */
 export function coAgentSessionSpoolDir(identity: CoAgentSessionIdentity): string {
-  return join(identity.sessionDir, CO_AGENT_SESSION_SPOOL_DIRNAME);
+  return join(
+    assertCoAgentSessionPath(identity.sessionDir, "session dir"),
+    CO_AGENT_SESSION_SPOOL_DIRNAME,
+  );
+}
+
+/**
+ * Resolve one session's capture spool file from its spool directory: always
+ * `<spoolDir>/<sessionId>.jsonl`, with both inputs validated and contained so a
+ * session id or directory can never escape the workflow-owned capture tree.
+ */
+export function coAgentCaptureSpoolPath(input: { spoolDir: string; sessionId: string }): string {
+  const spoolDir = assertCoAgentSessionPath(input.spoolDir, "capture spool directory");
+  const sessionId = assertCoAgentSessionId(input.sessionId);
+  const file = join(spoolDir, `${sessionId}${CO_AGENT_CAPTURE_SPOOL_EXTENSION}`);
+  const containment = sessionFileContainmentError(spoolDir, file);
+  if (containment !== undefined) {
+    throw new Error(
+      `Co-agent capture spool file ${JSON.stringify(file)} escapes spool directory ${JSON.stringify(spoolDir)}`,
+    );
+  }
+  return file;
+}
+
+/** Capture spool file of one attempt, under its workflow-owned session directory. */
+export function coAgentSessionSpoolFile(identity: CoAgentSessionIdentity): string {
+  const sessionDir = assertCoAgentSessionPath(identity.sessionDir, "session dir");
+  const sessionId = assertCoAgentSessionId(identity.sessionId);
+  return coAgentCaptureSpoolPath({
+    spoolDir: coAgentSessionSpoolDir({ sessionId, sessionDir }),
+    sessionId,
+  });
 }
 
 /** Child Pi CLI arguments that pin the session directory and id. */

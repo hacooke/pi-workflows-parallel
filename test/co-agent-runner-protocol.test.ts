@@ -26,6 +26,7 @@ type ProbeResults = {
   begin?: Record<string, unknown>;
   complete?: Record<string, unknown>;
   sessionIdentity?: Record<string, unknown>;
+  import?: Record<string, unknown>;
   adopted?: Record<string, unknown>;
   foundAfterLaunch?: Record<string, unknown> | null;
   openAfterLaunch?: Array<{ attemptId?: string; launchStatus?: string }>;
@@ -39,6 +40,7 @@ type ProbeResults = {
   staleRevision?: { error?: string; ok?: boolean };
   claimLost?: { error?: string; isClaimLost?: boolean; name?: string };
   foreignWrite?: { attemptId?: string; error?: string; ok?: boolean };
+  foreignImport?: { attemptId?: string; error?: string; ok?: boolean };
   engineError?: string;
 };
 
@@ -205,6 +207,7 @@ describe("co-agent runner protocol", () => {
       "store.beginCoAgentLaunch",
       "store.completeCoAgentLaunch",
       "store.recordCoAgentSessionIdentity",
+      "store.importCoAgentSession",
       "store.markCoAgentAdopted",
       "store.markCoAgentAmbiguous",
       "store.recordCoAgentReport",
@@ -269,6 +272,18 @@ describe("co-agent runner protocol", () => {
         sessionId: "piw-co-agent-probe",
         sessionDir: "/tmp/piw-co-agent-probe-sessions",
         sessionFile: "/tmp/piw-co-agent-probe-sessions/child.jsonl",
+      });
+      // Child capture import travels the same fenced protocol path; a missing
+      // spool is a child segment failure, not a run failure.
+      expect(results.import).toMatchObject({
+        attemptId,
+        segmentKey: `child:${attemptId}`,
+        status: "failed",
+        importedEntries: 0,
+        importedEvents: 0,
+        entryCount: 0,
+        eventCount: 0,
+        failure: { code: "spool_missing" },
       });
       // Adoption goes through the protocol dispatch, keeps the worker identity, and rewrites the
       // launch status, so a wrong case mapping or a dropped request field fails here.
@@ -348,6 +363,18 @@ describe("co-agent runner protocol", () => {
         { type: "co_agent_ambiguous", adopted: undefined },
         { type: "co_agent_closed", adopted: undefined },
       ]);
+      const reader = new WorkflowRunStore(fixture.databasePath, { readOnly: true });
+      try {
+        const child = reader
+          .readRun(runId)
+          ?.sessionSegments.find((segment) => segment.kind === "child");
+        expect(child?.capture).toMatchObject({
+          status: "failed",
+          failure: { code: "spool_missing" },
+        });
+      } finally {
+        reader.close();
+      }
     } finally {
       await fixture.server.stop();
       fixture.client.close();
@@ -430,6 +457,14 @@ describe("co-agent runner protocol", () => {
         error: expect.stringContaining(`does not belong to run ${first}`),
       });
       expect(secondIsolated.foreignWrite).toEqual({
+        attemptId: firstBegun.attemptId,
+        error: expect.stringContaining(`does not belong to run ${second}`),
+      });
+      expect(firstIsolated.foreignImport).toEqual({
+        attemptId: secondBegun.attemptId,
+        error: expect.stringContaining(`does not belong to run ${first}`),
+      });
+      expect(secondIsolated.foreignImport).toEqual({
         attemptId: firstBegun.attemptId,
         error: expect.stringContaining(`does not belong to run ${second}`),
       });

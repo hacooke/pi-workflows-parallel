@@ -2,8 +2,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CoAgentHandle, InboxStore, TerminalInfo, WaitSnapshot } from "@hacooke/pi-co-agent";
 import { beforeAll, describe, expect, it } from "vitest";
+import {
+  CO_AGENT_CAPTURE_SPOOL_SCHEMA,
+  encodeCoAgentCaptureBatch,
+} from "../src/workflows/co-agent/capture.js";
 import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
 import { coAgentOrchestratorKey } from "../src/workflows/co-agent/naming.js";
+import { CO_AGENT_SESSION_SPOOL_ENV } from "../src/workflows/co-agent/session.js";
 import { coAgent, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { RUN_STATE_SCHEMA, WorkflowRunStore } from "../src/workflows/store.js";
@@ -39,6 +44,11 @@ async function scriptedClient(options: {
   waitUntilAbort?: boolean;
   /** Cleanup latency, so an un-awaited cleanup is observable. */
   cleanupDelayMs?: number;
+  /** Runs with the exact spawn parameters before any wait. */
+  onSpawn?: (params: {
+    env?: Record<string, string> | undefined;
+    piArgs?: string[] | undefined;
+  }) => void;
   /**
    * Refuse a close without proving the worker gone. `count` is the 1-based close
    * attempt, so a test can fail the node's close and let cleanup's retry pass.
@@ -70,6 +80,7 @@ async function scriptedClient(options: {
     spawn: async (params) => {
       calls.spawns += 1;
       calls.spawnNames.push(params.name);
+      options.onSpawn?.(params);
       childKey = `co-agent-${params.name}`.slice(0, 32);
       terminals.set("be-1", { address: "be-1", name: childKey, state: "live" });
       return resultOk<CoAgentHandle>({
@@ -857,4 +868,87 @@ describe("WorkflowEngine co-agent cleanup", () => {
     expect(harness.calls.purged).toEqual([coAgentOrchestratorKey(runId)]);
     expect(terminalCleanup(store, runId)?.closed).toHaveLength(1);
   }, 30_000);
+
+  it("imports a child spool written before the terminal report into the child segment", async () => {
+    let spoolFile = "";
+    const sessionRoot = await makeTempDir("co-agent-dispatch-sessions");
+    const harness = await scriptedClient({
+      onSpawn: (params) => {
+        const spoolDir = params.env?.[CO_AGENT_SESSION_SPOOL_ENV] ?? "";
+        const args = params.piArgs ?? [];
+        const index = args.indexOf("--session-id");
+        const sessionId = index >= 0 ? (args[index + 1] ?? "") : "";
+        spoolFile = path.join(spoolDir, `${sessionId}.jsonl`);
+      },
+      onWait: async (wait, send) => {
+        if (wait === 1) {
+          const encoded = encodeCoAgentCaptureBatch({
+            schema: CO_AGENT_CAPTURE_SPOOL_SCHEMA,
+            seq: 1,
+            at: "2026-12-12T10:00:00.000Z",
+            entries: [
+              {
+                seq: 1,
+                at: "2026-12-12T10:00:00.000Z",
+                entry: {
+                  id: "dispatch-child-entry",
+                  message: { role: "assistant", content: "done" },
+                },
+              },
+            ],
+            events: [
+              {
+                seq: 1,
+                at: "2026-12-12T10:00:00.000Z",
+                turnId: "t1",
+                type: "turn_started",
+                payload: { turnIndex: 1 },
+              },
+            ],
+          });
+          if (!encoded.ok) throw new Error(encoded.message);
+          mkdirSync(path.dirname(spoolFile), { recursive: true });
+          writeFileSync(spoolFile, encoded.line, "utf8");
+          await send(report("completed", "captured"), "report");
+        }
+        return idle();
+      },
+    });
+    const store = new WorkflowRunStore(
+      await makeStateDatabasePath("pi-workflows-co-agent-capture-dispatch"),
+    );
+    const engine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: {
+        client: harness.client,
+        waitSliceMs: 100,
+        sessionDir: sessionRoot,
+        sessionEnv: {},
+      },
+    });
+    const workflow = defineWorkflow({
+      name: "co-agent-capture-dispatch",
+      startAt: "review",
+      nodes: {
+        review: coAgent({
+          role: "reviewer",
+          prompt: () => "Review",
+          projectCwd: projectDir,
+          reportData: "none",
+        }),
+      },
+      edges: [],
+    });
+    const runId = RUN_ID;
+    const result = await engine.run(workflow, {}, { runId });
+    expect(result.state.error).toBeUndefined();
+    expect(result.state.status).toBe("completed");
+    const child = store.readRun(runId)?.sessionSegments.find((segment) => segment.kind === "child");
+    expect(child).toMatchObject({
+      capture: { status: "complete", entryCount: 1, eventCount: 1 },
+      integrity: { status: "complete", diagnostics: [] },
+    });
+    expect(child?.entries.map((item) => item.entry.id)).toEqual(["dispatch-child-entry"]);
+  });
 });

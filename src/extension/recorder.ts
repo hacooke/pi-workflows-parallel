@@ -15,25 +15,24 @@ import type {
   WorkflowSessionCaptureFailure,
   WorkflowSessionEntryEnvelope,
   WorkflowSessionEventRecord,
-  WorkflowSessionEventType,
   WorkflowSessionOwner,
   WorkflowSessionSegmentRef,
 } from "../workflows/types.js";
 import {
-  messageRole,
-  normalizeAssistantEvent,
-  toolCallIdFromAssistantEvent,
-  toolFinishedPayload,
-  toolStartedPayload,
-  turnFinishedPayload,
-  type MessageEndEventLike,
-  type MessageStartEventLike,
-  type MessageUpdateEventLike,
-  type ToolExecutionEndEventLike,
-  type ToolExecutionStartEventLike,
-  type ToolExecutionUpdateEventLike,
-  type TurnEndEventLike,
-  type TurnStartEventLike,
+  claimRecordedEntry,
+  SessionEventShaper,
+  type PendingMessageFinished,
+  type ShapedSessionEvent,
+} from "./session-event-shaper.js";
+import type {
+  MessageEndEventLike,
+  MessageStartEventLike,
+  MessageUpdateEventLike,
+  ToolExecutionEndEventLike,
+  ToolExecutionStartEventLike,
+  ToolExecutionUpdateEventLike,
+  TurnEndEventLike,
+  TurnStartEventLike,
 } from "./session-events.js";
 
 const FLUSH_INTERVAL_MS = 25;
@@ -44,37 +43,8 @@ const QUEUE_MAX_RECORDS = 8_192;
 const QUEUE_MAX_BYTES = 16 * 1024 * 1024;
 
 type OwnerEpoch = { owner: WorkflowSessionOwner; afterEntryId: string | null };
-type TurnOwner = { owner: WorkflowSessionOwner; turnId: string; turnIndex: number };
-type MessageOwner = TurnOwner & { messageId: string; role: string };
 type QueuedEvent = { record: WorkflowSessionEventRecord; bytes: number };
-type PendingMessageEnd = { queued: QueuedEvent; role: string; message: unknown };
 type RecordedEntry = { id: string; entry: Record<string, unknown>; claimed: boolean };
-
-function objectKey(value: unknown): object | null {
-  return typeof value === "object" && value !== null ? value : null;
-}
-
-function stableMessageKey(value: unknown): string | null {
-  if (typeof value !== "object" || value === null) {
-    return null;
-  }
-  const message = value as { id?: unknown; role?: unknown; timestamp?: unknown };
-  if (typeof message.id === "string" && message.id.length > 0) {
-    return `id:${message.id}`;
-  }
-  if (
-    (typeof message.timestamp === "number" || typeof message.timestamp === "string") &&
-    typeof message.role === "string"
-  ) {
-    return `timestamp:${message.role}:${message.timestamp}`;
-  }
-  return null;
-}
-
-function entryRole(entry: Record<string, unknown>): string {
-  const message = entry.message;
-  return messageRole(message);
-}
 
 function failureMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -92,8 +62,12 @@ function workflowMessageIdOfEntry(entry: Record<string, unknown>): string | unde
 function isOperatorUserEntry(entry: Record<string, unknown>): boolean {
   if (entry.type === "custom_message") return false;
   if (entry.role === "user") return true;
-  const message = objectKey(entry.message);
-  return message !== null && (message as { role?: unknown }).role === "user";
+  const message = entry.message;
+  return (
+    typeof message === "object" &&
+    message !== null &&
+    (message as { role?: unknown }).role === "user"
+  );
 }
 
 export type SessionRecordingStore = {
@@ -141,24 +115,20 @@ export class SessionRecorder {
   private stopPromise: Promise<void> | null = null;
 
   private nextEventSeq = 1;
-  private nextTurnId = 1;
-  private nextMessageId = 1;
   private readonly defaultOwner: WorkflowSessionOwner;
   private currentOwner: WorkflowSessionOwner;
   private readonly epochs: OwnerEpoch[] = [];
   private readonly workflowMessageOwners = new Map<string, WorkflowSessionOwner>();
-  private currentTurn: TurnOwner | null = null;
-  private currentMessage: MessageOwner | null = null;
   private finishPromise: Promise<void> | null = null;
   private resolveFinish: (() => void) | null = null;
   private finishTimer: NodeJS.Timeout | null = null;
-  private readonly messageOwners = new WeakMap<object, MessageOwner>();
-  private readonly stableMessageOwners = new Map<string, MessageOwner>();
-  private readonly toolOwners = new Map<string, MessageOwner>();
-  private readonly turnToolCallIds = new Map<string, string[]>();
+  private readonly shaper = new SessionEventShaper<WorkflowSessionOwner>();
+  private readonly pendingQueued = new WeakMap<
+    PendingMessageFinished<WorkflowSessionOwner>,
+    QueuedEvent
+  >();
 
   private eventQueue: QueuedEvent[] = [];
-  private readonly pendingMessageEnds: PendingMessageEnd[] = [];
   private outstandingRecords = 0;
   private outstandingBytes = 0;
   private flushTimer: NodeJS.Timeout | null = null;
@@ -268,128 +238,61 @@ export class SessionRecorder {
   }
 
   handleTurnStart(event: TurnStartEventLike, _ctx?: ExtensionContext): void {
-    const owner = this.currentOwner;
-    if (!owner) {
-      return;
-    }
-    const turn: TurnOwner = {
-      owner,
-      turnId: `t${this.nextTurnId}`,
-      turnIndex: event.turnIndex,
-    };
-    this.nextTurnId += 1;
-    this.currentTurn = turn;
-    this.turnToolCallIds.set(turn.turnId, []);
-    this.enqueue(turn, "turn_started", { turnIndex: event.turnIndex });
+    const shaped = this.shaper.startTurn(this.currentOwner, event);
+    if (shaped) this.enqueueShaped(shaped);
   }
 
   async handleTurnEnd(event: TurnEndEventLike, ctx: ExtensionContext): Promise<void> {
-    const turn = this.currentTurn;
-    if (!turn) {
+    if (!this.shaper.hasActiveTurn) {
       return;
     }
-    const message = this.ownerForMessage(event.message);
     try {
       await this.synchronize(ctx);
-      this.enqueue(
-        turn,
-        "turn_finished",
-        turnFinishedPayload(event, message?.messageId, this.turnToolCallIds.get(turn.turnId) ?? []),
-      );
+      const finished = this.shaper.finishTurn(event);
+      if (finished) this.enqueueShaped(finished);
     } catch (error) {
+      this.shaper.clearTurn();
       this.failCapture("entry_write_failed", failureMessage(error));
     }
-    this.currentTurn = null;
-    this.currentMessage = null;
+    this.shaper.clearTurn();
     if (this.finishPromise) {
       await this.stop();
     }
   }
 
   async handleMessageStart(event: MessageStartEventLike, ctx: ExtensionContext): Promise<void> {
-    const turn = this.currentTurn;
-    if (!turn) {
+    if (!this.shaper.hasActiveTurn) {
       return;
     }
     await this.synchronize(ctx);
-    const owner: MessageOwner = {
-      ...turn,
-      messageId: `m${this.nextMessageId}`,
-      role: messageRole(event.message),
-    };
-    this.nextMessageId += 1;
-    const key = objectKey(event.message);
-    if (key) {
-      this.messageOwners.set(key, owner);
-    }
-    const stableKey = stableMessageKey(event.message);
-    if (stableKey) {
-      this.stableMessageOwners.set(stableKey, owner);
-    }
-    this.currentMessage = owner;
-    this.enqueue(owner, "message_started", { role: owner.role });
+    const shaped = this.shaper.startMessage(event);
+    if (shaped) this.enqueueShaped(shaped);
   }
 
   handleMessageUpdate(event: MessageUpdateEventLike): void {
-    const owner = this.ownerForMessage(event.message);
-    if (!owner) {
-      return;
-    }
-    const normalized = normalizeAssistantEvent(event.assistantMessageEvent);
-    if (
-      normalized.type === "text_delta" ||
-      normalized.type === "thinking_delta" ||
-      normalized.type === "toolcall_delta"
-    ) {
-      return;
-    }
-    const toolCallId = toolCallIdFromAssistantEvent(normalized);
-    if (toolCallId) {
-      this.toolOwners.set(toolCallId, owner);
-      const ids = this.turnToolCallIds.get(owner.turnId) ?? [];
-      if (!ids.includes(toolCallId)) {
-        ids.push(toolCallId);
-        this.turnToolCallIds.set(owner.turnId, ids);
-      }
-    }
-    this.enqueue(owner, "assistant_event", normalized as unknown as Record<string, unknown>);
+    const shaped = this.shaper.updateMessage(event);
+    if (shaped) this.enqueueShaped(shaped);
   }
 
   handleMessageEnd(event: MessageEndEventLike): void {
-    const owner = this.ownerForMessage(event.message);
-    if (!owner) {
+    const pending = this.shaper.endMessage(event);
+    if (!pending) {
       return;
     }
     // Pi appends the final session entry after message_end handlers return.
     // Keep this record and every later event queued until a documented hook
     // with synchronized session state can attach the exact entry id.
     this.clearFlushTimer();
-    const queued = this.enqueue(
-      owner,
-      "message_finished",
-      { role: owner.role, settled: false },
-      undefined,
-      {},
-      true,
-    );
+    const queued = this.enqueueShaped(pending.event, new Date().toISOString(), true);
     if (queued) {
-      this.pendingMessageEnds.push({ queued, role: owner.role, message: event.message });
+      this.pendingQueued.set(pending, queued);
       this.clearFlushTimer();
-    }
-    if (this.currentMessage?.messageId === owner.messageId) {
-      this.currentMessage = null;
     }
   }
 
   handleToolStart(event: ToolExecutionStartEventLike): void {
-    const owner = this.toolOwners.get(event.toolCallId) ?? this.currentMessage;
-    if (!owner) {
-      return;
-    }
-    this.toolOwners.set(event.toolCallId, owner);
-    this.enqueue(owner, "tool_execution_started", toolStartedPayload(event), undefined, {
-      toolCallId: event.toolCallId,
-    });
+    const shaped = this.shaper.toolStart(event);
+    if (shaped) this.enqueueShaped(shaped);
   }
 
   handleToolUpdate(_event: ToolExecutionUpdateEventLike): void {
@@ -398,13 +301,8 @@ export class SessionRecorder {
   }
 
   handleToolEnd(event: ToolExecutionEndEventLike): void {
-    const owner = this.toolOwners.get(event.toolCallId);
-    if (!owner) {
-      return;
-    }
-    this.enqueue(owner, "tool_execution_finished", toolFinishedPayload(event), undefined, {
-      toolCallId: event.toolCallId,
-    });
+    const shaped = this.shaper.toolEnd(event);
+    if (shaped) this.enqueueShaped(shaped);
   }
 
   /** Flush new entries on the current branch into the bundle. */
@@ -494,18 +392,19 @@ export class SessionRecorder {
 
   /** Record durable entries, then release deferred message-end events in order. */
   async synchronize(ctx: ExtensionContext): Promise<void> {
-    if (this.pendingMessageEnds.length === 0) {
+    if (this.shaper.pendingMessageEnds().length === 0) {
       return;
     }
     await this.record(ctx);
-    for (const pending of this.pendingMessageEnds.splice(0)) {
-      const entryId = this.claimEntry(pending.role, pending.message);
-      pending.queued.record.payload = entryId
-        ? { role: pending.role, settled: true, entryId }
-        : { role: pending.role, settled: false };
-      const bytes = Buffer.byteLength(JSON.stringify(pending.queued.record), "utf8") + 1;
-      this.outstandingBytes += bytes - pending.queued.bytes;
-      pending.queued.bytes = bytes;
+    const settled = this.shaper.settlePendingMessageEnds(
+      (role, message) => claimRecordedEntry(this.unclaimedEntries, role, message)?.id,
+    );
+    for (const pending of settled) {
+      const queued = this.pendingQueued.get(pending);
+      if (!queued) continue;
+      const bytes = Buffer.byteLength(JSON.stringify(queued.record), "utf8") + 1;
+      this.outstandingBytes += bytes - queued.bytes;
+      queued.bytes = bytes;
     }
     if (this.eventQueue.length >= FLUSH_MAX_RECORDS || this.queuedBytes() >= FLUSH_MAX_BYTES) {
       this.startFlush();
@@ -520,7 +419,7 @@ export class SessionRecorder {
    * include the workflow tool result and any following assistant output.
    */
   async finish(): Promise<void> {
-    if (this.stopPromise || this.currentTurn === null) {
+    if (this.stopPromise || !this.shaper.hasActiveTurn) {
       return await this.stop();
     }
     if (!this.finishPromise) {
@@ -543,7 +442,7 @@ export class SessionRecorder {
     if (this.stopPromise) {
       return await this.stopPromise;
     }
-    if (this.currentTurn !== null) {
+    if (this.shaper.hasActiveTurn) {
       this.failCapture(
         "turn_interrupted",
         "session capture stopped before the active Pi turn finished",
@@ -553,7 +452,7 @@ export class SessionRecorder {
     this.acceptingEvents = false;
     // If Pi closes before another synchronized hook, preserve the message-end
     // receipts as explicitly unsettled rather than hanging finalization.
-    this.pendingMessageEnds.splice(0);
+    this.shaper.settlePendingMessageEnds(() => undefined);
     this.clearFlushTimer();
     this.stopPromise = (async () => {
       try {
@@ -648,58 +547,29 @@ export class SessionRecorder {
     }
   }
 
-  private ownerForMessage(message: unknown): MessageOwner | null {
-    const key = objectKey(message);
-    const stableKey = stableMessageKey(message);
-    return (
-      (key ? this.messageOwners.get(key) : undefined) ??
-      (stableKey ? this.stableMessageOwners.get(stableKey) : undefined) ??
-      this.currentMessage
-    );
-  }
-
-  private claimEntry(role: string, message: unknown): string | undefined {
-    const messageKey = stableMessageKey(message);
-    const entry = this.unclaimedEntries.find((candidate) => {
-      if (candidate.claimed || entryRole(candidate.entry) !== role) {
-        return false;
-      }
-      return messageKey === null || stableMessageKey(candidate.entry.message) === messageKey;
-    });
-    if (!entry) {
-      return undefined;
-    }
-    entry.claimed = true;
-    return entry.id;
-  }
-
-  private enqueue(
-    owner: TurnOwner | MessageOwner,
-    type: WorkflowSessionEventType,
-    payload: Record<string, unknown>,
+  private enqueueShaped(
+    event: ShapedSessionEvent<WorkflowSessionOwner>,
     at: string = new Date().toISOString(),
-    extra: { toolCallId?: string } = {},
     deferFlush = false,
   ): QueuedEvent | null {
     if (!this.bound || !this.acceptingEvents || this.captureFailure) {
       return null;
     }
-    const messageId = "messageId" in owner ? owner.messageId : undefined;
     const record: WorkflowSessionEventRecord = {
       seq: this.nextEventSeq,
       at,
-      owner: owner.owner,
-      turnId: owner.turnId,
-      ...(messageId === undefined ? {} : { messageId }),
-      ...(extra.toolCallId === undefined ? {} : { toolCallId: extra.toolCallId }),
-      type,
-      payload,
+      owner: event.scope,
+      turnId: event.turnId,
+      ...(event.messageId === undefined ? {} : { messageId: event.messageId }),
+      ...(event.toolCallId === undefined ? {} : { toolCallId: event.toolCallId }),
+      type: event.type,
+      payload: event.payload,
     };
     const bytes = Buffer.byteLength(JSON.stringify(record), "utf8") + 1;
     const externalizable =
-      type === "tool_execution_started" ||
-      type === "tool_execution_finished" ||
-      (type === "assistant_event" && payload.type === "toolcall_end");
+      event.type === "tool_execution_started" ||
+      event.type === "tool_execution_finished" ||
+      (event.type === "assistant_event" && event.payload.type === "toolcall_end");
     if (bytes > SESSION_EVENT_MAX_BYTES && !externalizable) {
       this.failCapture(
         "event_too_large",
@@ -734,7 +604,7 @@ export class SessionRecorder {
   }
 
   private scheduleFlush(): void {
-    if (this.pendingMessageEnds.length > 0 || this.flushTimer || this.flushPromise) {
+    if (this.shaper.pendingMessageEnds().length > 0 || this.flushTimer || this.flushPromise) {
       return;
     }
     this.flushTimer = setTimeout(() => {
@@ -745,7 +615,11 @@ export class SessionRecorder {
   }
 
   private startFlush(): void {
-    if (this.pendingMessageEnds.length > 0 || this.flushPromise || this.eventQueue.length === 0) {
+    if (
+      this.shaper.pendingMessageEnds().length > 0 ||
+      this.flushPromise ||
+      this.eventQueue.length === 0
+    ) {
       return;
     }
     this.clearFlushTimer();

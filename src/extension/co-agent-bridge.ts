@@ -55,6 +55,7 @@ import {
   type CoAgentReport,
   type CoAgentReportMessageType,
 } from "../workflows/types.js";
+import { createCoAgentCapture } from "./co-agent-capture.js";
 
 /** Model-facing tool name. Also listed in `CO_AGENT_COMMS_TOOLS`. */
 export const WORKFLOW_STATUS_TOOL_NAME = CO_AGENT_COMMS_TOOLS[0];
@@ -328,6 +329,7 @@ export async function reportCoAgentSessionIdentity(
  * function once per session.
  */
 export default function coAgentWorkflowBridge(pi: ExtensionAPI): void {
+  const capture = createCoAgentCapture(pi);
   const text = workflowStatusToolText();
   // Identity first: this runs on every session start, including a resumed
   // child session, so the runner learns the exact file the worker writes.
@@ -382,6 +384,9 @@ export default function coAgentWorkflowBridge(pi: ExtensionAPI): void {
           "workflow_status found a spawn record with no parent, so the report has nowhere to go.",
         );
       }
+      // Flush settled child capture before the terminal report gets to the
+      // runner, so the runner sees the finished turn before it closes the worker.
+      capture.flush();
       const sent = await sendReport({
         prompt: canonicalJson(validation.report),
         type: validation.messageType,

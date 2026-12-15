@@ -9,6 +9,7 @@ import {
 import { StateDatabase, workflowStatePath } from "../src/state/database.js";
 import { StateMutationStore, StaleResourceError } from "../src/state/mutation.js";
 import {
+  SESSION_EVENT_TYPES,
   SESSION_OWNER_KINDS,
   SESSION_SEGMENT_KINDS,
   STATE_APPLICATION_ID,
@@ -224,27 +225,34 @@ describe("StateDatabase", () => {
       `INSERT INTO session_events(
          segment_id, run_id, event_seq, run_seq, event_type,
          owner_kind, owner_node_id, owner_attempt_id, payload_hash, recorded_at
-       ) VALUES ('segment-origin', 'run-origin', ?, ?, 'turn_started', ?, ?, ?, ?, 0)`,
+       ) VALUES ('segment-origin', 'run-origin', ?, ?, ?, ?, ?, ?, ?, 0)`,
     );
     for (const [index, ownerKind] of SESSION_OWNER_KINDS.entries()) {
       const step = ownerKind === "step";
       insertEvent.run(
         index + 1,
         index + 1,
+        "turn_started",
         ownerKind,
         step ? "node" : null,
         step ? "attempt" : null,
         Buffer.alloc(32),
       );
     }
-    expect(() => insertEvent.run(10, 10, "bogus", null, null, Buffer.alloc(32))).toThrow(
-      /CHECK constraint failed/,
-    );
-    expect(() => insertEvent.run(11, 11, "step", null, null, Buffer.alloc(32))).toThrow(
-      /CHECK constraint failed/,
-    );
     expect(() =>
-      insertEvent.run(12, 12, "postWorkflow", "node", "attempt", Buffer.alloc(32)),
+      insertEvent.run(10, 10, "turn_started", "bogus", null, null, Buffer.alloc(32)),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      insertEvent.run(11, 11, "turn_started", "step", null, null, Buffer.alloc(32)),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      insertEvent.run(12, 12, "turn_started", "postWorkflow", "node", "attempt", Buffer.alloc(32)),
+    ).toThrow(/CHECK constraint failed/);
+    for (const [index, eventType] of SESSION_EVENT_TYPES.entries()) {
+      insertEvent.run(20 + index, 20 + index, eventType, "operator", null, null, Buffer.alloc(32));
+    }
+    expect(() =>
+      insertEvent.run(50, 50, "bogus", "operator", null, null, Buffer.alloc(32)),
     ).toThrow(/CHECK constraint failed/);
   });
 

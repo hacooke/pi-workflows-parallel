@@ -36,6 +36,24 @@ export const CO_AGENT_ATTEMPT_REPORT_STATES = [
 
 export type CoAgentAttemptReportState = (typeof CO_AGENT_ATTEMPT_REPORT_STATES)[number];
 
+/** Capture failure codes stored on a child session segment. */
+export const CO_AGENT_CAPTURE_FAILURE_CODES = [
+  "spool_missing",
+  "spool_unreadable",
+  "spool_corrupt",
+  "sequence_gap",
+  "data_too_large",
+  "event_too_large",
+  "import_failed",
+] as const;
+
+export type CoAgentCaptureFailureCode = (typeof CO_AGENT_CAPTURE_FAILURE_CODES)[number];
+
+/** Guard for a persisted child session capture failure code. */
+export function isCoAgentCaptureFailureCode(value: unknown): value is CoAgentCaptureFailureCode {
+  return (CO_AGENT_CAPTURE_FAILURE_CODES as readonly unknown[]).includes(value);
+}
+
 /** Neutral label used when a co-agent node has neither a role nor a node id. */
 export const CO_AGENT_DEFAULT_LABEL = "co-agent";
 
