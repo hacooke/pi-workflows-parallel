@@ -1288,6 +1288,8 @@ export type SessionSegmentSummary = {
   sessionKey: string | null;
   /** Recorded Pi session file for the segment's child session, when known. */
   sessionFile: string | null;
+  /** Metadata-only availability of the recorded Pi session file on this read. */
+  sessionFileAvailable: boolean;
   /** Exact `pi --session <file>` resume command, when the file is known. */
   sessionResumeCommand: string | null;
   session: WorkflowSessionCapture;

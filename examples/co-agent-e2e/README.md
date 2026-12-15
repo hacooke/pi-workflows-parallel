@@ -23,6 +23,7 @@ without a model or a terminal.
 | `retained-worker`    | `retained-worker.workflow.ts`    | `workerRetention: "always"` keeps the worker for the run; the terminal run closes it, its row, and the inbox |
 | `nested-coordinator` | `nested-coordinator.workflow.ts` | one workflow co-agent spawns two trivial workers itself through the real `pi-co-agent` API                   |
 | `concurrent-runs`    | `concurrent-runs.workflow.ts`    | two concurrent runs stay on their own participant inbox                                                      |
+| `child-sessions`     | `child-sessions.workflow.ts`     | two child sessions: captured in piw, resumable outside the workflow, and isolated                            |
 
 `parallel-fanout` is listed by the runner as **blocked by HCO-85**: graph
 execution is sequential today, so a parallel co-agent fan-out inside one run is
@@ -32,6 +33,8 @@ by HCO-85` instead of silently doing nothing.
 ## Prerequisites
 
 - `npm run build` — the live harness imports `dist`, like the installed package.
+- `cargo build --manifest-path tui/Cargo.toml --release` — needed by `child-sessions` for
+  `--piw "$PWD/tui/target/release/piw"` (the default is `PIW_BINARY` or that path).
 - A live terminal backend for `pi-co-agent`. This suite is validated against
   herdr (`hc server status` must report a running core).
 - An authenticated worker model. Pass one exact `provider/model` id with
@@ -54,6 +57,10 @@ node scripts/live-e2e-co-agent.mjs --model google/gemini-3.6-flash --scenario re
 # Several scenarios, in the order given.
 node scripts/live-e2e-co-agent.mjs --model google/gemini-3.6-flash \
   --scenario plan-devs-review,report-contract,missing-report
+
+# Child sessions: capture in piw, resume outside the workflow, isolation.
+node scripts/live-e2e-co-agent.mjs --model google/gemini-3.6-flash --shared-pi \
+  --scenario child-sessions --piw "$PWD/tui/target/release/piw"
 
 # Every runnable scenario (skips entries blocked by an issue).
 node scripts/live-e2e-co-agent.mjs --model google/gemini-3.6-flash --scenario all

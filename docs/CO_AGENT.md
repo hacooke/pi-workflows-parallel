@@ -883,12 +883,12 @@ per-attempt identity above unchanged.
   Prior entries, owners, and links are never overwritten. A later failed import
   may move a shared segment `complete` to `failed`; `failed` stays sticky, and
   capture failure remains segment state only.
-- `pi-workflows co-agent list` shows the session key, session file, and the
-  exact resume command `pi --session <file>`; the run's `sessionSegments`
+- `pi-workflows co-agent list` shows the session key, session file, derived
+  file availability (`status=available` or `status=unavailable`), and the exact
+  shell-safe resume command `pi --session <file>`; the run's `sessionSegments`
   summaries carry the same fields. The child conversation projection contract
-  in `piw` lives in
-  [TUI_VIEWER.md](TUI_VIEWER.md#child-conversations); resuming a reviewed child
-  session remains later work.
+  in `piw` lives in [TUI_VIEWER.md](TUI_VIEWER.md#child-conversations), and
+  resuming is the operator running `pi --session <file>` outside the workflow.
 
 ### Child conversation capture (HCO-100)
 
@@ -923,8 +923,57 @@ full spool/import contract lives in
 [SESSION_EVENT_JOURNAL.md](SESSION_EVENT_JOURNAL.md#child-conversation-capture).
 
 The child conversation projection contract in `piw` lives in
-[TUI_VIEWER.md](TUI_VIEWER.md#child-conversations); resuming a reviewed child
-session remains later work.
+[TUI_VIEWER.md](TUI_VIEWER.md#child-conversations).
+
+### Child session review, resume, and retention (HCO-102)
+
+Pi owns every child session file. Pi-workflows never creates, opens for write,
+truncates, rewrites, chmods, or deletes a Pi session file. Workflow code only
+creates the workflow-owned session directory tree, records the child-reported
+identity and path, derives the exact `pi --session <path>` resume command
+(shell-quoted when the path contains spaces or quotes), captures events through
+the child spool, imports and reads the workflow database, and reports metadata
+availability. Resuming a reviewed child session is an operator action:
+`pi --session <path>`.
+
+Availability is a derived field, never persisted. Every operator list read and
+every viewer run read probes only metadata (`lstat`): a missing, deleted,
+empty, unreadable, symlinked, non-regular, or lexically uncontained file reports
+`sessionFileAvailable: false` (operator text `status=unavailable`) while keeping
+the recorded session id, directory, path, and resume command. A missing or
+deleted file never breaks the operator list or the run, and captured child
+conversations still replay from the workflow database through `readRun`,
+`view.page`, and `piw` as far as the database holds them. Persistent-session
+launch remains stricter: it still refuses to resume a recorded missing or
+corrupt file before spawning, while operator and viewer read paths stay
+unaffected.
+
+Workflow-owned session directories are created or repaired to mode `0700` and
+capture spool files, including failure markers, are created or repaired to mode
+`0600`. Symlinked workflow directories and spool files are refused. Capture
+spool reads are bounded to 16 MiB on operator/import paths and never read more
+than the bound; an oversized spool imports its bounded valid prefix and fails
+capture with `event_too_large`. The child capture loader refuses an oversized
+existing spool without truncating or mutating it. Capture failure messages are
+bounded to 4 KiB, control characters are stripped from operator diagnostics,
+raw unknown field names and event type strings are not echoed, and a failure
+marker's child-supplied text is ignored in favor of its code and timestamp.
+Operator and viewer paths never read Pi session content.
+
+Retention and cleanup purge only workflow-owned state. `workerRetention` close,
+worker cleanup, inbox purge, run cancellation, terminal cleanup, operator close,
+and state pruning all purge participant inboxes, worker rows, and capture
+spools as designed, but never delete or modify the child Pi session file.
+Import always precedes spool purge: a per-attempt capture spool is purged only
+after its import completed and its attempt row is closed; a shared persistent
+session spool is purged only after the run is terminal and every row is closed.
+Terminal cleanup re-imports every recorded attempt that still has a regular
+spool, then purges each distinct spool through the containment-checked helper
+that removes only `<sessionDir>/capture/<sessionId>.jsonl` and removes the
+`capture/` directory only when empty. State prune preview never purges spools;
+apply queries spool identities for the deleted runs before deleting rows and
+purges those capture spools best-effort after the delete transaction, reporting
+bounded `coAgentSpoolErrors` without failing the prune or touching Pi files.
 
 ## Recovery, adoption, and ambiguity
 
@@ -1077,7 +1126,13 @@ row of the run:
   close that did not happen.
 
 The run inbox is purged only when a re-read of the durable rows leaves nothing
-open. The cleanup result is part of the terminal run event as
+open. Before that inbox purge, terminal cleanup best-effort re-imports each
+recorded attempt capture whose workflow-owned spool still exists, then purges
+each distinct capture spool; a spool whose re-import fails is kept and the
+bounded failure is reported in the cleanup error. Pi session files are never
+read or deleted by cleanup. Operator close performs the same spool re-import and
+purge when the run is terminal and no open row remains. The cleanup result is
+part of the terminal run event as
 `pi-workflows.co-agent-run-cleanup.v1`: `purged`, the `closed` attempts it
 settled, the `retained` attempts that still block it, and an `error` naming every
 reason, as `node:attempt:terminal:backend`. Running it again is safe: a second
@@ -1336,16 +1391,17 @@ four sequential co-agent nodes against one project directory; see
 ## Interactive E2E scenarios
 
 The manual live suite for this contract lives in
-[`examples/co-agent-e2e/`](../examples/co-agent-e2e/README.md). Eight
+[`examples/co-agent-e2e/`](../examples/co-agent-e2e/README.md). Nine
 non-discoverable scenario workflows cover the sequential shapes that can run
 today: plan → three sequential developers → reviewer, a valid and an invalid
 report contract, an idle worker with two reminders then failure, cancel and
 timeout mid-run, runner restart with adoption, a `workerRetention: "always"`
 worker closed by the terminal run and then read through
 `pi-workflows co-agent list/close`, a nested coordinator that spawns its own two
-workers, and two concurrent runs with separate participant inboxes. Parallel
-co-agent fan-out inside one run is listed but blocked by HCO-85: graph execution
-is still sequential.
+workers, two concurrent runs with separate participant inboxes, and two child
+sessions whose conversations are captured, rendered in `piw`, resumed outside
+the workflow, and kept isolated. Parallel co-agent fan-out inside one run is
+listed but blocked by HCO-85: graph execution is still sequential.
 
 ```bash
 npm run build

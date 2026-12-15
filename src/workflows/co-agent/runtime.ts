@@ -1,7 +1,13 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SpawnCoAgentParams } from "@hacooke/pi-co-agent";
+import {
+  boundedCoAgentText,
+  coAgentSessionSpoolFile,
+  ensureCoAgentPrivateDir,
+  purgeCoAgentCaptureSpool,
+} from "../../state/co-agent-files.js";
 import { coAgentDisplayLabel, coAgentInboxKeyFromTerminal } from "../../state/co-agent.js";
 import { canonicalJson, type JsonValue } from "../../state/json.js";
 import { CancelledError, errorMessage, isClaimLostError, TimeoutError } from "../errors.js";
@@ -528,7 +534,15 @@ export async function runCoAgentNode(
     throw error;
   } finally {
     if (captureAttemptId !== undefined) {
-      await importCoAgentSessionBestEffort(store, runId, captureAttemptId, node.sessionKey);
+      const imported = await importCoAgentSessionBestEffort(
+        store,
+        runId,
+        captureAttemptId,
+        node.sessionKey,
+      );
+      if (imported && node.sessionKey === undefined) {
+        await purgeClosedAttemptSpool(store, runId, captureAttemptId);
+      }
     }
   }
 }
@@ -536,19 +550,50 @@ export async function runCoAgentNode(
 /**
  * Best-effort child capture import after the attempt settles. A capture failure
  * is segment state, never a node or run failure; only a lost claim propagates
- * as the existing fencing signal.
+ * as the existing fencing signal. Returns true when the import call completed
+ * (whether the capture itself succeeded or recorded a segment failure), and
+ * false when the import call threw.
  */
 async function importCoAgentSessionBestEffort(
   store: CoAgentRuntimeStore,
   runId: string,
   attemptId: string,
   sessionKey?: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     await store.importCoAgentSession(runId, {
       attemptId,
       segmentKey: sessionKey === undefined ? `child:${attemptId}` : `child-session:${sessionKey}`,
     });
+    return true;
+  } catch (error) {
+    if (isClaimLostError(error)) throw error;
+    return false;
+  }
+}
+
+/**
+ * Purge one non-persistent attempt's capture spool only after its import
+ * completed and its durable row is closed. Pi session files are never touched.
+ */
+async function purgeClosedAttemptSpool(
+  store: CoAgentRuntimeStore,
+  runId: string,
+  attemptId: string,
+): Promise<void> {
+  try {
+    const row = (await store.listCoAgentAttempts(runId)).find(
+      (candidate) => candidate.attemptId === attemptId,
+    );
+    if (
+      row === undefined ||
+      row.launchStatus !== "closed" ||
+      row.sessionId === undefined ||
+      row.sessionDir === undefined
+    ) {
+      return;
+    }
+    purgeCoAgentCaptureSpool({ sessionId: row.sessionId, sessionDir: row.sessionDir });
   } catch (error) {
     if (isClaimLostError(error)) throw error;
   }
@@ -758,6 +803,10 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   const sessionFile = resolvedSession.sessionFile;
   const sessionKey = node.sessionKey;
 
+  // Workflow-owned child session directories are private (0700); Pi owns the
+  // session file inside them. Create them before any launch row or spawn.
+  ensureCoAgentPrivateDir(sessionRoot, "session root");
+  ensureCoAgentPrivateDir(session.sessionDir, "session directory");
   // Before the row and the spawn: an identity message that beats the
   // registration can only be recognised once the run's directory is known.
   init.orchestrator.setSessionDir(session.sessionDir);
@@ -1777,6 +1826,12 @@ export type CoAgentRunStore = {
     runId: string,
     request: CoAgentCloseRequest,
   ): CoAgentAttemptRecord | Promise<CoAgentAttemptRecord>;
+  /** Every attempt of the run, open and closed, for capture re-import at cleanup. */
+  listCoAgentAttempts(runId: string): CoAgentAttemptRecord[] | Promise<CoAgentAttemptRecord[]>;
+  importCoAgentSession(
+    runId: string,
+    request: CoAgentSessionImportRequest,
+  ): CoAgentSessionImportResult | Promise<CoAgentSessionImportResult>;
 };
 
 /**
@@ -1832,7 +1887,7 @@ export async function finalizeCoAgentRun(options: {
   };
   const errors: string[] = [];
   const finish = (): CoAgentRunCleanupResult =>
-    errors.length === 0 ? result : { ...result, error: errors.join("; ") };
+    errors.length === 0 ? result : { ...result, error: boundedCoAgentText(errors.join("; ")) };
 
   let open: CoAgentAttemptRecord[];
   try {
@@ -1898,6 +1953,11 @@ export async function finalizeCoAgentRun(options: {
     return finish();
   }
 
+  // Every worker and row is closed: re-import each recorded attempt's capture
+  // best-effort, then purge only workflow-owned capture spools. Pi session files
+  // are never touched.
+  await importAndPurgeCaptureSpools(options.store, options.runId, errors);
+
   try {
     const purged = await client.purgeInbox(coAgentOrchestratorKey(options.runId));
     if (purged.ok) result.purged = true;
@@ -1906,6 +1966,81 @@ export async function finalizeCoAgentRun(options: {
     errors.push(`co-agent inbox purge failed: ${errorMessage(error)}`);
   }
   return finish();
+}
+
+/** Re-import all recorded captures, then purge spools whose imports completed. */
+async function importAndPurgeCaptureSpools(
+  store: CoAgentRunStore,
+  runId: string,
+  errors: string[],
+): Promise<void> {
+  let attempts: CoAgentAttemptRecord[];
+  try {
+    attempts = await store.listCoAgentAttempts(runId);
+  } catch (error) {
+    errors.push(`co-agent capture attempt lookup failed: ${errorMessage(error)}`);
+    return;
+  }
+  const spools = new Map<string, { sessionDir: string; sessionId: string }>();
+  const blocked = new Set<string>();
+  for (const attempt of attempts) {
+    if (attempt.sessionId === undefined || attempt.sessionDir === undefined) continue;
+    let spoolPath: string;
+    try {
+      spoolPath = coAgentSessionSpoolFile({
+        sessionId: attempt.sessionId,
+        sessionDir: attempt.sessionDir,
+      });
+    } catch (error) {
+      errors.push(
+        `co-agent capture spool identity for attempt ${attempt.attemptId} failed: ${errorMessage(error)}`,
+      );
+      continue;
+    }
+    let stats: ReturnType<typeof lstatSync> | undefined;
+    try {
+      stats = lstatSync(spoolPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        blocked.add(spoolPath);
+        errors.push(
+          `co-agent capture spool probe for attempt ${attempt.attemptId} failed: ${errorMessage(error)}`,
+        );
+      }
+      continue;
+    }
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      blocked.add(spoolPath);
+      errors.push(`co-agent capture spool for attempt ${attempt.attemptId} is not a regular file`);
+      continue;
+    }
+    spools.set(spoolPath, {
+      sessionDir: attempt.sessionDir,
+      sessionId: attempt.sessionId,
+    });
+    try {
+      await store.importCoAgentSession(runId, {
+        attemptId: attempt.attemptId,
+        segmentKey:
+          attempt.sessionKey === undefined
+            ? `child:${attempt.attemptId}`
+            : `child-session:${attempt.sessionKey}`,
+      });
+    } catch (error) {
+      blocked.add(spoolPath);
+      errors.push(
+        `co-agent capture re-import for attempt ${attempt.attemptId} failed: ${errorMessage(error)}`,
+      );
+    }
+  }
+  for (const [spoolPath, identity] of spools) {
+    if (blocked.has(spoolPath)) continue;
+    try {
+      purgeCoAgentCaptureSpool(identity);
+    } catch (error) {
+      errors.push(`co-agent capture spool purge failed: ${errorMessage(error)}`);
+    }
+  }
 }
 
 /** One attempt's stable identity in the cleanup payload and the operator CLI. */

@@ -50,6 +50,7 @@ const MIN_GRAPH_HEIGHT: u16 = 5;
 const MIN_INSPECTOR_HEIGHT: u16 = 5;
 const ONCE_WIDTH: u16 = 120;
 const ONCE_HEIGHT: u16 = 40;
+const ONCE_CHILD_HEIGHT: u16 = 120;
 const ONCE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct RunSummary {
@@ -537,18 +538,12 @@ pub fn run_single(socket_path: &Path, run_id: &str, cli_theme: Option<&str>) -> 
     )
 }
 
-/// Render one complete run view without taking over the terminal.
-pub fn render_single_once(
-    socket_path: &Path,
-    run_id: &str,
-    cli_theme: Option<&str>,
-) -> Result<String> {
-    let mut remote = RemoteRuns::connect_local(socket_path)?;
-    remote.watch(run_id);
+/// Wait until the decoded run view is available, bounded by `ONCE_TIMEOUT`.
+fn wait_for_once_view(remote: &mut RemoteRuns, run_id: &str) -> Result<()> {
     let deadline = Instant::now() + ONCE_TIMEOUT;
     loop {
         if remote.view(run_id).is_some() {
-            break;
+            return Ok(());
         }
         if let Some(error) = remote.view_error(run_id) {
             anyhow::bail!(error);
@@ -561,6 +556,17 @@ pub fn render_single_once(
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Render one complete run view without taking over the terminal.
+pub fn render_single_once(
+    socket_path: &Path,
+    run_id: &str,
+    cli_theme: Option<&str>,
+) -> Result<String> {
+    let mut remote = RemoteRuns::connect_local(socket_path)?;
+    remote.watch(run_id);
+    wait_for_once_view(&mut remote, run_id)?;
 
     let resolved_theme = theme::resolve(cli_theme);
     let app = create_app(
@@ -570,6 +576,91 @@ pub fn render_single_once(
         resolved_theme,
     );
     render_app_once(app, ONCE_WIDTH, ONCE_HEIGHT)
+}
+
+/// Render one child conversation inspector without taking over the terminal.
+pub fn render_child_conversation_once(
+    socket_path: &Path,
+    run_id: &str,
+    segment_key: &str,
+    attempt_id: Option<&str>,
+    cli_theme: Option<&str>,
+) -> Result<String> {
+    let mut remote = RemoteRuns::connect_local(socket_path)?;
+    remote.watch(run_id);
+    wait_for_once_view(&mut remote, run_id)?;
+    let selector = ChildConversationSelector {
+        segment_key: segment_key.to_owned(),
+        attempt_id: attempt_id.map(str::to_owned),
+    };
+    let available = remote
+        .view(run_id)
+        .is_some_and(|view| view.child_pages.get(&selector).is_some());
+    if !available {
+        remote.request_child_page(run_id, &selector, PageKind::SessionEntries, 0);
+        remote.request_child_page(run_id, &selector, PageKind::SessionEvents, 0);
+    }
+    wait_for_child_page(&mut remote, run_id, &selector)?;
+    let resolved_theme = theme::resolve(cli_theme);
+    let mut app = create_app(
+        Provider::Remote(remote),
+        false,
+        Some(run_id.to_owned()),
+        resolved_theme,
+    );
+    let row = app
+        .provider
+        .data(run_id)
+        .map(|data| {
+            conversation_rows(&data)
+                .iter()
+                .position(|row| row.selector.as_ref() == Some(&selector))
+        })
+        .unwrap_or(None)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "child conversation segment {segment_key} was not found in workflow run {run_id}"
+            )
+        })?;
+    app.tab = InspectorTab::Conversation;
+    app.focus = Focus::Inspector;
+    app.conversation_row = row;
+    app.conversation_selector = Some(selector);
+    app.conversation_follow = false;
+    app.inspector_scroll = 0;
+    // A child conversation once-render exists to show the inspector, so give it
+    // the available height instead of the interactive graph/inspector split.
+    app.inspector_height = Some(u16::MAX);
+    render_app_once_with_size(app, ONCE_WIDTH, ONCE_CHILD_HEIGHT)
+}
+
+fn wait_for_child_page(
+    remote: &mut RemoteRuns,
+    run_id: &str,
+    selector: &ChildConversationSelector,
+) -> Result<()> {
+    let deadline = Instant::now() + ONCE_TIMEOUT;
+    loop {
+        let ready = remote.view(run_id).is_some_and(|view| {
+            view.child_pages.get(selector).is_some_and(|pages| {
+                pages.unavailable.is_some()
+                    || (pages.entries.is_some() && pages.events.is_some())
+            })
+        });
+        if ready {
+            return Ok(());
+        }
+        if let Some(error) = remote.view_error(run_id) {
+            anyhow::bail!(error);
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "timed out waiting for child conversation {} in workflow run {run_id}",
+                selector.segment_key
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub fn run_remote(url: &str, cli_theme: Option<&str>) -> Result<()> {
@@ -708,7 +799,11 @@ fn create_app(
     }
 }
 
-fn render_app_once(mut app: App, width: u16, height: u16) -> Result<String> {
+fn render_app_once(app: App, width: u16, height: u16) -> Result<String> {
+    render_app_once_with_size(app, width, height)
+}
+
+fn render_app_once_with_size(mut app: App, width: u16, height: u16) -> Result<String> {
     app.provider.tick();
     let summaries = app.provider.summaries();
     if let Some(run_id) = app.selected_run.clone() {
@@ -3168,6 +3263,13 @@ fn push_child_identity_lines(
     );
     push_detail_line(
         lines,
+        "file status",
+        segment.session_file_status_label(),
+        width,
+        palette,
+    );
+    push_detail_line(
+        lines,
         "session key",
         segment.session_key.as_deref().unwrap_or("unavailable"),
         width,
@@ -4462,6 +4564,7 @@ mod tests {
             session_id: session_id.into(),
             session_key: key.strip_prefix("child-session:").map(str::to_string),
             session_file: Some(format!("/tmp/{session_id}.jsonl")),
+            session_file_available: true,
             session_resume_command: Some(format!("pi --session /tmp/{session_id}.jsonl")),
             capture_status: "complete".into(),
             capture_failure_code: None,
@@ -4685,6 +4788,8 @@ mod tests {
         assert!(text_a.contains("child-session:build"));
         assert!(text_a.contains("session-build"));
         assert!(text_a.contains("/tmp/session-build.jsonl"));
+        assert!(text_a.contains("file status"));
+        assert!(text_a.contains("available"));
         assert!(text_a.contains("capture"));
         assert!(text_a.contains("complete"));
         assert!(text_a.contains("a-prompt"));
@@ -4721,6 +4826,7 @@ mod tests {
             vec![attempt_link("attempt-a", "a-prompt", "a-response")],
         );
         segment.capture_status = "failed".into();
+        segment.session_file_available = false;
         segment.capture_failure_code = Some("spool_corrupt".into());
         segment.capture_failure_message = Some("spool file is corrupt".into());
         segment.integrity_status = "invalid".into();
@@ -4737,6 +4843,8 @@ mod tests {
         let loading_text = line_text(&loading);
         assert!(loading_text.contains("spool_corrupt"));
         assert!(loading_text.contains("spool file is corrupt"));
+        assert!(loading_text.contains("file status"));
+        assert!(loading_text.contains("unavailable"));
         assert!(loading_text.contains("Loading child conversation"));
 
         pages.insert(

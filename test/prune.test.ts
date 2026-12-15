@@ -13,6 +13,7 @@ import {
   type StatePruneReport,
   validateStatePruneOptions,
 } from "../src/state/prune.js";
+import { coAgentSessionId, coAgentSessionSpoolFile } from "../src/workflows/co-agent/session.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
 import { WorkflowRunStore } from "../src/workflows/store.js";
 import { ScriptedExecutor, makeStateDatabasePath, makeTempDir } from "./helpers.js";
@@ -760,5 +761,71 @@ describe("state prune artifact retention", () => {
     } finally {
       state.close();
     }
+  });
+
+  it("previews safely and purges only capture spools on apply, preserving Pi session files", async () => {
+    const databasePath = await makeStateDatabasePath("state-prune-child-spool");
+    const result = await new WorkflowEngine({
+      databasePath,
+      executor: new ScriptedExecutor().respond("reply", { output: { reply: "done" } }),
+    }).run(workflow, {});
+    const sessionDir = path.join(path.dirname(databasePath), "child session's dir");
+    const sessionId = coAgentSessionId({
+      runId: result.runId,
+      nodeId: "work",
+      attemptId: "attempt-prune",
+    });
+    const sessionFile = path.join(sessionDir, `${sessionId}.jsonl`);
+    const spoolFile = coAgentSessionSpoolFile({ sessionId, sessionDir });
+    fs.mkdirSync(path.dirname(spoolFile), { recursive: true });
+    fs.writeFileSync(sessionFile, '{"type":"session","id":"s1"}\n', "utf8");
+    fs.writeFileSync(spoolFile, "{}\n", "utf8");
+    const setup = new WorkflowRunStore(databasePath);
+    const now = Date.now();
+    setup.state.connection
+      .prepare(
+        `INSERT INTO node_attempts(
+           attempt_id, run_id, node_id, attempt_number, node_type, status,
+           started_at, created_at, updated_at, finished_at
+         ) VALUES (?, ?, ?, 1, 'co-agent', 'completed', ?, ?, ?, ?)`,
+      )
+      .run("attempt-prune", result.runId, "work", now, now, now, now);
+    setup.state.connection
+      .prepare(
+        `INSERT INTO co_agent_attempts(
+           attempt_id, run_id, node_id, terminal_name, orchestrator_key,
+           session_id, session_dir, session_file, launch_status, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?)`,
+      )
+      .run(
+        "attempt-prune",
+        result.runId,
+        "work",
+        "co-agent-attempt-prune",
+        `pi-workflows-run-${result.runId}`,
+        sessionId,
+        sessionDir,
+        sessionFile,
+        now,
+      );
+    setup.close();
+
+    const cutoff = new Date(Date.now() + 60_000).toISOString();
+    const preview = await pruneState(databasePath, { before: cutoff, apply: false });
+    expect(preview.applied).toBe(false);
+    expect(fs.existsSync(spoolFile)).toBe(true);
+    expect(fs.existsSync(sessionFile)).toBe(true);
+
+    const backupPath = path.join(path.dirname(databasePath), "before-prune-child.sqlite");
+    const applied = await pruneState(databasePath, {
+      before: cutoff,
+      apply: true,
+      backupPath,
+    });
+    expect(applied.applied).toBe(true);
+    expect(applied.coAgentSpoolErrors).toBeUndefined();
+    expect(fs.existsSync(spoolFile)).toBe(false);
+    expect(fs.existsSync(path.dirname(spoolFile))).toBe(false);
+    expect(fs.existsSync(sessionFile)).toBe(true);
   });
 });

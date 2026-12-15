@@ -1,4 +1,12 @@
-import { readFileSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+} from "node:fs";
+import { sanitizeCoAgentText } from "../../state/co-agent-files.js";
 import {
   isCoAgentCaptureFailureCode,
   type CoAgentCaptureFailureCode,
@@ -18,6 +26,8 @@ export const CO_AGENT_CAPTURE_LINE_MAX_BYTES = 1024 * 1024;
 export const CO_AGENT_CAPTURE_DATA_MAX_BYTES = 64 * 1024;
 /** Upper bound on a stored capture failure message. */
 export const CO_AGENT_CAPTURE_FAILURE_MESSAGE_MAX_BYTES = 4096;
+/** Upper bound on bytes read from one capture spool before reporting failure. */
+export const CO_AGENT_CAPTURE_SPOOL_READ_MAX_BYTES = 16 * 1024 * 1024;
 
 const CAPTURE_BATCH_FIELDS = ["schema", "seq", "at", "entries", "events"] as const;
 const CAPTURE_ENTRY_FIELDS = ["seq", "at", "entry"] as const;
@@ -108,9 +118,10 @@ function byteLength(value: unknown): number {
 }
 
 function boundedText(value: string): string {
-  const buffer = Buffer.from(value, "utf8");
+  const sanitized = sanitizeCoAgentText(value);
+  const buffer = Buffer.from(sanitized, "utf8");
   if (buffer.length <= CO_AGENT_CAPTURE_FAILURE_MESSAGE_MAX_BYTES) {
-    return value;
+    return sanitized;
   }
   let end = CO_AGENT_CAPTURE_FAILURE_MESSAGE_MAX_BYTES - 3;
   // Drop any partial UTF-8 sequence cut by the byte budget.
@@ -131,7 +142,7 @@ function unknownField(
   label: string,
 ): string | undefined {
   for (const key of Object.keys(record)) {
-    if (!allowed.includes(key)) return `${label} has unknown field: ${key}`;
+    if (!allowed.includes(key)) return `${label} has an unknown field`;
   }
   return undefined;
 }
@@ -193,7 +204,7 @@ function validateOptionalText(
 
 function validateEventType(value: unknown, payload: unknown): CoAgentCaptureIssue | undefined {
   if (typeof value !== "string" || !isSessionEventType(value)) {
-    return { code: "spool_corrupt", message: `unknown capture event type: ${String(value)}` };
+    return { code: "spool_corrupt", message: "unknown capture event type" };
   }
   if (
     value === "assistant_event" &&
@@ -388,7 +399,8 @@ function parseFailureMarker(
     return undefined;
   return {
     code: value.code,
-    message: boundedText(value.message),
+    // Marker text is child-supplied and may echo content; keep only code and time.
+    message: boundedText(`child capture failed with ${value.code}`),
     ...(validTimestamp(value.at) ? { at: value.at } : {}),
   };
 }
@@ -517,35 +529,124 @@ export function parseCoAgentCaptureSpool(
   return { ok: true, batches, tornTail, validBytes: offset };
 }
 
+/** Bounded spool bytes read result, shared by import and the child capture loader. */
+export type CoAgentCaptureSpoolBytes =
+  | { ok: true; bytes: Buffer; truncated: boolean }
+  | { ok: false; reason: "missing" | "unreadable"; message: string };
+
+/**
+ * Read at most `CO_AGENT_CAPTURE_SPOOL_READ_MAX_BYTES` from one spool file
+ * without following symlinks or reading non-regular files. A larger file keeps
+ * its bounded prefix and reports `truncated` so callers can fail capture
+ * without truncating or mutating the existing spool.
+ */
+export function readCoAgentCaptureSpoolBytes(filePath: string): CoAgentCaptureSpoolBytes {
+  let expectedSize: number;
+  try {
+    const stats = lstatSync(filePath);
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      return {
+        ok: false,
+        reason: "unreadable",
+        message: boundedText(`capture spool is not a regular file: ${filePath}`),
+      };
+    }
+    expectedSize = stats.size;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return {
+        ok: false,
+        reason: "missing",
+        message: boundedText(`capture spool is missing: ${filePath}`),
+      };
+    }
+    return {
+      ok: false,
+      reason: "unreadable",
+      message: boundedText(
+        `capture spool is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    };
+  }
+  let fd: number;
+  try {
+    fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    return {
+      ok: false,
+      reason: "unreadable",
+      message: boundedText(
+        `capture spool is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    };
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) {
+      return {
+        ok: false,
+        reason: "unreadable",
+        message: boundedText(`capture spool is not a regular file: ${filePath}`),
+      };
+    }
+    const size = opened.size;
+    const limit = Math.min(Math.max(size, expectedSize), CO_AGENT_CAPTURE_SPOOL_READ_MAX_BYTES);
+    const buffer = Buffer.alloc(limit);
+    let offset = 0;
+    while (offset < limit) {
+      const read = readSync(fd, buffer, offset, limit - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    return {
+      ok: true,
+      bytes: buffer.subarray(0, offset),
+      truncated: size > CO_AGENT_CAPTURE_SPOOL_READ_MAX_BYTES,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: "unreadable",
+      message: boundedText(
+        `capture spool is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Read and parse a spool file, mapping filesystem failures to capture failures. */
 export function readCoAgentCaptureSpoolFile(
   filePath: string,
   now: string = new Date().toISOString(),
 ): CoAgentCaptureSpoolResult {
-  let contents: Buffer;
-  try {
-    contents = readFileSync(filePath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
-      return failureResult(
-        [],
-        0,
-        false,
-        { code: "spool_missing", message: `capture spool is missing: ${filePath}` },
-        now,
-      );
-    }
-    const detail = error instanceof Error ? error.message : String(error);
+  const read = readCoAgentCaptureSpoolBytes(filePath);
+  if (!read.ok) {
     return failureResult(
       [],
       0,
       false,
-      { code: "spool_unreadable", message: `capture spool is unreadable: ${detail}` },
+      {
+        code: read.reason === "missing" ? "spool_missing" : "spool_unreadable",
+        message: read.message,
+      },
       now,
     );
   }
-  return parseCoAgentCaptureSpool(contents, now);
+  const parsed = parseCoAgentCaptureSpool(read.bytes, now);
+  if (!read.truncated) return parsed;
+  return failureResult(
+    parsed.batches,
+    parsed.validBytes,
+    parsed.tornTail,
+    {
+      code: "event_too_large",
+      message: `capture spool exceeded ${CO_AGENT_CAPTURE_SPOOL_READ_MAX_BYTES} bytes`,
+    },
+    now,
+  );
 }
 
 /** Role of one captured Pi entry, from `entry.message.role` or `entry.role`. */

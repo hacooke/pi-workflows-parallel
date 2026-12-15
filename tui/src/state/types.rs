@@ -538,6 +538,7 @@ pub struct SessionSegmentSummary {
     pub session_id: String,
     pub session_key: Option<String>,
     pub session_file: Option<String>,
+    pub session_file_available: bool,
     pub session_resume_command: Option<String>,
     pub capture_status: String,
     pub capture_failure_code: Option<String>,
@@ -562,6 +563,14 @@ impl SessionSegmentSummary {
 
     pub fn session_file_label(&self) -> &str {
         self.session_file.as_deref().unwrap_or("unavailable")
+    }
+
+    pub fn session_file_status_label(&self) -> &'static str {
+        if self.session_file_available {
+            "available"
+        } else {
+            "unavailable"
+        }
     }
 
     pub fn resume_label(&self) -> &str {

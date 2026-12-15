@@ -39,6 +39,7 @@ export const SCENARIO_WORKFLOW_FILES = [
   "retained-worker.workflow.ts",
   "nested-coordinator.workflow.ts",
   "concurrent-runs.workflow.ts",
+  "child-sessions.workflow.ts",
 ];
 
 const PLAN_FILES = ["plan.md", "dev-1.txt", "dev-2.txt", "dev-3.txt"];
@@ -513,6 +514,191 @@ async function runConcurrentRuns(context) {
   }
 }
 
+// ------------------------------------------------------------------ scenario 9
+
+const CHILD_SESSION_TOKENS = {
+  first: "CHILD-SESSION-TOKEN-ALPHA",
+  second: "CHILD-SESSION-TOKEN-BETA",
+};
+
+function childSegmentForAttempt(loaded, attemptId) {
+  return loaded?.sessionSegments.find((segment) => segment.captureKey === `child:${attemptId}`);
+}
+
+function assertChildCapture(loaded, summary, attempt, token, otherToken, name) {
+  const segment = childSegmentForAttempt(loaded, attempt.attemptId);
+  assert.ok(segment, `${name}: no child segment captured for attempt ${attempt.attemptId}`);
+  assert.ok(summary, `${name}: no child segment summary for attempt ${attempt.attemptId}`);
+  assert.equal(summary.kind, "child", `${name}: segment is not a child segment`);
+  assert.equal(summary.sessionId, attempt.sessionId, `${name}: segment session id diverged`);
+  assert.equal(summary.sessionFile, attempt.sessionFile, `${name}: segment session file diverged`);
+  assert.equal(summary.sessionFileAvailable, true, `${name}: session file is not available`);
+  assert.equal(summary.sessionResumeCommand, `pi --session ${attempt.sessionFile}`);
+  assert.equal(summary.session?.status, "complete", `${name}: capture is not complete`);
+  assert.ok(summary.session?.entryCount > 0, `${name}: child capture has no entries`);
+  assert.ok(summary.session?.eventCount > 0, `${name}: child capture has no events`);
+  assert.deepEqual(
+    summary.attempts.map((link) => link.attemptId),
+    [attempt.attemptId],
+    `${name}: child segment links another attempt`,
+  );
+  const entries = segment.entries ?? [];
+  assert.ok(entries.length > 0, `${name}: child entries are missing`);
+  const text = JSON.stringify(entries);
+  assert.ok(text.includes(token), `${name}: captured conversation lacks its token`);
+  assert.equal(text.includes(otherToken), false, `${name}: captured conversation mixes children`);
+  for (const entry of entries) {
+    assert.deepEqual(
+      entry.owner,
+      { kind: "step", nodeId: attempt.nodeId, attemptId: attempt.attemptId },
+      `${name}: entry owner is not this child attempt`,
+    );
+  }
+  for (const event of segment.events ?? []) {
+    assert.deepEqual(
+      event.owner,
+      { kind: "step", nodeId: attempt.nodeId, attemptId: attempt.attemptId },
+      `${name}: event owner is not this child attempt`,
+    );
+  }
+}
+
+async function runChildSessions(context) {
+  assert.equal(
+    typeof context.resumeChildSession,
+    "function",
+    "child-sessions: no child-session resume hook supplied",
+  );
+  assert.equal(
+    typeof context.piwChildSnapshot,
+    "function",
+    "child-sessions: no piw child snapshot hook supplied",
+  );
+  assert.equal(
+    typeof context.operator?.list,
+    "function",
+    "child-sessions: no operator hook supplied",
+  );
+  const runId = context.runId("child-sessions");
+  return withStore(context, "child-sessions", async (store) => {
+    const engine = new context.modules.WorkflowEngine(context.engineOptions(store));
+    const result = await engine.run(await context.workflow("child-sessions"), {}, { runId });
+    assertStatus(result, "completed", "child-sessions");
+    assert.deepEqual(result.state.outputs.first?.data, {
+      token: CHILD_SESSION_TOKENS.first,
+    });
+    assert.deepEqual(result.state.outputs.second?.data, {
+      token: CHILD_SESSION_TOKENS.second,
+    });
+
+    const workers = workersFromTrace(store, runId);
+    assert.equal(workers.length, 2, `child-sessions: expected two workers, saw ${workers.length}`);
+    assert.equal(new Set(workers).size, 2, "child-sessions: duplicate worker ids");
+    assertAttemptsClosed(store, runId, ["first", "second"], "child-sessions");
+    await assertNoLiveWorkers(context.client, "child-sessions", workers);
+
+    const attempts = store.listCoAgentAttempts(runId);
+    assert.equal(
+      attempts.length,
+      2,
+      `child-sessions: expected two attempts, saw ${attempts.length}`,
+    );
+    const first = attempts.find((attempt) => attempt.nodeId === "first");
+    const second = attempts.find((attempt) => attempt.nodeId === "second");
+    assert.ok(first && second, "child-sessions: both child attempts must exist");
+    for (const attempt of [first, second]) {
+      assert.equal(typeof attempt.sessionId, "string", "child-sessions: missing session id");
+      assert.equal(typeof attempt.sessionDir, "string", "child-sessions: missing session dir");
+      assert.equal(typeof attempt.sessionFile, "string", "child-sessions: missing session file");
+      await fs.access(attempt.sessionFile);
+    }
+    assert.notEqual(first.sessionId, second.sessionId, "both children share one session id");
+    assert.notEqual(first.sessionFile, second.sessionFile, "both children share one session file");
+    assert.notEqual(
+      path.join(first.sessionDir, "capture", `${first.sessionId}.jsonl`),
+      path.join(second.sessionDir, "capture", `${second.sessionId}.jsonl`),
+      "both children share one capture spool",
+    );
+
+    const loaded = store.readRun(runId);
+    assertChildCapture(
+      loaded,
+      store.readChildSessionSegmentSummary(runId, `child:${first.attemptId}`),
+      first,
+      CHILD_SESSION_TOKENS.first,
+      CHILD_SESSION_TOKENS.second,
+      "child-sessions(first)",
+    );
+    assertChildCapture(
+      loaded,
+      store.readChildSessionSegmentSummary(runId, `child:${second.attemptId}`),
+      second,
+      CHILD_SESSION_TOKENS.second,
+      CHILD_SESSION_TOKENS.first,
+      "child-sessions(second)",
+    );
+
+    const listed = await context.operator.list(runId, { open: false });
+    const receipt = Array.isArray(listed) ? listed[0] : listed;
+    assert.ok(receipt !== undefined, "child-sessions: co-agent list returned no receipt");
+    assert.equal(
+      receipt.attempts.length,
+      2,
+      `child-sessions: list did not show both attempts: ${JSON.stringify(receipt).slice(0, 400)}`,
+    );
+    for (const attempt of [first, second]) {
+      const row = receipt.attempts.find((candidate) => candidate.attemptId === attempt.attemptId);
+      assert.ok(row, `child-sessions: list omitted attempt ${attempt.attemptId}`);
+      assert.equal(row.sessionId, attempt.sessionId);
+      assert.equal(row.sessionFile, attempt.sessionFile);
+      assert.equal(row.sessionResumeCommand, `pi --session ${attempt.sessionFile}`);
+      assert.equal(row.sessionFileAvailable, true);
+    }
+
+    for (const [attempt, token, otherToken] of [
+      [first, CHILD_SESSION_TOKENS.first, CHILD_SESSION_TOKENS.second],
+      [second, CHILD_SESSION_TOKENS.second, CHILD_SESSION_TOKENS.first],
+    ]) {
+      const resumed = await context.resumeChildSession({
+        runId,
+        nodeId: attempt.nodeId,
+        attemptId: attempt.attemptId,
+        sessionId: attempt.sessionId,
+        sessionDir: attempt.sessionDir,
+        sessionFile: attempt.sessionFile,
+        resumeCommand: `pi --session ${attempt.sessionFile}`,
+      });
+      assert.equal(resumed.sessionId, attempt.sessionId, "resumed child changed session id");
+      assert.equal(resumed.sessionFile, attempt.sessionFile, "resumed child changed session file");
+      await fs.access(attempt.sessionFile);
+      const snapshot = await context.piwChildSnapshot({
+        runId,
+        attemptId: attempt.attemptId,
+        segmentKey: `child:${attempt.attemptId}`,
+      });
+      assert.equal(typeof snapshot, "string", "piw child snapshot is not text");
+      assert.ok(
+        snapshot.includes(attempt.sessionId),
+        `piw child snapshot lacks session id: ${snapshot.slice(0, 600)}`,
+      );
+      assert.ok(
+        snapshot.includes("available"),
+        `piw child snapshot lacks file availability: ${snapshot.slice(0, 600)}`,
+      );
+      assert.ok(
+        snapshot.includes(token),
+        `piw child snapshot lacks captured token: ${snapshot.slice(0, 600)}`,
+      );
+      assert.equal(
+        snapshot.includes(otherToken),
+        false,
+        "piw child snapshot mixes another child conversation",
+      );
+    }
+    return { runId, first: first.sessionId, second: second.sessionId };
+  });
+}
+
 // ------------------------------------------------------------------ registry
 
 /**
@@ -562,6 +748,11 @@ export const SCENARIOS = {
     description: "two concurrent runs: per-run inbox isolation",
     file: "concurrent-runs.workflow.ts",
     run: runConcurrentRuns,
+  },
+  "child-sessions": {
+    description: "two child sessions: captured in piw, resumable, isolated",
+    file: "child-sessions.workflow.ts",
+    run: runChildSessions,
   },
   "parallel-fanout": {
     description: "parallel co-agent fan-out in one run (not implemented yet)",

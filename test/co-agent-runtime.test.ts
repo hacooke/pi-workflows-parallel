@@ -662,7 +662,7 @@ function run(
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
       });
     },
-    { store: state.store, client: state.client, ...options },
+    { store: state.store, client: state.client, sessionEnv: {}, ...options },
   );
 }
 

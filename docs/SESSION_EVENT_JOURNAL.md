@@ -169,6 +169,17 @@ turnId?, messageId?, toolCallId?, type, payload }] }`, with no owner field;
   terminal failure marker line (`pi-workflows.co-agent-capture-failure.v1`)
   records a bounded child-side capture failure when the spool is still writable.
 
+Workflow-owned capture directories are mode `0700`; spool files and failure
+markers are mode `0600`, including reused existing spools opened for append.
+Symlinked capture directories or spool files are refused. Reads of spool content
+are bounded to 16 MiB: import reads at most that prefix and never loads a larger
+file whole; a larger spool imports its bounded valid prefix and reports
+`event_too_large`. On startup the child inspects an existing spool with the same
+bounded reader; an oversized existing spool fails capture without truncating or
+mutating the file. A missing or deleted Pi session file is reported as
+`sessionFileAvailable: false` by metadata-only probes and never affects spool
+import or database replay.
+
 On startup the child inspects an existing spool, drops a torn trailing line
 (one without a trailing newline), truncates the file to the valid prefix, and
 resumes the contiguous batch, entry, and event sequences. Existing entry ids
@@ -179,7 +190,11 @@ Corrupt content, sequence gaps, oversized items, unreadable or missing spools
 stop capture or import with a bounded failure message (at most 4 KiB) and one of
 the shared capture failure codes (`spool_missing`, `spool_unreadable`,
 `spool_corrupt`, `sequence_gap`, `data_too_large`, `event_too_large`,
-`import_failed`). A torn trailing line alone is dropped without failing capture.
+`import_failed`). Failure diagnostics never echo raw unknown field names or
+event type strings; a terminal failure marker keeps its code and timestamp and
+uses a fixed bounded message instead of child-supplied text, so captured
+prompts, tool output, or other session content cannot leak through errors. A
+torn trailing line alone is dropped without failing capture.
 
 The workflow store imports the recorded attempt's spool after the co-agent node
 attempt settles, through `importCoAgentSession(runId, { attemptId, segmentKey })`.
@@ -222,6 +237,23 @@ summaries are written; origin tail, capture, checkpoint, and timeline deltas are
 untouched. Replay reads the child segment from the workflow database (`readRun`
 segment entries and events through `reduceSessionEvents`) without reading a
 terminal or Pi session file live.
+
+## Child session retention and cleanup
+
+Pi owns every child session file at `<sessionDir>/<sessionId>.jsonl`;
+pi-workflows never modifies, truncates, chmods, or deletes it. Workflow cleanup
+owns only the participant inbox, worker rows, and capture spool tree. Import
+always runs before any spool purge. A non-persistent attempt's spool is purged
+only after that attempt's import completed and its row is closed; a shared
+persistent-session spool is purged only after the run is terminal and every row
+is closed. Terminal cleanup, operator close, `workerRetention` close, worker
+cleanup, cancellation, and state pruning all purge only the capture spool
+`<sessionDir>/capture/<sessionId>.jsonl` and remove `capture/` only when empty,
+through a containment- and symlink-checked helper. State prune previews never
+purge spools; apply queries selected runs' spool identities before row deletion
+and purges them best-effort after the delete transaction, reporting bounded
+`coAgentSpoolErrors`. A missing or deleted session file degrades only derived
+availability and never blocks cleanup or database replay.
 
 ## Read and replay rules
 

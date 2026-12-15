@@ -35,6 +35,24 @@ struct Cli {
     )]
     once: bool,
 
+    /// Render one child conversation segment instead of the whole run frame.
+    #[arg(
+        long,
+        value_name = "SEGMENT_KEY",
+        requires = "once",
+        conflicts_with_all = ["connect", "list_themes"]
+    )]
+    conversation: Option<String>,
+
+    /// Select one attempt inside the child conversation segment.
+    #[arg(
+        long,
+        value_name = "ATTEMPT_ID",
+        requires = "conversation",
+        conflicts_with_all = ["connect", "list_themes"]
+    )]
+    attempt: Option<String>,
+
     /// Print built-in viewer theme names and exit.
     #[arg(long)]
     list_themes: bool,
@@ -169,6 +187,10 @@ fn main() -> Result<()> {
         !(cli.once && cli.command.is_some()),
         "--once cannot be used with a subcommand"
     );
+    anyhow::ensure!(
+        !(cli.conversation.is_some() && !cli.once),
+        "--conversation requires --once"
+    );
     if cli.list_themes {
         for name in piw::theme::THEME_NAMES {
             println!("{name}");
@@ -193,10 +215,17 @@ fn main() -> Result<()> {
             drop(runtime);
             match cli.run_id {
                 Some(run_id) if cli.once => {
-                    println!(
-                        "{}",
-                        ui::render_single_once(&socket_path, &run_id, cli_theme.as_deref())?
-                    );
+                    let rendered = match cli.conversation.as_deref() {
+                        Some(segment_key) => ui::render_child_conversation_once(
+                            &socket_path,
+                            &run_id,
+                            segment_key,
+                            cli.attempt.as_deref(),
+                            cli_theme.as_deref(),
+                        )?,
+                        None => ui::render_single_once(&socket_path, &run_id, cli_theme.as_deref())?,
+                    };
+                    println!("{rendered}");
                     Ok(())
                 }
                 Some(run_id) => ui::run_single(&socket_path, &run_id, cli_theme.as_deref()),
@@ -228,6 +257,26 @@ mod tests {
         );
         assert_eq!(pinned_socket(Some(OsStr::new(""))), None);
         assert_eq!(pinned_socket(None), None);
+    }
+
+    #[test]
+    fn once_child_conversation_requires_once_and_an_optional_attempt_requires_a_segment() {
+        let parsed = Cli::try_parse_from([
+            "piw",
+            "run-1",
+            "--once",
+            "--conversation",
+            "child:attempt-a",
+            "--attempt",
+            "attempt-a",
+        ])
+        .expect("valid child conversation flags");
+        assert!(parsed.once);
+        assert_eq!(parsed.conversation.as_deref(), Some("child:attempt-a"));
+        assert_eq!(parsed.attempt.as_deref(), Some("attempt-a"));
+        assert!(Cli::try_parse_from(["piw", "run-1", "--conversation", "child:a"]).is_err());
+        assert!(Cli::try_parse_from(["piw", "run-1", "--once", "--attempt", "a"]).is_err());
+        assert!(Cli::try_parse_from(["piw", "--conversation", "child:a"]).is_err());
     }
 
     #[test]

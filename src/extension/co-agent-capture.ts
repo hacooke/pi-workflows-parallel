@@ -3,19 +3,24 @@ import {
   constants as fsConstants,
   fchmodSync,
   fsyncSync,
-  mkdirSync,
+  ftruncateSync,
   openSync,
-  readFileSync,
-  truncateSync,
   writeSync,
 } from "node:fs";
 import { dirname } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  CO_AGENT_SESSION_SPOOL_ENV,
+  coAgentCaptureSpoolPath,
+  ensureCoAgentPrivateDir,
+} from "../state/co-agent-files.js";
 import type { CoAgentCaptureFailureCode } from "../state/co-agent.js";
 import { canonicalJson } from "../state/json.js";
 import {
   CO_AGENT_CAPTURE_DATA_MAX_BYTES,
+  CO_AGENT_CAPTURE_SPOOL_READ_MAX_BYTES,
   CO_AGENT_CAPTURE_SPOOL_SCHEMA,
+  readCoAgentCaptureSpoolBytes,
   encodeCoAgentCaptureBatch,
   encodeCoAgentCaptureFailure,
   parseCoAgentCaptureSpool,
@@ -23,10 +28,6 @@ import {
   type CoAgentCaptureEntry,
   type CoAgentCaptureEvent,
 } from "../workflows/co-agent/capture.js";
-import {
-  CO_AGENT_SESSION_SPOOL_ENV,
-  coAgentCaptureSpoolPath,
-} from "../workflows/co-agent/session.js";
 import {
   claimRecordedEntry,
   SessionEventShaper,
@@ -52,6 +53,12 @@ type CaptureContext = {
 };
 
 type PendingRecordedEntry = { id: string; entry: Record<string, unknown>; claimed: boolean };
+
+const OPEN_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+
+function chmodPrivateFd(fd: number): void {
+  if (process.platform !== "win32") fchmodSync(fd, 0o600);
+}
 
 function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -95,7 +102,7 @@ export class CoAgentCaptureSession {
       const sessionId = this.context.sessionManager.getSessionId();
       const spoolPath = coAgentCaptureSpoolPath({ spoolDir: this.spoolDir, sessionId });
       this.spoolPath = spoolPath;
-      mkdirSync(dirname(spoolPath), { recursive: true, mode: 0o700 });
+      ensureCoAgentPrivateDir(dirname(spoolPath), "capture spool directory");
       this.loadExisting(spoolPath);
       this.cursor = this.context.sessionManager.getLeafId();
     } catch (error) {
@@ -169,20 +176,35 @@ export class CoAgentCaptureSession {
   }
 
   private loadExisting(spoolPath: string): void {
-    let contents: Buffer | undefined;
-    try {
-      contents = readFileSync(spoolPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (contents !== undefined) {
-      const parsed = parseCoAgentCaptureSpool(contents);
+    const read = readCoAgentCaptureSpoolBytes(spoolPath);
+    if (!read.ok) {
+      if (read.reason !== "missing") {
+        this.fail("spool_unreadable", read.message, false);
+        return;
+      }
+    } else {
+      if (read.truncated) {
+        // Oversized spool: fail without truncating or mutating it.
+        this.fail(
+          "event_too_large",
+          `capture spool exceeded ${CO_AGENT_CAPTURE_SPOOL_READ_MAX_BYTES} bytes`,
+          false,
+        );
+        return;
+      }
+      const parsed = parseCoAgentCaptureSpool(read.bytes);
       if (!parsed.ok) {
         this.fail(parsed.failure.code as CoAgentCaptureFailureCode, parsed.failure.message, false);
         return;
       }
-      if (parsed.validBytes < contents.length) {
-        truncateSync(spoolPath, parsed.validBytes);
+      if (parsed.validBytes < read.bytes.length) {
+        const truncateFd = openSync(spoolPath, fsConstants.O_RDWR | OPEN_NOFOLLOW, 0o600);
+        try {
+          chmodPrivateFd(truncateFd);
+          ftruncateSync(truncateFd, parsed.validBytes);
+        } finally {
+          closeSync(truncateFd);
+        }
       }
       for (const batch of parsed.batches) {
         for (const entry of batch.entries) {
@@ -197,14 +219,10 @@ export class CoAgentCaptureSession {
     }
     const fd = openSync(
       spoolPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | OPEN_NOFOLLOW,
       0o600,
     );
-    try {
-      fchmodSync(fd, 0o600);
-    } catch {
-      // The creation mode already applies on filesystems without chmod.
-    }
+    chmodPrivateFd(fd);
     this.fd = fd;
   }
 
@@ -238,8 +256,8 @@ export class CoAgentCaptureSession {
       let bytes: number;
       try {
         bytes = Buffer.byteLength(canonicalJson(entry), "utf8");
-      } catch (error) {
-        this.fail("spool_corrupt", `capture entry is not JSON: ${failureText(error)}`);
+      } catch {
+        this.fail("spool_corrupt", "capture entry is not JSON-encodable");
         return;
       }
       if (bytes > CO_AGENT_CAPTURE_DATA_MAX_BYTES) {
@@ -347,9 +365,10 @@ export class CoAgentCaptureSession {
       try {
         this.fd = openSync(
           this.spoolPath,
-          fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND,
+          fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | OPEN_NOFOLLOW,
           0o600,
         );
+        chmodPrivateFd(this.fd);
       } catch (error) {
         this.fail(
           "import_failed",
@@ -384,9 +403,10 @@ export class CoAgentCaptureSession {
       if (this.fd === undefined) {
         this.fd = openSync(
           this.spoolPath,
-          fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND,
+          fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | OPEN_NOFOLLOW,
           0o600,
         );
+        chmodPrivateFd(this.fd);
       }
       const buffer = Buffer.from(line, "utf8");
       let offset = 0;

@@ -12,7 +12,17 @@ import type {
   TerminalInfo,
   WaitSnapshot,
 } from "@hacooke/pi-co-agent";
+import {
+  CO_AGENT_CAPTURE_SPOOL_SCHEMA,
+  encodeCoAgentCaptureBatch,
+} from "../src/workflows/co-agent/capture.js";
 import type { CoAgentClient } from "../src/workflows/co-agent/client.js";
+import {
+  CO_AGENT_SESSION_DIR_ENV,
+  CO_AGENT_SESSION_SPOOL_ENV,
+  coAgentCaptureSpoolPath,
+  coAgentSessionIdentityBody,
+} from "../src/workflows/co-agent/session.js";
 import { CO_AGENT_REPORT_SCHEMA } from "../src/workflows/types.js";
 import { makeTempDir } from "./helpers.js";
 
@@ -172,6 +182,8 @@ export type ScenarioWorkerAction = {
   hang?: boolean;
   /** Stay idle and never report (missing-report scenario). */
   silent?: boolean;
+  /** Content the fake child writes into its capture spool as one conversation pair. */
+  captureToken?: string;
 };
 
 export type ScenarioClientCalls = {
@@ -250,6 +262,97 @@ function scenarioProgressBody(action: NonNullable<ScenarioWorkerAction["progress
   });
 }
 
+/** Create the child session file and optional capture spool Pi would own. */
+async function seedFakeChildSession(
+  params: SpawnCoAgentParams,
+  action: ScenarioWorkerAction,
+): Promise<{ sessionId: string; sessionDir: string; sessionFile: string } | undefined> {
+  const args = params.piArgs ?? [];
+  const env = params.env ?? {};
+  const sessionDir = env[CO_AGENT_SESSION_DIR_ENV];
+  const spoolDir = env[CO_AGENT_SESSION_SPOOL_ENV];
+  const fileIndex = args.indexOf("--session");
+  const idIndex = args.indexOf("--session-id");
+  const sessionFile =
+    fileIndex >= 0
+      ? args[fileIndex + 1]
+      : idIndex >= 0 && sessionDir !== undefined
+        ? path.join(sessionDir, `${args[idIndex + 1]}.jsonl`)
+        : undefined;
+  const sessionId =
+    fileIndex >= 0 && sessionFile !== undefined
+      ? path.basename(sessionFile, ".jsonl")
+      : idIndex >= 0
+        ? args[idIndex + 1]
+        : undefined;
+  if (sessionFile === undefined || sessionDir === undefined || sessionId === undefined) {
+    return undefined;
+  }
+  await fs.mkdir(sessionDir, { recursive: true });
+  try {
+    await fs.access(sessionFile);
+  } catch {
+    await fs.writeFile(sessionFile, `${JSON.stringify({ type: "session", id: sessionId })}\n`);
+  }
+  if (action.captureToken !== undefined && spoolDir !== undefined) {
+    await writeFakeCaptureSpool(spoolDir, sessionId, action.captureToken);
+  }
+  return { sessionId, sessionDir, sessionFile };
+}
+
+/** Write one bounded conversation batch for the fake child capture spool. */
+async function writeFakeCaptureSpool(
+  spoolDir: string,
+  sessionId: string,
+  captureToken: string,
+): Promise<void> {
+  const spoolFile = coAgentCaptureSpoolPath({ spoolDir, sessionId });
+  const encoded = encodeCoAgentCaptureBatch({
+    schema: CO_AGENT_CAPTURE_SPOOL_SCHEMA,
+    seq: 1,
+    at: "2026-12-12T10:00:00.000Z",
+    entries: [
+      {
+        seq: 1,
+        at: "2026-12-12T10:00:00.000Z",
+        entry: {
+          id: `${sessionId}-prompt`,
+          type: "message",
+          message: { role: "user", content: `task ${captureToken}` },
+        },
+      },
+      {
+        seq: 2,
+        at: "2026-12-12T10:00:00.000Z",
+        entry: {
+          id: `${sessionId}-response`,
+          type: "message",
+          message: { role: "assistant", content: `done ${captureToken}` },
+        },
+      },
+    ],
+    events: [
+      {
+        seq: 1,
+        at: "2026-12-12T10:00:00.000Z",
+        turnId: "t1",
+        type: "turn_started",
+        payload: { turnIndex: 1 },
+      },
+      {
+        seq: 2,
+        at: "2026-12-12T10:00:00.000Z",
+        turnId: "t1",
+        type: "turn_finished",
+        payload: { turnIndex: 1, toolCallIds: [] },
+      },
+    ],
+  });
+  if (!encoded.ok) throw new Error(encoded.message);
+  await fs.mkdir(spoolDir, { recursive: true });
+  await fs.writeFile(spoolFile, encoded.line);
+}
+
 /**
  * Scripted co-agent transport for the interactive E2E scenarios (HCO-84).
  *
@@ -290,7 +393,17 @@ export async function createScenarioClient(options: {
         ...(params.model === undefined ? {} : { model: params.model }),
         extensions: params.extensions ?? [],
       });
+      const identity = await seedFakeChildSession(params, action);
       terminals.set(backendId, { address: backendId, name: terminalName, state: "live" });
+      if (identity !== undefined && params.parentKey !== undefined) {
+        await inbox.send(params.parentKey, {
+          from: terminalName,
+          fromKey: terminalName,
+          type: "control",
+          body: coAgentSessionIdentityBody(identity),
+          taskId: terminalName,
+        });
+      }
       workers.set(backendId, {
         backendId,
         terminalName,

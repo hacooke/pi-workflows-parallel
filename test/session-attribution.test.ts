@@ -311,6 +311,7 @@ describe("session attribution", () => {
       sessionId: "child-session",
       sessionKey: null,
       sessionFile: null,
+      sessionFileAvailable: false,
       sessionResumeCommand: null,
       session: {
         schema: SESSION_CAPTURE_SCHEMA,

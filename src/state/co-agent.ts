@@ -401,6 +401,8 @@ export type CoAgentAttemptSummary = {
   sessionDir: string | null;
   /** Absolute Pi session file, once the child reported it. */
   sessionFile: string | null;
+  /** Metadata-only availability of the recorded session file on this read. */
+  sessionFileAvailable: boolean;
   /** Exact Pi resume command for the recorded session file, when known. */
   sessionResumeCommand: string | null;
   reminderCount: number;
@@ -451,9 +453,11 @@ export type CoAgentAttemptRowInput = {
   updatedAt: number;
 };
 
-/** One row read against the run status the caller resolved. */
+/** One row read against the run status and the caller's file availability probe. */
 export type CoAgentAttemptSummaryInput = CoAgentAttemptRowInput & {
   runStatus: CoAgentRunStatus;
+  /** Derived metadata-only session-file availability; defaults false when absent. */
+  sessionFileAvailable?: boolean | undefined;
 };
 
 /** One run's co-agent attempts, with the run-inbox consequence of the open ones. */
@@ -832,6 +836,7 @@ export function coAgentAttemptSummary(input: CoAgentAttemptSummaryInput): CoAgen
     sessionId: input.sessionId ?? null,
     sessionDir: input.sessionDir ?? null,
     sessionFile: input.sessionFile ?? null,
+    sessionFileAvailable: input.sessionFile !== undefined && input.sessionFileAvailable === true,
     sessionResumeCommand:
       input.sessionFile === undefined ? null : coAgentSessionResumeCommand(input.sessionFile),
     reminderCount: input.reminderCount,
@@ -866,7 +871,7 @@ export function coAgentPurgeUnblocked(
 export function coAgentAttemptList(input: {
   runId: string;
   runStatus: CoAgentRunStatus;
-  attempts: CoAgentAttemptRowInput[];
+  attempts: Array<CoAgentAttemptRowInput & { sessionFileAvailable?: boolean | undefined }>;
 }): CoAgentAttemptList {
   const attempts = input.attempts.map((attempt) =>
     coAgentAttemptSummary({ ...attempt, runStatus: input.runStatus }),
@@ -1059,6 +1064,7 @@ function isCoAgentAttemptSummary(value: unknown): value is CoAgentAttemptSummary
     (value.sessionId === null || typeof value.sessionId === "string") &&
     (value.sessionDir === null || typeof value.sessionDir === "string") &&
     (value.sessionFile === null || typeof value.sessionFile === "string") &&
+    typeof value.sessionFileAvailable === "boolean" &&
     (value.sessionResumeCommand === null || typeof value.sessionResumeCommand === "string") &&
     isNonNegativeInteger(value.reminderCount) &&
     (value.lastReminderAt === null || typeof value.lastReminderAt === "string") &&

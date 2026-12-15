@@ -359,6 +359,10 @@ fn decode_session_segment(value: &Value) -> Result<SessionSegmentSummary, ()> {
         .to_string();
     let session_key = string_field(object, "sessionKey");
     let session_file = string_field(object, "sessionFile");
+    let session_file_available = object
+        .get("sessionFileAvailable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let session_resume_command = string_field(object, "sessionResumeCommand");
     let (capture_status, capture_failure_code, capture_failure_message) =
         decode_segment_capture(object.get("session").or_else(|| object.get("capture")));
@@ -373,6 +377,7 @@ fn decode_session_segment(value: &Value) -> Result<SessionSegmentSummary, ()> {
         session_id,
         session_key,
         session_file,
+        session_file_available,
         session_resume_command,
         capture_status,
         capture_failure_code,
@@ -3058,6 +3063,7 @@ mod tests {
                 "sessionId":"child-session-id",
                 "sessionKey":"build",
                 "sessionFile":"/tmp/child.jsonl",
+                "sessionFileAvailable":true,
                 "sessionResumeCommand":"pi --session /tmp/child.jsonl",
                 "session":{"schema":"pi-workflows.session-capture.v1","eventSchema":"pi-workflows.session-event.v1","status":"failed","eventCount":4,"entryCount":2,"lastEventSeq":4,"failure":"corrupt"},
                 "integrity":"not-an-object",
@@ -3103,9 +3109,20 @@ mod tests {
         );
         assert_eq!(first.attempts[1].first_entry_id, None);
         assert_eq!(first.session_file_label(), "/tmp/child.jsonl");
+        assert!(first.session_file_available);
+        assert_eq!(first.session_file_status_label(), "available");
         assert_eq!(first.resume_label(), "pi --session /tmp/child.jsonl");
         assert_eq!(view.session_segments[1].capture_status, "unavailable");
         assert_eq!(view.session_segments[1].session_file_label(), "unavailable");
+        assert!(!view.session_segments[1].session_file_available);
+        assert_eq!(
+            view.session_segments[1].session_file_status_label(),
+            "unavailable"
+        );
+
+        raw["session"]["segments"][1]["sessionFileAvailable"] = json!("not-bool");
+        let degraded = ready(decode_view(4, 1, &raw, &ViewContent::default()));
+        assert!(!degraded.session_segments[1].session_file_available);
 
         raw["session"]["segments"] = json!({"not":"an-array"});
         assert!(matches!(

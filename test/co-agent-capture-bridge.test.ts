@@ -1,10 +1,21 @@
-import { existsSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  CO_AGENT_CAPTURE_FAILURE_MESSAGE_MAX_BYTES,
+  CO_AGENT_CAPTURE_SPOOL_READ_MAX_BYTES,
   CO_AGENT_CAPTURE_SPOOL_SCHEMA,
   encodeCoAgentCaptureBatch,
   parseCoAgentCaptureSpool,
@@ -414,6 +425,112 @@ describe("child co-agent capture hooks", () => {
     const file = path.join(spoolDir, `${SESSION_ID}.jsonl`);
     const parsed = parseCoAgentCaptureSpool(readFileSync(file));
     expect(parsed).toMatchObject({ ok: false, failure: { code: "data_too_large" } });
+  });
+});
+
+describe("child capture privacy and permissions", () => {
+  const POSIX = process.platform !== "win32";
+
+  it("creates the capture directory 0700 and spool files 0600, including failure markers", async () => {
+    const root = await tempSpool();
+    const spoolDir = path.join(root, "capture");
+    const { pi, emit } = fakePi();
+    createCoAgentCapture(pi, { [CO_AGENT_SESSION_SPOOL_ENV]: spoolDir });
+    const branch: Array<Record<string, unknown> & { id: string }> = [];
+    const ctx = context(branch);
+    emit("session_start", {}, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+    branch.push({ id: "entry", message: { role: "assistant", timestamp: 1 } });
+    emit("turn_end", { turnIndex: 1, message: {} }, ctx);
+    emit("session_shutdown", {}, ctx);
+    const spool = path.join(spoolDir, `${SESSION_ID}.jsonl`);
+    expect(existsSync(spool)).toBe(true);
+    if (POSIX) {
+      expect(lstatSync(spoolDir).mode & 0o777).toBe(0o700);
+      expect(lstatSync(spool).mode & 0o777).toBe(0o600);
+    }
+
+    const failureRoot = await tempSpool();
+    const failureDir = path.join(failureRoot, "capture");
+    const failing = fakePi();
+    createCoAgentCapture(failing.pi, { [CO_AGENT_SESSION_SPOOL_ENV]: failureDir });
+    const failingBranch: Array<Record<string, unknown> & { id: string }> = [];
+    const failingCtx = context(failingBranch);
+    failing.emit("session_start", {}, failingCtx);
+    failing.emit("turn_start", { turnIndex: 1 }, failingCtx);
+    failingBranch.push({
+      id: "huge",
+      message: { role: "assistant", content: "x".repeat(70 * 1024) },
+    });
+    failing.emit("turn_end", { turnIndex: 1, message: {} }, failingCtx);
+    failing.emit("session_shutdown", {}, failingCtx);
+    const marker = path.join(failureDir, `${SESSION_ID}.jsonl`);
+    expect(existsSync(marker)).toBe(true);
+    if (POSIX) expect(lstatSync(marker).mode & 0o777).toBe(0o600);
+    const parsed = parseCoAgentCaptureSpool(readFileSync(marker));
+    expect(parsed).toMatchObject({ ok: false, failure: { code: "data_too_large" } });
+    if (!parsed.ok) {
+      expect(Buffer.byteLength(parsed.failure.message, "utf8")).toBeLessThanOrEqual(
+        CO_AGENT_CAPTURE_FAILURE_MESSAGE_MAX_BYTES,
+      );
+    }
+  });
+
+  it("repairs an existing spool mode to 0600 before resuming capture", async () => {
+    const spoolDir = await tempSpool();
+    const spool = path.join(spoolDir, `${SESSION_ID}.jsonl`);
+    await writeFile(spool, "", "utf8");
+    if (POSIX) chmodSync(spool, 0o644);
+    const { pi, emit } = fakePi();
+    createCoAgentCapture(pi, { [CO_AGENT_SESSION_SPOOL_ENV]: spoolDir });
+    const branch: Array<Record<string, unknown> & { id: string }> = [];
+    const ctx = context(branch);
+    emit("session_start", {}, ctx);
+    emit("session_shutdown", {}, ctx);
+    if (POSIX) expect(lstatSync(spool).mode & 0o777).toBe(0o600);
+  });
+
+  it("fails capture on an oversized existing spool without truncating or mutating it", async () => {
+    const spoolDir = await tempSpool();
+    const spool = path.join(spoolDir, `${SESSION_ID}.jsonl`);
+    writeFileSync(spool, "", "utf8");
+    truncateSync(spool, CO_AGENT_CAPTURE_SPOOL_READ_MAX_BYTES + 32);
+    const beforeSize = lstatSync(spool).size;
+    const { pi, emit } = fakePi();
+    createCoAgentCapture(pi, { [CO_AGENT_SESSION_SPOOL_ENV]: spoolDir });
+    const branch: Array<Record<string, unknown> & { id: string }> = [];
+    const ctx = context(branch);
+    emit("session_start", {}, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+    branch.push({ id: "entry", message: { role: "assistant" } });
+    emit("turn_end", { turnIndex: 1, message: {} }, ctx);
+    emit("session_shutdown", {}, ctx);
+    expect(lstatSync(spool).size).toBe(beforeSize);
+    expect(readFileSync(spool).length).toBe(beforeSize);
+  });
+
+  it("refuses a symlinked capture spool without changing its target", async () => {
+    const root = await tempSpool();
+    const spoolDir = path.join(root, "capture");
+    mkdirSync(spoolDir, { recursive: true, mode: 0o700 });
+    const target = path.join(root, "pi-session.jsonl");
+    await writeFile(target, '{"type":"session","id":"s1"}\n', "utf8");
+    const spool = path.join(spoolDir, `${SESSION_ID}.jsonl`);
+    symlinkSync(target, spool);
+    const before = readFileSync(target, "utf8");
+
+    const { pi, emit } = fakePi();
+    createCoAgentCapture(pi, { [CO_AGENT_SESSION_SPOOL_ENV]: spoolDir });
+    const branch: Array<Record<string, unknown> & { id: string }> = [];
+    const ctx = context(branch);
+    emit("session_start", {}, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+    branch.push({ id: "entry", message: { role: "assistant" } });
+    emit("turn_end", { turnIndex: 1, message: {} }, ctx);
+    emit("session_shutdown", {}, ctx);
+
+    expect(lstatSync(spool).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe(before);
   });
 });
 

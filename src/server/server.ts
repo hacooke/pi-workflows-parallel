@@ -61,6 +61,11 @@ import {
 } from "../resource-managers/workflows.js";
 import { closeRunTime } from "../state/attempt-time.js";
 import {
+  coAgentSessionFileAvailable,
+  coAgentSessionSpoolFile,
+  purgeCoAgentCaptureSpool,
+} from "../state/co-agent-files.js";
+import {
   CO_AGENT_ADOPT_RECEIPT_SCHEMA,
   CO_AGENT_CLOSE_RECEIPT_SCHEMA,
   CO_AGENT_RETRY_RECEIPT_SCHEMA,
@@ -1147,9 +1152,12 @@ export class WorkflowServer {
       const attempt = this.coAgentCloseTarget(runId, nodeId, payload);
       const summary = coAgentAttemptSummary({
         ...coAgentAttemptRowInput(attempt),
+        sessionFileAvailable: coAgentSessionFileAvailable(attempt.sessionFile, attempt.sessionDir),
         runStatus: state.status,
       });
       if (summary.closed) {
+        const facts = this.coAgentOpenFacts(runId, state.status);
+        if (facts.purgeUnblocked) await this.purgeCoAgentRunSpools(runId);
         return toJsonValue({
           schema: CO_AGENT_CLOSE_RECEIPT_SCHEMA,
           runId,
@@ -1161,7 +1169,7 @@ export class WorkflowServer {
           terminalName: summary.terminalName,
           backendId: summary.backendId,
           orchestratorKey: attempt.orchestratorKey,
-          ...this.coAgentOpenFacts(runId, state.status),
+          ...facts,
         });
       }
       if (summary.closeRefusal !== null) throw new Error(summary.closeRefusal);
@@ -1170,6 +1178,8 @@ export class WorkflowServer {
         attemptId: attempt.attemptId,
         error: reason,
       });
+      const facts = this.coAgentOpenFacts(runId, state.status);
+      if (facts.purgeUnblocked) await this.purgeCoAgentRunSpools(runId);
       return toJsonValue({
         schema: CO_AGENT_CLOSE_RECEIPT_SCHEMA,
         runId,
@@ -1181,7 +1191,7 @@ export class WorkflowServer {
         terminalName: closed.terminalName,
         backendId: closed.backendId ?? null,
         orchestratorKey: closed.orchestratorKey,
-        ...this.coAgentOpenFacts(runId, state.status),
+        ...facts,
       });
     });
   }
@@ -1333,6 +1343,62 @@ export class WorkflowServer {
     });
   }
 
+  /**
+   * Best-effort terminal cleanup for a run whose last open row closed by an
+   * operator: re-import each recorded attempt's capture, then purge distinct
+   * workflow-owned capture spools. Pi session files are never touched.
+   */
+  private async purgeCoAgentRunSpools(runId: string): Promise<void> {
+    const attempts = this.runStore.listCoAgentAttempts(runId);
+    const spools = new Map<string, { sessionDir: string; sessionId: string }>();
+    const blocked = new Set<string>();
+    for (const attempt of attempts) {
+      if (attempt.sessionId === undefined || attempt.sessionDir === undefined) continue;
+      let spoolPath: string;
+      try {
+        spoolPath = coAgentSessionSpoolFile({
+          sessionId: attempt.sessionId,
+          sessionDir: attempt.sessionDir,
+        });
+      } catch {
+        continue;
+      }
+      let stats: ReturnType<typeof fs.lstatSync> | undefined;
+      try {
+        stats = fs.lstatSync(spoolPath);
+      } catch {
+        continue;
+      }
+      if (stats.isSymbolicLink() || !stats.isFile()) {
+        blocked.add(spoolPath);
+        continue;
+      }
+      spools.set(spoolPath, {
+        sessionDir: attempt.sessionDir,
+        sessionId: attempt.sessionId,
+      });
+      try {
+        await this.runStore.importCoAgentSession(runId, {
+          attemptId: attempt.attemptId,
+          segmentKey:
+            attempt.sessionKey === undefined
+              ? `child:${attempt.attemptId}`
+              : `child-session:${attempt.sessionKey}`,
+        });
+      } catch {
+        blocked.add(spoolPath);
+      }
+    }
+    for (const [spoolPath, identity] of spools) {
+      if (blocked.has(spoolPath)) continue;
+      try {
+        purgeCoAgentCaptureSpool(identity);
+      } catch {
+        // Best effort: the operator close already committed the durable row.
+      }
+    }
+  }
+
   /** The attempt an operator named, or the newest attempt of the named node. */
   private coAgentCloseTarget(
     runId: string,
@@ -1461,10 +1527,14 @@ export class WorkflowServer {
     };
   }
 
-  private coAgentAttemptRows(runId: string, openOnly: boolean): CoAgentAttemptRowInput[] {
-    return this.runStore
-      .listCoAgentAttempts(runId, { openOnly })
-      .map((attempt) => coAgentAttemptRowInput(attempt));
+  private coAgentAttemptRows(
+    runId: string,
+    openOnly: boolean,
+  ): Array<CoAgentAttemptRowInput & { sessionFileAvailable: boolean }> {
+    return this.runStore.listCoAgentAttempts(runId, { openOnly }).map((attempt) => ({
+      ...coAgentAttemptRowInput(attempt),
+      sessionFileAvailable: coAgentSessionFileAvailable(attempt.sessionFile, attempt.sessionDir),
+    }));
   }
 
   private async executeMaintenanceCommand(
