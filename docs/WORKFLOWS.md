@@ -1431,11 +1431,19 @@ The graph:
    allowlist. Allowed content is inert structural, typography, layout, table,
    and form-control mock-up tags, inline `<style>` validated against
    `@import`/`expression()`/external `url()`, inline SVG without scripts or
-   `foreignObject`, and `data:image/(png|jpeg|gif|webp);base64` images. Rejected
-   content includes `<script>`, every `on*` event attribute, `javascript:` and
-   `vbscript:` URLs, `http(s)://` and protocol-relative URLs, `iframe`,
-   `object`, `embed`, `form`, `base`, `link`, meta refresh, unknown tags or
-   attributes, processing instructions, CDATA, and malformed or unclosed HTML.
+   `foreignObject`, and `data:image/(png|jpeg|gif|webp);base64` images. The only
+   allowed meta tags are the exact `Content-Security-Policy` meta tag,
+   `<meta charset="...">` with a bounded charset token, and
+   `<meta name="viewport" content="...">` with non-empty bounded content that
+   carries no URL or unsafe scheme; every other `<meta http-equiv>`, `<meta name>`,
+   or `<meta property>` is refused, and `http-equiv="refresh"` and URLs in meta
+   content are refused. Inline CSS refuses only the full `behavior`,
+   `-ms-behavior`, and `-moz-binding` properties; `scroll-behavior` and other
+   `*-behavior` utilities are allowed. Rejected content includes `<script>`,
+   every `on*` event attribute, `javascript:` and `vbscript:` URLs,
+   `http(s)://` and protocol-relative URLs, `iframe`, `object`, `embed`, `form`,
+   `base`, `link`, meta refresh, unknown tags or attributes, processing
+   instructions, CDATA, and malformed or unclosed HTML.
    Invalid HTML is rejected, never normalized or sanitized. The action also
    enforces the design-language cross-field rules. A validation failure consumes
    a design round and routes exact errors back to the designer; exhausting the
