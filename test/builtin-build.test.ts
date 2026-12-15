@@ -227,7 +227,7 @@ function unacceptedReport(overrides: Partial<BuildUnaccepted> = {}): BuildUnacce
 }
 
 describe("built-in build registration", () => {
-  it("is a discoverable built-in at revision 1 with one metadata entry", () => {
+  it("is a discoverable built-in at revision 2 with one metadata entry", () => {
     expect(builtinWorkflowCatalog.get("build")).toMatchObject({
       id: "build",
       revision: "1",

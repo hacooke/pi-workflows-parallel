@@ -11,6 +11,7 @@ import plainSummaryWorkflow from "./plain-summary.workflow.js";
 import planApprovalWorkflow from "./plan-approval.workflow.js";
 import planChangeWorkflow from "./plan-change.workflow.js";
 import sanityCheckWorkflow from "./sanity-check.workflow.js";
+import uiBuildWorkflow from "./ui-build.workflow.js";
 import workspacePreparationWorkflow from "./workspace-preparation.workflow.js";
 
 export const builtinWorkflowCatalog = new BuiltinWorkflowCatalog([
@@ -21,6 +22,7 @@ export const builtinWorkflowCatalog = new BuiltinWorkflowCatalog([
   { id: "plan-approval", revision: "4", definition: planApprovalWorkflow },
   { id: "sanity-check", revision: "6", definition: sanityCheckWorkflow },
   { id: "build", revision: "1", definition: buildWorkflow },
+  { id: "ui-build", revision: "1", definition: uiBuildWorkflow },
   { id: "co-agent-minimal", revision: "1", definition: coAgentMinimalWorkflow },
   {
     // Reference example, not an operator workflow: start it by the explicit ref

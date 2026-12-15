@@ -339,6 +339,19 @@ Retained runs keep their current resume, viewer, content-reference, and terminal
 
 The retention policy does not promise a hard database-size limit. Recent or protected work can be large, and physical file shrink depends on a safe, successful `VACUUM`.
 
+SQLite stores no HTML design artifact content. The `ui-build` workflow keeps its
+design artifact as one self-contained HTML file outside the state database and
+records only the path, digest, byte count, and structured manifest in run state.
+The default artifact root is the sibling `artifacts` directory of the state
+database (`~/.pi/agent/workflows/artifacts` for the default state file), with
+each run in `<artifactRoot>/<runId>/` created with mode `0700`. Automatic
+retention and manual prune delete only exact single-segment
+`<artifactRoot>/<runId>` directories for run ids whose database rows were just
+deleted; they refuse symlinks, non-directories, and any path whose realpath
+escapes the artifact root, ignore absent directories, and report only additive
+`deletedArtifacts` and `deletedArtifactBytes` counts. A custom `artifactDir`
+outside that default state-tree root is user-owned and never pruned.
+
 ## Backup and verification
 
 An active database must be backed up with the SQLite backup API. Copying only `state.sqlite` while WAL writes are active is not supported.

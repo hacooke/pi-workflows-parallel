@@ -38,7 +38,7 @@ Or try the npm package without installing it:
 pi -e npm:@hacooke/pi-workflows-parallel
 ```
 
-The Pi package includes the extension and eight optional skills:
+The Pi package includes the extension and nine optional skills:
 
 - `pi-workflows` teaches the agent how to operate and author workflows.
 - `monitor` starts and operates the built-in monitor workflow.
@@ -46,6 +46,7 @@ The Pi package includes the extension and eight optional skills:
 - `autodoc` records an existing plan in canonical documentation.
 - `autoimplement` implements an existing plan and verifies the result.
 - `build` starts the built-in build workflow: one Plan→Implement→Test→Review run with isolated co-agent workers, two verified-human gates by default, an explicit `approvalMode: "none"` unattended mode that skips human approval but not agent review, and a local-only commit option. V1 never pushes, opens a pull request, merges, releases, or deploys.
+- `ui-build` starts the built-in ui-build workflow: one Plan→Design→Implement→Test→Review→UX-review run with isolated co-agent workers, a validated HTML design-plan artifact outside the repository, protected plan, design, and acceptance gates by default, an unattended mode that skips human approval but not review, and a local-only commit option. V1 never pushes, opens a pull request, merges, releases, or deploys.
 - `sanity-check` reviews whether a contribution is necessary, and whether it is focused and well supported.
 - `workflow-author` scaffolds and fixes a `.workflow.ts` definition: it ships the authoring template with a typed input parser, a co-agent report contract, an explicit base branch, and one terminal path, plus a copy-ready test scaffold, and it validates the file before the single start call.
 
@@ -285,6 +286,21 @@ environment allowlist and never replace them, and the result records them as
 `workerExtensions`, with `[]` when the run authored none.
 Separate concurrent builds need separate project directories. See
 [docs/WORKFLOWS.md](docs/WORKFLOWS.md#built-in-build) and the `build` skill.
+
+The opt-in built-in `ui-build` workflow adds a designer and a UX reviewer to the
+same scoped Plan→Implement→Test→Review shape. The designer writes one
+self-contained static HTML design-plan artifact to a deterministic path outside
+the repository, the workflow validates its CSP, byte bound, and HTML allowlist,
+and a protected design gate lets a person approve, choose a design language,
+request design changes, or stop. After the independent reviewer approves, a UX
+reviewer checks usability, visual quality, design-language adherence, and
+UI-plan adherence before the acceptance gate. The HTML artifact is delivered as
+a local file path and digest, never inlined into report data, SQLite, or gate
+presentations. Unattended mode skips all three human gates and finishes as
+`unaccepted` without a commit. Separate concurrent UI builds need separate
+project directories. See
+[docs/WORKFLOWS.md](docs/WORKFLOWS.md#built-in-ui-build) and the `ui-build`
+skill.
 
 ## Viewers
 

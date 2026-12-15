@@ -171,6 +171,7 @@ describe("Pi package resources", () => {
       "monitor/SKILL.md",
       "pi-workflows/SKILL.md",
       "sanity-check/SKILL.md",
+      "ui-build/SKILL.md",
       "workflow-author/SKILL.md",
     ]);
 
@@ -201,6 +202,7 @@ describe("Pi package resources", () => {
       "build",
       "monitor",
       "sanity-check",
+      "ui-build",
     ] as const;
 
     for (const workflow of expectedWorkflows) {

@@ -51,6 +51,8 @@ export type StatePruneReport = {
   deletedRows: number;
   deletedBlobs: number;
   deletedBlobBytes: number;
+  deletedArtifacts: number;
+  deletedArtifactBytes: number;
   databaseBytesBefore: number;
   databaseBytesAfter: number;
   applied: boolean;
@@ -118,6 +120,8 @@ export async function pruneState(
         deletedRows: 0,
         deletedBlobs: 0,
         deletedBlobBytes: 0,
+        deletedArtifacts: 0,
+        deletedArtifactBytes: 0,
         databaseBytesAfter: sizeBefore,
         applied: false,
       };
@@ -130,6 +134,7 @@ export async function pruneState(
     await state.backup(backupPath);
 
     let deleted: DeletedState;
+    let deletedRunIds: string[] = [];
     state.connection.exec("BEGIN EXCLUSIVE");
     try {
       const checked = selectRunTrees(state, cutoff);
@@ -138,10 +143,12 @@ export async function pruneState(
       }
       deleted = deleteSelectedState(state.connection, checked.runIds, activeBlobHashes());
       state.connection.exec("COMMIT");
+      deletedRunIds = checked.runIds;
     } catch (error) {
       if (state.connection.inTransaction) state.connection.exec("ROLLBACK");
       throw error;
     }
+    const artifactStats = deleteRunArtifacts(databasePath, deletedRunIds);
     state.connection.pragma("wal_checkpoint(TRUNCATE)");
     state.connection.exec("VACUUM");
     state.connection.pragma("wal_checkpoint(TRUNCATE)");
@@ -149,6 +156,7 @@ export async function pruneState(
     return {
       ...base,
       ...deleted,
+      ...artifactStats,
       databaseBytesAfter: databaseBytes(databasePath),
       applied: true,
     };
@@ -174,6 +182,8 @@ export async function pruneStateAutomatically(
   let deletedRows = 0;
   let deletedBlobs = 0;
   let deletedBlobBytes = 0;
+  let deletedArtifacts = 0;
+  let deletedArtifactBytes = 0;
   let completed = true;
   let compacted = false;
   let compactionError: string | undefined;
@@ -208,6 +218,9 @@ export async function pruneStateAutomatically(
         deleteUnusedDefinitionsAndProjects(state.connection);
         deletedRows += totalChanges(state.connection) - beforeChanges;
         state.connection.exec("COMMIT");
+        const artifactStats = deleteRunArtifacts(databasePath, checked.runIds);
+        deletedArtifacts += artifactStats.deletedArtifacts;
+        deletedArtifactBytes += artifactStats.deletedArtifactBytes;
       } catch (error) {
         if (state.connection.inTransaction) state.connection.exec("ROLLBACK");
         throw error;
@@ -263,6 +276,8 @@ export async function pruneStateAutomatically(
       deletedRows,
       deletedBlobs,
       deletedBlobBytes,
+      deletedArtifacts,
+      deletedArtifactBytes,
       databaseBytesAfter: databaseBytes(databasePath),
       applied: true,
       completed,
@@ -281,6 +296,93 @@ export function shouldVacuumStateAutomatically(
   minimumFreeRatio: number = AUTOMATIC_STATE_VACUUM_MIN_FREE_RATIO,
 ): boolean {
   return metrics.reclaimableBytes >= minimumBytes && metrics.freePageRatio >= minimumFreeRatio;
+}
+
+type DeletedArtifacts = { deletedArtifacts: number; deletedArtifactBytes: number };
+
+/**
+ * Remove only `<database dir>/artifacts/<runId>` directories for run ids that
+ * were just deleted from SQLite. A custom artifact root outside the state tree
+ * is user-owned and never touched. Symlinks, non-directories, unsafe run ids,
+ * and any path that escapes the artifact root are refused.
+ */
+function deleteRunArtifacts(databasePath: string, runIds: readonly string[]): DeletedArtifacts {
+  const totals: DeletedArtifacts = { deletedArtifacts: 0, deletedArtifactBytes: 0 };
+  if (runIds.length === 0) return totals;
+  const artifactRoot = path.join(path.dirname(databasePath), "artifacts");
+  let rootStat: fs.Stats | undefined;
+  try {
+    rootStat = fs.lstatSync(artifactRoot, { throwIfNoEntry: false });
+  } catch {
+    return totals;
+  }
+  if (rootStat === undefined || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return totals;
+  }
+  let rootReal: string;
+  try {
+    rootReal = fs.realpathSync.native(artifactRoot);
+  } catch {
+    return totals;
+  }
+  const rootResolved = path.resolve(artifactRoot);
+  for (const runId of runIds) {
+    if (!isSafeArtifactRunId(runId)) continue;
+    const candidate = path.join(rootResolved, runId);
+    if (path.dirname(candidate) !== rootResolved) continue;
+    let stats: fs.Stats | undefined;
+    try {
+      stats = fs.lstatSync(candidate, { throwIfNoEntry: false });
+    } catch {
+      continue;
+    }
+    if (stats === undefined || stats.isSymbolicLink() || !stats.isDirectory()) continue;
+    try {
+      const realCandidate = fs.realpathSync.native(candidate);
+      if (!isStrictArtifactChild(realCandidate, rootReal)) continue;
+      const bytes = artifactDirectoryBytes(candidate);
+      fs.rmSync(candidate, { recursive: true, force: true });
+      totals.deletedArtifacts += 1;
+      totals.deletedArtifactBytes += bytes;
+    } catch {
+      continue;
+    }
+  }
+  return totals;
+}
+
+function isSafeArtifactRunId(runId: string): boolean {
+  return (
+    runId.length > 0 &&
+    runId !== "." &&
+    runId !== ".." &&
+    !runId.includes("/") &&
+    !runId.includes("\\") &&
+    !runId.includes("\u0000")
+  );
+}
+
+function isStrictArtifactChild(candidate: string, root: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative.length > 0 && !relative.startsWith("..") && !path.isAbsolute(relative);
+}
+
+/** Sum regular files without following any symlink. */
+function artifactDirectoryBytes(directory: string): number {
+  let total = 0;
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const entryPath = path.join(directory, entry.name);
+    let stats: fs.Stats | undefined;
+    try {
+      stats = fs.lstatSync(entryPath, { throwIfNoEntry: false });
+    } catch {
+      continue;
+    }
+    if (stats === undefined || stats.isSymbolicLink()) continue;
+    if (stats.isDirectory()) total += artifactDirectoryBytes(entryPath);
+    else if (stats.isFile()) total += stats.size;
+  }
+  return total;
 }
 
 function reportBase(cutoff: number, selection: RunTreeSelection, databaseBytesBefore: number) {

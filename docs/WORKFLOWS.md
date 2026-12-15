@@ -42,7 +42,7 @@ Files are discovered by suffix (`.workflow.ts`, `.workflow.js`, `.workflow.mts`,
 3. Workflows built into Pi Workflows
 
 Pi Workflows includes built-in `plain-summary`, `autoplan`, `autodoc`,
-`autoimplement`, `plan-approval`, `sanity-check`, `build`, `monitor`,
+`autoimplement`, `plan-approval`, `sanity-check`, `build`, `ui-build`, `monitor`,
 `co-agent-minimal`, and the non-discoverable `co-agent-reviewed` workflows.
 `autoplan` is the current name for the
 planning workflow that was first released as `autodevise`; the old command and
@@ -1348,6 +1348,157 @@ the same working tree. Separate concurrent builds need separate `projectCwd`
 directories, and each active co-agent run holds one server runner slot. The
 workflow spawns no terminal itself; co-agent transport requirements and
 retention rules are in [CO_AGENT.md](CO_AGENT.md).
+
+### Built-in ui-build
+
+The built-in `ui-build` workflow is the opt-in UI counterpart to `build`: one
+scoped Plan→Design→Implement→Test→Review→UX-review run in one existing project
+directory. It uses six ordinary co-agent nodes (planner, designer, implementer,
+tester, reviewer, UX reviewer) and no group, swarm, or fan-out. `build` gains no
+optional UI nodes and keeps its own graph and report schema unchanged.
+
+```json
+{
+  "task": "Redesign the settings screen so every preference is reachable by keyboard, following the repository design language.",
+  "projectCwd": "/absolute/path/to/repository",
+  "baseBranch": "main",
+  "scope": "Only /absolute/path/to/repository. Allowed: edit src/settings.tsx and test/settings.test.ts. Forbidden: other repositories, commit, push, pull request, merge, release, deploy.",
+  "authority": {
+    "commit": false,
+    "push": false,
+    "openPullRequest": false,
+    "merge": false,
+    "release": false,
+    "deploy": false
+  },
+  "approvalMode": "human",
+  "designLanguage": "material"
+}
+```
+
+The input is the same eleven fields as `build` with identical defaults,
+authority rules, model pinning, extension resolution, and repair bound, plus two
+optional UI fields. `designLanguage` is a non-empty requested language or preset;
+when supplied, or when a person answers the design gate with `choose`, the
+designer records mode `selected` with that exact name and offers no options.
+`artifactDir` is an optional absolute artifact root with no `..` segment that
+must not be inside or equal to `projectCwd`, including a realpath check; it
+defaults to `~/.pi/agent/workflows/artifacts`. Unknown fields are rejected.
+
+The graph:
+
+1. `plan` runs the read-only planner, then `approvePlan` parks on the same
+   protected `continue`/`replan`/`stop` plan gate when `approvalMode` is `human`
+   and `requirePlanApproval` is true. `replan` is bounded by `maxRepairRounds`
+   and completes as `plan-blocked` when exhausted; `stop` completes as
+   `plan-stopped`.
+2. `prepareArtifact` idempotently creates the run directory
+   `<artifactRoot>/<runId>` with mode `0700` and re-checks containment. It is
+   never inside `projectCwd`.
+3. `designer` is a co-agent worker with `read`, `write`, `grep`, `find`, and
+   `ls`. It runs read-only in the repository and writes only the exact absolute
+   artifact path `<artifactRoot>/<runId>/design-plan-r<round>.html`, where
+   `round` is the designer visit count starting at 1. The prompt gives the exact
+   CSP meta tag, the 5 MiB bound, the static-HTML allowlist, the
+   self-contained/no-script/no-external-resource rule, and any previous manifest,
+   validation errors, or design-gate instructions. Earlier round files stay for
+   audit. Without a supplied or detected language in human mode, the designer
+   records `proposed`, offers at least two options, and puts a sample-UI section
+   for each option in the same HTML artifact. In `approvalMode: "none"` without a
+   selected language it records `assumed`, matching one offered option id or
+   name, and continues.
+4. `validateDesignArtifact` is an idempotent read-only action returning either
+   `{ ok: true, manifest, generatedAt }` or `{ ok: false, errors }`. It checks the
+   run directory is not a symlink, the file exists as a regular non-symlink file
+   whose realpath stays inside the run directory, only
+   `design-plan-r<completed round>.html` files are present, the exact byte bound
+   (oversize is rejected, never truncated), UTF-8, the exact
+   `Content-Security-Policy` meta tag, and the hand-written static-HTML
+   allowlist. Allowed content is inert structural, typography, layout, table,
+   and form-control mock-up tags, inline `<style>` validated against
+   `@import`/`expression()`/external `url()`, inline SVG without scripts or
+   `foreignObject`, and `data:image/(png|jpeg|gif|webp);base64` images. Rejected
+   content includes `<script>`, every `on*` event attribute, `javascript:` and
+   `vbscript:` URLs, `http(s)://` and protocol-relative URLs, `iframe`,
+   `object`, `embed`, `form`, `base`, `link`, meta refresh, unknown tags or
+   attributes, processing instructions, CDATA, and malformed or unclosed HTML.
+   Invalid HTML is rejected, never normalized or sanitized. The action also
+   enforces the design-language cross-field rules. A validation failure consumes
+   a design round and routes exact errors back to the designer; exhausting the
+   bound completes as `design-blocked`.
+5. `approveDesign` is always present in `approvalMode: "human"`. Its protected
+   choices are `approve`, `choose` with `designLanguage`, `changeDesign` with
+   `instructions`, and `stop`. `choose` and `changeDesign` rerun the designer and
+   return to the gate; together with validation failures they are bounded as
+   `designRounds`, and exhaustion completes as `design-blocked`. `stop` completes
+   as `design-stopped` without implementation. The presentation carries task,
+   design language name/mode/rationale/evidence, option ids and names,
+   screen/component summaries, accessibility notes, the absolute artifact path,
+   a short SHA-256 fingerprint, bytes, assumptions, risks, run settings, and
+   commit authority as inert text blocks; it never inlines HTML.
+   `approvalMode: "none"` skips the gate and proceeds to `baseline`.
+6. `baseline` records `HEAD` and the branch, then `implement`, `verify`,
+   `routeVerification`, `review`, `routeReview`, `uxReview`, and `routeUxReview`
+   follow the same scoped repair loops as `build`. The implementer, tester,
+   reviewer, and UX reviewer receive the design artifact manifest, design
+   language, artifact path, and digest. The tester and reviewer keep `bash` for
+   inspection and checks only with prompt-only edit enforcement. The UX reviewer
+   reports `verdict`, `summary`, and `findings` with `area` (`usability`,
+   `visual-quality`, `design-language-adherence`, `ui-plan-adherence`),
+   `severity`, `summary`, and optional repository-relative `path`. `approve`
+   cannot carry an `error` finding; `changes_requested` needs at least one
+   finding and routes back to `implement`. V1 has no browser or screenshot tool.
+7. After both reviews approve in human mode, `humanReview` parks on the
+   protected acceptance `accept`/`changes`/`stop` gate. In `approvalMode: "none"`
+   an approving UX review goes straight to `unaccepted`.
+8. `accept` routes through `routeCommit`. When `authority.commit` is true, the
+   commit action re-reads `authority.commit` and the recorded `accept`, then
+   commits exactly the implementer-reported files with a
+   `Pi-UI-Build-Run: <runId>` trailer and subject `ui-build: <first line>`. It
+   refuses a pre-staged index, reported directories or missing untracked paths,
+   a staged-set mismatch, and a moved `HEAD` or branch; a retried commit that
+   finds its own trailer adopts it. Design artifacts live outside the repository
+   and are never committed.
+
+One declared `maxRepairRounds` (0–5, default 2) is shared by every loop.
+Reports carry `planReplans`, `designRounds`, `verificationFailures`,
+`reviewFailures`, `uxReviewFailures`, and `humanChangeRounds`. Passing steps
+never consume a round. Blocked reasons are `plan-blocked`, `design-blocked`,
+`verification-blocked`, `review-blocked`, and `ux-review-blocked`; stopped
+reasons are `plan-stopped`, `design-stopped`, and `review-stopped`. Blocked
+reports quote the real replan instructions, design validation errors and gate
+instructions, failing commands, or review/UX error findings, preserve all
+evidence produced so far, and never commit.
+
+The accepted result uses `schema: "pi-workflows.ui-build-report.v1"`,
+`status: "accepted"`, `approvalMode: "human"`, `accepted: true`,
+`acceptedBy: "human"`, `workerModel`, `workerExtensions`, the plan, design
+artifact manifest, implementation, verification, reviewing review, UX review,
+`planDecision`, `designDecision`, acceptance `decision`, `commit`, and `rounds`.
+The design artifact manifest uses
+`schema: "pi-workflows.ui-design-artifact.v1"` and records `runId`, `round`,
+absolute `path`, `mediaType: "text/html"`, `bytes`, `sha256`, optional
+`generatedAt`, the design language, options, screens, components, tokens,
+accessibility, assumptions, risks, and validation. The HTML itself never appears
+in report data, SQLite, or presentations. The unaccepted result uses
+`approvalMode: "none"`, `accepted: false`, `acceptedBy: null`, a note stating
+that an independent reviewing agent approved the change and no person accepted
+it, an approving regular and UX review, a design artifact whose language mode
+is `assumed` or `selected`, `commit.committed: false`, and the round counts. The
+stopped and blocked results use the same schema with the reasons, decisions,
+repairs, blocker, and available evidence above. The workflow declares one exit
+per terminal node — `accepted`, `unaccepted`, `stopped`, and `blocked` — so it can
+be included as a sub-workflow.
+
+V1 delivers the design artifact as a local absolute file path plus digest; the
+user opens it locally in a browser, and there is no automatic browser launch,
+inline HTML preview, or server HTML media type. Design artifacts default under
+`~/.pi/agent/workflows/artifacts/<runId>/` (mode `0700`); state retention and
+prune remove only `<state dir>/artifacts/<runId>` directories for deleted runs
+under that default root and never follow symlinks or escape the root, while a
+custom `artifactDir` is user-owned and never auto-pruned. Write separation
+between workers is prompt-only plus post-validation until structured
+workspace-access metadata lands; do not describe it as a filesystem sandbox.
 
 ### Built-in sanity check
 
