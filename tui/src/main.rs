@@ -223,7 +223,9 @@ fn main() -> Result<()> {
                             cli.attempt.as_deref(),
                             cli_theme.as_deref(),
                         )?,
-                        None => ui::render_single_once(&socket_path, &run_id, cli_theme.as_deref())?,
+                        None => {
+                            ui::render_single_once(&socket_path, &run_id, cli_theme.as_deref())?
+                        }
                     };
                     println!("{rendered}");
                     Ok(())

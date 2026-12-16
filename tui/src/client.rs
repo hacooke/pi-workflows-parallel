@@ -342,11 +342,7 @@ fn decode_session_segment(value: &Value) -> Result<SessionSegmentSummary, ()> {
         .ok_or(())?
         .to_string();
     let capture_key = optional_string_field(object, "captureKey")?;
-    if kind == "child"
-        && !capture_key
-            .as_deref()
-            .is_some_and(valid_child_capture_key)
-    {
+    if kind == "child" && !capture_key.as_deref().is_some_and(valid_child_capture_key) {
         return Err(());
     }
     let attempt_id = optional_string_field(object, "attemptId")?;
@@ -392,8 +388,9 @@ fn valid_child_capture_key(key: &str) -> bool {
     if let Some(session_key) = key.strip_prefix("child-session:") {
         return valid_session_key(session_key);
     }
-    key.strip_prefix("child:")
-        .is_some_and(|attempt_id| !attempt_id.is_empty() && !attempt_id.chars().any(char::is_whitespace))
+    key.strip_prefix("child:").is_some_and(|attempt_id| {
+        !attempt_id.is_empty() && !attempt_id.chars().any(char::is_whitespace)
+    })
 }
 
 fn valid_session_key(value: &str) -> bool {
@@ -908,10 +905,12 @@ impl RemoteRuns {
         cursor: u64,
     ) {
         let mut state = self.shared.lock().unwrap();
-        state.child_page_requests.retain(|(candidate_run, segment, attempt, _), _| {
-            candidate_run != run_id
-                || (segment == &selector.segment_key && attempt == &selector.attempt_id)
-        });
+        state
+            .child_page_requests
+            .retain(|(candidate_run, segment, attempt, _), _| {
+                candidate_run != run_id
+                    || (segment == &selector.segment_key && attempt == &selector.attempt_id)
+            });
         state.child_page_requests.insert(
             (
                 run_id.to_string(),

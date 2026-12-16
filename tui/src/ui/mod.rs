@@ -643,8 +643,7 @@ fn wait_for_child_page(
     loop {
         let ready = remote.view(run_id).is_some_and(|view| {
             view.child_pages.get(selector).is_some_and(|pages| {
-                pages.unavailable.is_some()
-                    || (pages.entries.is_some() && pages.events.is_some())
+                pages.unavailable.is_some() || (pages.entries.is_some() && pages.events.is_some())
             })
         });
         if ready {
@@ -1223,7 +1222,10 @@ impl App {
             }
             let current = self.conversation_row.min(count - 1) as i64;
             let next = (current + delta).rem_euclid(count as i64) as usize;
-            (count, (next, rows.get(next).and_then(|row| row.selector.clone())))
+            (
+                count,
+                (next, rows.get(next).and_then(|row| row.selector.clone())),
+            )
         };
         let (next, selector) = next_selector;
         if next == self.conversation_row {
@@ -1315,8 +1317,12 @@ impl App {
                 );
             }
             if let Some(cursor) = event_cursor {
-                self.provider
-                    .request_child_page(&run_id, &selector, PageKind::SessionEvents, cursor);
+                self.provider.request_child_page(
+                    &run_id,
+                    &selector,
+                    PageKind::SessionEvents,
+                    cursor,
+                );
             }
         }
     }
@@ -3394,10 +3400,9 @@ fn child_conversation_inspector_lines(
         if selected == usize::MAX {
             usize::MAX
         } else {
-            pages
-                .entries
-                .as_ref()
-                .map_or(selected, |page| selected.saturating_sub(page.start as usize))
+            pages.entries.as_ref().map_or(selected, |page| {
+                selected.saturating_sub(page.start as usize)
+            })
         }
     });
     if pages.entries.is_none() || pages.events.is_none() {

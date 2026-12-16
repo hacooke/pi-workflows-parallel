@@ -1,5 +1,73 @@
 # Changelog
 
+## [0.4.0]
+
+> **Breaking: durable state reset required.** 0.4.0 changes the `state.sqlite` schema again
+> (persistent co-agent sessions add the `co_agent_sessions` table, a nullable
+> `co_agent_attempts.session_key` with one active attempt per run+sessionKey, shared persistent child
+> session segments, and a constrained session-event type vocabulary). An existing `state.sqlite`
+> from 0.3.0 or earlier is incompatible: the workflow server refuses it with the standard reset
+> instruction and leaves it untouched — there is no silent migration, and old state is never
+> reinterpreted or deleted. Before upgrading: back up `state.sqlite` together with its `-wal` and
+> `-shm` files (for example into `~/.pi/agent/workflows/backups/`), move the three files aside, then
+> start Pi Workflows to create a fresh database. Previous runs remain readable only in that backup.
+
+### Added
+
+- Pure review contract models (HCO-143): strict versioned artifact, bundle, comment, tour, brief,
+  diff metadata, and test-report contracts with canonical JSON, SHA-256 digests, revision
+  arithmetic, structured validation issues, and shared artifact vocabularies in `src/state`.
+- `humanReview()` checkpoint contract and typed response (HCO-123): a review request over the
+  existing checkpoint primitive with a bounded JSON-Schema response subset, a
+  `pi-workflows.human-review-response.v1` response carrying anchored or unanchored comments, and
+  declared deadline default settlement. Review requests persist in the existing decision blobs and
+  cannot be answered by the model-facing workflow tool.
+- Review anchor, stale-revision, atomic tour, and figure-target contracts (HCO-124), including
+  anchor resolution against review targets and rejection of stale revisions.
+- Child co-agent conversation capture (HCO-100): the child bridge records settled child turn,
+  message, assistant, and tool events to a bounded JSONL spool, and the runtime imports the valid
+  prefix into session segments, entries, events, and per-attempt entry links after the attempt
+  settles. Capture failures are isolated to segment state and never fail the run.
+- Persistent co-agent Pi sessions per role (HCO-110): opt-in node `sessionKey` creates one durable
+  `co_agent_sessions` mapping per run+sessionKey. Each attempt gets a fresh worker process,
+  terminal, prompt, and inbox key but resumes the saved Pi session file; a missing or corrupt file
+  blocks instead of silently starting fresh, an unproven predecessor close blocks before a second
+  worker spawns, and one shared `child-session:<sessionKey>` segment preserves per-attempt entry
+  ranges. Operator listings and run views report the session key, file availability, and shell-safe
+  `pi --session <file>` resume command.
+- `piw` child-session projection (HCO-101): the Rust viewer selects origin, child segments, and
+  individual child attempts in the Conversation tab, reads bounded database-only `view.page` child
+  pages, shows session identity, availability, capture status, and integrity diagnostics, links
+  co-agent steps to their child conversations, and supports
+  `piw <runId> --once --conversation <segmentKey> [--attempt <attemptId>]`.
+- Child session review, resume, retention, and privacy contracts (HCO-102): derived
+  `sessionFileAvailable` with metadata-only probes, workflow-owned `0700`/`0600` permissions,
+  bounded and redacted spool reads, import-before-purge spool cleanup across close, terminal
+  cleanup, cancellation, and state prune, and a documented manual `child-sessions` live-E2E
+  scenario. Pi session files are never created, modified, chmodded, or deleted by workflow code.
+
+### Changed
+
+- Session capture and `piw` now understand persistent-session child segments shared across
+  attempts; attempt selection filters entries and events to that attempt without mixing sibling
+  attempts or origin entries.
+- Co-agent operator and viewer reads derive session-file availability on every read instead of
+  persisting it; a missing or deleted Pi session file degrades only availability and never blocks
+  database replay or cleanup.
+- `state.sqlite` from 0.3.0 or earlier must be backed up and moved aside (with `-wal` and `-shm`);
+  the server rejects it before mutation with the reset instruction.
+
+### Fixed
+
+- Server cancellation now runs terminal co-agent cleanup (HCO-176): `run.cancel` sends a
+  cooperative cancel control frame while the run claim stays live, waits through the bounded
+  cleanup grace, and only then uses stop escalation. If the runner exits first, server fallback and
+  reconciliation run the same idempotent cleanup, close workers and attempt rows, purge the run
+  inbox, and record the cleanup evidence on the terminal event; launch-race cleanup is covered.
+- Live E2E model and provider stages are bounded with stage-and-timeout diagnostics and bounded
+  process/RPC cleanup (HCO-171). The real-model live-E2E provider phase remains tracked by HCO-177
+  and is not claimed verified in this release.
+
 ## [0.3.0]
 
 > **Breaking: durable state reset required.** 0.3.0 changes the `state.sqlite` schema (session
