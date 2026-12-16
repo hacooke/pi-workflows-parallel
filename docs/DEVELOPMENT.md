@@ -201,6 +201,18 @@ This runs real child terminals through the configured backend, resumes a Pi RPC 
 against a temporary-home server. It is a separate manual validation run, never part of automated
 tests, and any step not executed must be reported as unverified.
 
+Every bounded `test:e2e:live` wait prints a `[live-e2e]` line naming the stage and its timeout before waiting.
+The bounds are 60 s for the Pi auth check, 30 s for RPC preflight calls, 180 s for post-workflow or
+model-idle waits, 60 s for completed session capture, 30 s for abort recovery, 10 s for endpoint
+close, 75 s for retained UI clear, and unchanged 10 min bounds for long model-workflow completion and
+install/build/pack processes. A stalled stage fails with an error naming the exact stage and its
+timeout, and includes bounded Pi stderr/event tails plus the last observed state. Pi auth or
+provider error events such as rate limits and missing credit still fail immediately rather than
+waiting out a bound. The real-model phase reuses the same governed Pi session after the model-free
+workflow and must complete the preserved post-workflow turn and session capture; do not raise a
+bound to hide a stall. Real-model live runs remain manual validation, never automated tests, and any
+step not executed must be reported as unverified.
+
 Every suite writes only inside one guarded temporary root. A successful run removes that root; a
 failure preserves it for diagnosis, and `--keep` preserves it after a pass.
 
