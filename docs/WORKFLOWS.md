@@ -821,7 +821,13 @@ while the run is still active; at `completed`, `failed`, `timed_out`, or
 `cancelled` the terminal-run cleanup closes every worker the run owns, closes its
 attempt row once the worker is closed or provably gone, and purges the run inbox
 when no row is left open. A worker that cannot be closed keeps its row and its
-mailbox, and the terminal event names it with the reason. See
+mailbox, and the terminal event names it with the reason. Server-driven
+`run.cancel` sends the runner a cooperative cancel control frame while the run
+claim stays live, waits through the bounded cleanup grace, and only then uses
+the existing stop escalation; if the runner exits before engine cleanup, the
+server runs the same idempotent cleanup under its live or terminal-cleanup
+claim and records the result as `coAgentInbox` on the cancellation event before
+returning the cancel receipt. See
 [retention and cancellation](CO_AGENT.md#retention-and-cancellation).
 
 The worker always receives `workflow_status`, `message_co_agent_parent`, and
@@ -1834,9 +1840,14 @@ resume` takes a new generation and reruns only work after the last durable
   update, and submission messages return their stored receipts.
 - A start is committed as `queued` with its final run ID before the command
   reports success. Cancellation can use that run ID before its scheduled runner
-  starts. Active cancellation commits its terminal state and command receipt
-  together before runner shutdown. It cancels effects that have not started and
-  marks applying effects ambiguous for explicit recovery. `workflow status` and
+  starts. Active cancellation sends the runner a cooperative cancel control
+  frame under the live run claim, waits for the engine's bounded cleanup (or the
+  existing stop escalation), and commits the terminal state, terminal cleanup
+  evidence, and command receipt together with the runner stopped; a server
+  fallback completes the same idempotent co-agent cleanup if the runner cannot.
+  Pending, parked, and unclaimed cancellation runs that cleanup before
+  terminalizing. It cancels effects that have not started and marks applying
+  effects ambiguous for explicit recovery. `workflow status` and
   `workflow cancel` can use the run ID immediately.
 - One interactive workflow request is presented per Pi session. Other requests
   remain durable and ordered.

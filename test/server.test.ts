@@ -545,6 +545,36 @@ export default defineWorkflow({
   return workflowPath;
 }
 
+async function writeYieldingEffectWorkflow(cwd: string): Promise<string> {
+  const workflowPath = path.join(cwd, "yielding-effect.workflow.ts");
+  await fs.writeFile(
+    workflowPath,
+    `import { action, defineWorkflow, manualEffect } from ${JSON.stringify(
+      path.resolve("src/workflows/index.ts"),
+    )};
+export default defineWorkflow({
+  name: "server-yielding-effect",
+  startAt: "effect",
+  nodes: {
+    effect: action({
+      effect: manualEffect("test.server-yielding-effect"),
+      run: async ({ signal }) => {
+        await new Promise((resolve) => {
+          const finish = () => setTimeout(resolve, 500);
+          if (signal.aborted) finish();
+          else signal.addEventListener("abort", finish, { once: true });
+        });
+        return { applied: true };
+      },
+    }),
+  },
+  edges: [],
+});\n`,
+    "utf8",
+  );
+  return workflowPath;
+}
+
 async function writeCrashEffectWorkflow(
   cwd: string,
   recovery: "idempotent" | "manual",
@@ -3606,6 +3636,91 @@ export { default } from ${JSON.stringify(path.resolve("examples/workflows/echo.w
              WHERE r.run_id = ? AND e.effect_type = ?`,
           )
           .get("cancel-effect-run", "test.server-blocking-effect") as
+          | {
+              effectId: string;
+              status: string;
+              settledAt: number | null;
+              attemptOutcome: string | null;
+            }
+          | undefined;
+        expect(effect).toMatchObject({
+          status: "ambiguous",
+          attemptOutcome: "interrupted",
+        });
+        expect(effect?.settledAt).toEqual(expect.any(Number));
+        const event = store.state.connection
+          .prepare(
+            `SELECT event_type AS eventType FROM events
+             WHERE resource_id = (SELECT resource_id FROM effects WHERE effect_id = ?)`,
+          )
+          .all(effect?.effectId) as Array<{ eventType: string }>;
+        expect(event.map((record) => record.eventType)).toContain("effect.ambiguous");
+      } finally {
+        store.close();
+      }
+    } finally {
+      await server.stop();
+    }
+  }, 45_000);
+
+  it("settles cancellation dependents when a yielding effect cancels cooperatively", async () => {
+    const cwd = await makeTempDir("server-cancel-yielding-effect-project");
+    const databasePath = path.join(
+      await makeTempDir("server-cancel-yielding-effect-state"),
+      "state.sqlite",
+    );
+    const workflowPath = await writeYieldingEffectWorkflow(cwd);
+    const server = new WorkflowServer({ databasePath, claimPollMs: 10 });
+    const client = new WorkflowClient({ databasePath, clientId: "cancel-yielding-effect-client" });
+    await server.start();
+    try {
+      await startRun({ client, cwd, workflowPath, runId: "cancel-yielding-effect-run" });
+      await waitUntil(() => {
+        const store = new WorkflowRunQueueStore(databasePath, {
+          readOnly: true,
+          global: true,
+        });
+        try {
+          const effect = store.state.connection
+            .prepare(
+              `SELECT e.status FROM effects e
+               JOIN runs r ON r.resource_id = e.source_resource_id
+               WHERE r.run_id = ? AND e.effect_type = ?`,
+            )
+            .get("cancel-yielding-effect-run", "test.server-yielding-effect") as
+            | { status: string }
+            | undefined;
+          return effect?.status === "applying";
+        } finally {
+          store.close();
+        }
+      }, 30_000);
+
+      await expect(
+        client.request({
+          operation: "run.cancel",
+          runId: "cancel-yielding-effect-run",
+          requestId: "cancel-yielding-effect-request",
+          idempotencyKey: "cancel-yielding-effect-request",
+        }),
+      ).resolves.toMatchObject({
+        outcome: "accepted",
+        receipt: { runId: "cancel-yielding-effect-run", status: "cancelled" },
+      });
+
+      const store = new WorkflowRunQueueStore(databasePath, { readOnly: true, global: true });
+      try {
+        expect(store.getWorkflowRun("cancel-yielding-effect-run")?.status).toBe("cancelled");
+        const effect = store.state.connection
+          .prepare(
+            `SELECT e.effect_id AS effectId, e.status, e.settled_at AS settledAt,
+                    a.outcome AS attemptOutcome
+             FROM effects e
+             JOIN runs r ON r.resource_id = e.source_resource_id
+             JOIN effect_attempts a ON a.effect_id = e.effect_id
+             WHERE r.run_id = ? AND e.effect_type = ?`,
+          )
+          .get("cancel-yielding-effect-run", "test.server-yielding-effect") as
           | {
               effectId: string;
               status: string;

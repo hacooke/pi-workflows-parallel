@@ -80,6 +80,7 @@ import {
   type CoAgentRunClaim,
   type CoAgentWorkerProof,
 } from "../state/co-agent.js";
+import { CO_AGENT_RUN_CLEANUP_SCHEMA } from "../state/co-agent.js";
 import { StateDatabase, workflowStatePath } from "../state/database.js";
 import { canonicalJson, type JsonValue } from "../state/json.js";
 import { resourceIdFor } from "../state/mutation.js";
@@ -90,6 +91,7 @@ import {
 } from "../state/prune.js";
 import { recordViewerDeltas } from "../state/viewer.js";
 import { workflowMessageIdFor } from "../state/workflow-messages.js";
+import type { CoAgentClient } from "../workflows/co-agent/client.js";
 import { humanDecisionChannelRequest } from "../workflows/decision-presentation.js";
 import { workflowStateViolations } from "../workflows/diagnostics.js";
 import { errorMessage, isClaimLostError } from "../workflows/errors.js";
@@ -192,6 +194,23 @@ const RESOURCE_MANAGER_CLAIM_LEASE_MS = 120_000;
 const RESOURCE_MANAGER_RENEW_MS = 30_000;
 const DEFAULT_MAX_RUNNERS = 4;
 const DEFAULT_RESOURCE_MANAGER_TIMEOUT_MS = 60_000;
+// Covers the co-agent abort cleanup grace plus the terminal teardown join, with
+// margin, before the server escalates to the existing stop path.
+const DEFAULT_RUNNER_CANCEL_GRACE_MS = 135_000;
+const TERMINAL_QUEUE_STATUSES: ReadonlySet<string> = new Set(["done", "failed", "cancelled"]);
+const TERMINAL_WORKFLOW_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "timed_out",
+  "cancelled",
+]);
+const TERMINAL_WORKFLOW_EVENTS: ReadonlySet<string> = new Set([
+  "run_completed",
+  "run_failed",
+  "run_interrupted",
+  "run_timed_out",
+  "run_cancelled",
+]);
 
 export type WorkflowServerOptions = {
   /** Retained for callers; the server itself is global to the state database. */
@@ -209,6 +228,10 @@ export type WorkflowServerOptions = {
   runClaimLeaseMs?: number;
   runnerEntryPath?: string;
   runnerStartupTimeoutMs?: number;
+  /** Grace for cooperative runner cancellation before the supervisor stop fallback. */
+  runnerCancelGraceMs?: number;
+  /** Injected co-agent transport for server-side terminal cleanup in tests. */
+  coAgentClient?: CoAgentClient;
   resourceRunnerEntryPath?: string;
   channelAdapterEntryPath?: string;
   onLog?: (message: string) => void;
@@ -226,6 +249,8 @@ type ActiveRun = {
   control?: "cancel" | "pause" | "handoff";
   claimLost?: boolean;
   contentDigests: Set<string>;
+  /** Resolves when the in-flight cancel operation has finished its cleanup and terminalization. */
+  cancelCompletion?: Promise<void>;
 };
 
 type ClientSubscription = {
@@ -324,6 +349,11 @@ export class WorkflowServer {
   private readonly activationTasks = new Map<string, Promise<void>>();
   private readonly maintenanceCommands = new Map<string, Promise<ClientResponse>>();
   private readonly pendingRunClaims = new Map<string, string>();
+  private readonly missingSubmissionFailures = new Map<string, Promise<void>>();
+  private readonly runCancellations = new Map<
+    string,
+    Promise<Omit<ClientResponse, "schema" | "type" | "requestId">>
+  >();
   private readonly blockedRuns = new Set<string>();
   private readonly pendingTerminalMessageReconciliations = new Set<string>();
   private readonly sessionCoordinators = new Map<string, SessionCoordinator>();
@@ -368,7 +398,9 @@ export class WorkflowServer {
     this.socketPath = clientSocketPath(this.databasePath);
     this.lockPath = path.join(this.stateDirectory, "server.lock.json");
     this.state = new StateDatabase({ filePath: this.databasePath });
-    this.serverState = new ServerStateStore(this.databasePath, { state: this.state });
+    this.serverState = new ServerStateStore(this.databasePath, {
+      state: this.state,
+    });
     this.recovery = new WorkflowRecovery(this.state);
     this.queue = new WorkflowRunQueueStore(this.databasePath, {
       state: this.state,
@@ -496,9 +528,14 @@ export class WorkflowServer {
     this.pendingRunClaims.clear();
     await Promise.allSettled(
       [...this.activeRuns.values()].map(async (active) => {
-        active.control = "handoff";
+        if (active.control !== "cancel") active.control = "handoff";
         await active.supervisor.stop("orphaned");
-        this.queue.parkWorkflowRun({ runId: active.record.runId, claimToken: active.claimToken });
+        if (active.control !== "cancel") {
+          this.queue.parkWorkflowRun({
+            runId: active.record.runId,
+            claimToken: active.claimToken,
+          });
+        }
       }),
     );
     await Promise.allSettled(
@@ -508,7 +545,10 @@ export class WorkflowServer {
         if (!active.settled) {
           active.store.requeueClaim(
             active.claim,
-            { availableAt: new Date().toISOString(), error: "Workflow server stopped" },
+            {
+              availableAt: new Date().toISOString(),
+              error: "Workflow server stopped",
+            },
             new Date().toISOString(),
           );
         }
@@ -523,6 +563,7 @@ export class WorkflowServer {
     this.activeChannels.clear();
     await Promise.allSettled(this.activationTasks.values());
     await Promise.allSettled(this.maintenanceCommands.values());
+    await Promise.allSettled(this.missingSubmissionFailures.values());
     if (this.automaticStatePruneTask !== null) {
       await Promise.allSettled([this.automaticStatePruneTask]);
     }
@@ -630,7 +671,8 @@ export class WorkflowServer {
           this.options.serverLeaseMs ?? SERVER_LEASE_MS,
         );
         for (const active of this.activeRuns.values()) {
-          if (active.control !== undefined || active.exiting) continue;
+          if (active.control === "handoff" || active.control === "pause" || active.exiting)
+            continue;
           if (
             !this.queue.renewWorkflowRunClaim({
               runId: active.record.runId,
@@ -828,7 +870,9 @@ export class WorkflowServer {
       switch (request.operation) {
         case "view.runs.watch":
           this.addSubscription(connection, request, "runs");
-          return clientResponse(request.requestId, "accepted", { subscribed: true });
+          return clientResponse(request.requestId, "accepted", {
+            subscribed: true,
+          });
         case "view.runs.page": {
           const payload = requireRecord(request.payload, "view.runs.page payload");
           const revision = requireString(payload.revision, "revision");
@@ -870,7 +914,9 @@ export class WorkflowServer {
             );
           }
           this.addSubscription(connection, request, "run", runId);
-          return clientResponse(request.requestId, "accepted", { subscribed: true });
+          return clientResponse(request.requestId, "accepted", {
+            subscribed: true,
+          });
         }
         case "view.session.watch": {
           const payload = requireRecord(request.payload, "view.session.watch payload");
@@ -903,7 +949,9 @@ export class WorkflowServer {
           // A node-window change is part of the subscription, so it must arrive
           // as a fresh snapshot instead of waiting for the next publish poll.
           this.publishViews();
-          return clientResponse(request.requestId, "accepted", { subscribed: true });
+          return clientResponse(request.requestId, "accepted", {
+            subscribed: true,
+          });
         }
         case "view.session.window": {
           const payload = requireRecord(request.payload, "view.session.window payload");
@@ -918,12 +966,16 @@ export class WorkflowServer {
           // The same window can repeat, and the next publish poll must not be
           // the reason a scrolled widget waits for its rows.
           this.publishViews();
-          return clientResponse(request.requestId, "accepted", { subscribed: true });
+          return clientResponse(request.requestId, "accepted", {
+            subscribed: true,
+          });
         }
         case "view.run.unwatch": {
           const payload = requireRecord(request.payload, "view.run.unwatch payload");
           connection.subscriptions.delete(requireString(payload.subscriptionId, "subscriptionId"));
-          return clientResponse(request.requestId, "accepted", { subscribed: false });
+          return clientResponse(request.requestId, "accepted", {
+            subscribed: false,
+          });
         }
         case "view.page": {
           const payload = requireRecord(request.payload, "view.page payload");
@@ -1031,6 +1083,11 @@ export class WorkflowServer {
             this.recoverDecisionChannel(request, session.targetSessionId),
           );
         }
+        case "run.cancel":
+          return await this.executeDurableCommand(
+            request,
+            async () => await this.cancelRunOperations(request),
+          );
         case "run.restart":
         case "interaction.update":
         case "checkpoint.answer":
@@ -1136,11 +1193,13 @@ export class WorkflowServer {
   /**
    * Operator close of one co-agent attempt (HCO-80).
    *
-   * The close writes only the durable row, never a worker: the server has no
-   * backend command and never opens the transport state root. The safety rule
-   * lives in the shared receipt module, and the store adds the second gate, so a
-   * claimed run or a live attempt is refused instead of silently closed. The
-   * command is durable and idempotent, so a retried close reports the same row.
+   * The close writes only the durable row, never a worker: this operator close
+   * path runs no backend command and never opens the transport state root.
+   * (Server terminal cleanup and cancellation reconciliation lazy-load the
+   * transport separately.) The safety rule lives in the shared receipt module,
+   * and the store adds the second gate, so a claimed run or a live attempt is
+   * refused instead of silently closed. The command is durable and idempotent,
+   * so a retried close reports the same row.
    */
   private async closeCoAgentAttempt(request: ClientRequest): Promise<ClientResponse> {
     return await this.executeMaintenanceCommand(request, async () => {
@@ -1520,7 +1579,9 @@ export class WorkflowServer {
     runId: string,
     runStatus: WorkflowRunStatus,
   ): { openAttemptCount: number; purgeUnblocked: boolean } {
-    const openAttemptCount = this.runStore.listCoAgentAttempts(runId, { openOnly: true }).length;
+    const openAttemptCount = this.runStore.listCoAgentAttempts(runId, {
+      openOnly: true,
+    }).length;
     return {
       openAttemptCount,
       purgeUnblocked: coAgentPurgeUnblocked(runStatus, openAttemptCount),
@@ -1540,6 +1601,16 @@ export class WorkflowServer {
   private async executeMaintenanceCommand(
     request: ClientRequest,
     operation: () => Promise<JsonValue>,
+  ): Promise<ClientResponse> {
+    return await this.executeDurableCommand(request, async () => ({
+      outcome: "accepted",
+      receipt: await operation(),
+    }));
+  }
+
+  private async executeDurableCommand(
+    request: ClientRequest,
+    operation: () => Promise<Omit<ClientResponse, "schema" | "type" | "requestId">>,
   ): Promise<ClientResponse> {
     const adopted = this.serverState.adoptCommand(request);
     if (adopted !== undefined) return adopted;
@@ -1570,7 +1641,7 @@ export class WorkflowServer {
     const execution = (async (): Promise<ClientResponse> => {
       let result: Omit<ClientResponse, "schema" | "type" | "requestId">;
       try {
-        result = { outcome: "accepted", receipt: await operation() };
+        result = await operation();
       } catch (error) {
         result = { outcome: "rejected", error: errorMessage(error) };
       }
@@ -1932,38 +2003,68 @@ export class WorkflowServer {
               isObjectRecord(candidate.content.details) &&
               candidate.content.details.reason === "reminder",
           ).length;
+        if (reminders >= MAX_SUBMISSION_REMINDERS) {
+          if (this.activeRuns.has(request.runId) || this.pendingRunClaims.has(request.runId))
+            continue;
+          this.scheduleMissingSubmissionFailure(request.runId);
+          continue;
+        }
         this.state.transaction(() => {
-          if (reminders >= MAX_SUBMISSION_REMINDERS) {
-            if (this.activeRuns.has(request.runId) || this.pendingRunClaims.has(request.runId))
-              return;
-            const claimToken = randomUUID();
-            const claimed = this.queue.claimWorkflowRunForControl({
-              runId: request.runId,
-              runnerId: this.serverId,
-              claimToken,
-              leaseMs: this.runClaimLeaseMs,
-            });
-            if (claimed === undefined) return;
-            if (
-              !this.queue.failWorkflowRun({
-                runId: request.runId,
-                claimToken,
-                errorCode: "missingSubmission",
-                errorMessage: `Workflow step ended without its required result after ${MAX_SUBMISSION_REMINDERS} reminders. Inspect accepted work before requesting continuation.`,
-              })
-            )
-              throw new Error("Missing-submission failure lost its run claim");
-          } else {
-            this.serverState.ensureInteractionMessage(
-              request,
-              "reminder",
-              Date.now(),
-              turn.workflowTurnId,
-            );
-          }
+          this.serverState.ensureInteractionMessage(
+            request,
+            "reminder",
+            Date.now(),
+            turn.workflowTurnId,
+          );
         });
         this.tryEnsureTerminalWorkflowMessage(request.runId);
       }
+    }
+  }
+
+  private scheduleMissingSubmissionFailure(runId: string): void {
+    if (this.stopping || this.missingSubmissionFailures.has(runId)) return;
+    let task: Promise<void> | undefined;
+    task = this.failMissingSubmissionRun(runId)
+      .catch((error: unknown) => {
+        this.log(`missing-submission failure failed for ${runId}: ${errorMessage(error)}`);
+      })
+      .finally(() => {
+        if (task !== undefined && this.missingSubmissionFailures.get(runId) === task) {
+          this.missingSubmissionFailures.delete(runId);
+        }
+      });
+    this.missingSubmissionFailures.set(runId, task);
+  }
+
+  private async failMissingSubmissionRun(runId: string): Promise<void> {
+    const claimToken = randomUUID();
+    const claimed = this.queue.claimWorkflowRunForControl({
+      runId,
+      runnerId: this.serverId,
+      claimToken,
+      leaseMs: Math.max(this.runClaimLeaseMs, this.runnerCancelGraceMs + 30_000),
+    });
+    if (claimed === undefined) return;
+    try {
+      const cleanup = await this.runWithControlClaim(
+        runId,
+        claimToken,
+        async () => await this.finalizeServerCoAgentCleanup(runId),
+      );
+      if (
+        !this.queue.failWorkflowRun({
+          runId,
+          claimToken,
+          errorCode: "missingSubmission",
+          errorMessage: `Workflow step ended without its required result after ${MAX_SUBMISSION_REMINDERS} reminders. Inspect accepted work before requesting continuation.`,
+          ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+        })
+      )
+        throw new Error("Missing-submission failure lost its run claim");
+      this.tryEnsureTerminalWorkflowMessage(runId);
+    } finally {
+      if (this.controlClaims.get(runId) === claimToken) this.controlClaims.delete(runId);
     }
   }
 
@@ -2176,58 +2277,7 @@ export class WorkflowServer {
           ? { outcome: "notFound", error: `Workflow run not found: ${runId}` }
           : { outcome: "accepted", receipt: run as unknown as JsonValue };
       }
-      case "run.cancel": {
-        const runId = requireRunId(request);
-        if (this.recovery.root(runId) === runId) {
-          const children = this.state.connection
-            .prepare(
-              "SELECT run_id AS runId FROM runs WHERE recovery_root_run_id = ? AND status IN ('queued', 'running', 'waiting')",
-            )
-            .all(runId) as { runId: string }[];
-          for (const child of children)
-            this.executeOperation({ ...request, runId: child.runId }, afterCommit, connection);
-        }
-        const existing = this.queue.getWorkflowRun(runId);
-        if (existing !== undefined && ["done", "failed", "cancelled"].includes(existing.status)) {
-          this.recovery.cancel(runId);
-          return {
-            outcome: "accepted",
-            receipt: { runId, status: existing.status, recovery: "cancelled" },
-          };
-        }
-        this.recovery.cancel(runId);
-        const active = this.activeRuns.get(runId);
-        if (active !== undefined) {
-          if (
-            !this.queue.cancelWorkflowRun({
-              runId: active.record.runId,
-              // Handoff has already released this runner's claim. The queue's
-              // unclaimed path still rejects a different live owner atomically.
-              ...(active.control === "handoff" ? {} : { claimToken: active.claimToken }),
-            })
-          ) {
-            return { outcome: "claimLost", error: "Run claim was lost before cancellation" };
-          }
-          active.control = "cancel";
-          afterCommit.push(() => this.tryEnsureTerminalWorkflowMessage(runId));
-          afterCommit.push(() => void active.supervisor.stop("cancelled"));
-          return { outcome: "accepted", receipt: { runId, status: "cancelled" } };
-        }
-        const pendingClaim = this.pendingRunClaims.get(runId);
-        if (pendingClaim !== undefined) {
-          if (!this.queue.cancelWorkflowRun({ runId, claimToken: pendingClaim })) {
-            return { outcome: "claimLost", error: "Run claim was lost before cancellation" };
-          }
-          this.clearPendingStart(runId, pendingClaim);
-          afterCommit.push(() => this.tryEnsureTerminalWorkflowMessage(runId));
-          return { outcome: "accepted", receipt: { runId, status: "cancelled" } };
-        }
-        const cancelled = this.queue.cancelWorkflowRun({ runId });
-        if (cancelled) afterCommit.push(() => this.tryEnsureTerminalWorkflowMessage(runId));
-        return cancelled
-          ? { outcome: "accepted", receipt: { runId, status: "cancelled" } }
-          : { outcome: "rejected", error: "Run has a live owner or is already terminal" };
-      }
+
       case "run.pause": {
         const runId = requireRunId(request);
         const active = this.activeRuns.get(runId);
@@ -2260,7 +2310,10 @@ export class WorkflowServer {
               : { outcome: "rejected", error: "Run handoff is not pausable" };
           }
           if (active.control !== undefined) {
-            return { outcome: "rejected", error: `Run is already handling ${active.control}` };
+            return {
+              outcome: "rejected",
+              error: `Run is already handling ${active.control}`,
+            };
           }
           this.commitActivePause(active);
           active.control = "pause";
@@ -2294,7 +2347,12 @@ export class WorkflowServer {
         const runId = requireRunId(request);
         const resumedInteraction = this.state.transaction(() => {
           const now = Date.now();
-          if (!this.queue.resumePausedInteraction({ runId, now: new Date(now).toISOString() })) {
+          if (
+            !this.queue.resumePausedInteraction({
+              runId,
+              now: new Date(now).toISOString(),
+            })
+          ) {
             return false;
           }
           const coordinator = this.sessionCoordinators.get(
@@ -2353,7 +2411,10 @@ export class WorkflowServer {
         const retained = this.views.clearTerminal(session.targetSessionId, request.runId);
         return retained === null
           ? { outcome: "adopted", receipt: { cleared: false } }
-          : { outcome: "accepted", receipt: { cleared: true, runId: retained } };
+          : {
+              outcome: "accepted",
+              receipt: { cleared: true, runId: retained },
+            };
       }
       case "run.restart":
         return this.restartRun(
@@ -2404,6 +2465,7 @@ export class WorkflowServer {
       case "state.verify":
       case "state.backup":
       case "state.prune":
+      case "run.cancel":
       case "coAgent.list":
       case "coAgent.close":
       case "coAgent.adopt":
@@ -2420,16 +2482,25 @@ export class WorkflowServer {
     const sourceRunId = requireRunId(request);
     const source = this.queue.getWorkflowRun(sourceRunId);
     if (source === undefined) {
-      return { outcome: "notFound", error: `Workflow run not found: ${sourceRunId}` };
+      return {
+        outcome: "notFound",
+        error: `Workflow run not found: ${sourceRunId}`,
+      };
     }
     if (
       source.originSessionId !== session.targetSessionId ||
       source.executionMode !== "interactive"
     ) {
-      return { outcome: "rejected", error: "Workflow run belongs to another Pi session" };
+      return {
+        outcome: "rejected",
+        error: "Workflow run belongs to another Pi session",
+      };
     }
     if (!["done", "failed", "cancelled"].includes(source.status)) {
-      return { outcome: "rejected", error: "Restart requires an exact terminal run" };
+      return {
+        outcome: "rejected",
+        error: "Restart requires an exact terminal run",
+      };
     }
     const unsettledEffect = this.state.connection
       .prepare(
@@ -2478,7 +2549,10 @@ export class WorkflowServer {
       )
       .get(sourceRunId) as { definitionHash?: Buffer } | undefined;
     if (!Buffer.isBuffer(definition?.definitionHash)) {
-      return { outcome: "rejected", error: "Workflow definition snapshot is missing" };
+      return {
+        outcome: "rejected",
+        error: "Workflow definition snapshot is missing",
+      };
     }
     const runId = `restart-${createHash("sha256")
       .update(canonicalJson([sourceRunId, parentRunRevision]))
@@ -2521,7 +2595,10 @@ export class WorkflowServer {
   ): Omit<ClientResponse, "schema" | "type" | "requestId"> {
     const runId = requireRunId(request);
     if (this.runStore.originSessionId(runId) !== session.targetSessionId) {
-      return { outcome: "rejected", error: "Workflow run belongs to another Pi session" };
+      return {
+        outcome: "rejected",
+        error: "Workflow run belongs to another Pi session",
+      };
     }
     const payload = requireRecord(request.payload, "followUp.queue payload");
     const result = this.runStore.queueFollowUp({
@@ -2549,7 +2626,10 @@ export class WorkflowServer {
   ): Omit<ClientResponse, "schema" | "type" | "requestId"> {
     const runId = requireRunId(request);
     if (this.runStore.originSessionId(runId) !== session.targetSessionId) {
-      return { outcome: "rejected", error: "Workflow run belongs to another Pi session" };
+      return {
+        outcome: "rejected",
+        error: "Workflow run belongs to another Pi session",
+      };
     }
     const payload = requireRecord(request.payload, "followUp.remove payload");
     const followUp = this.runStore.removeFollowUp({
@@ -2560,7 +2640,11 @@ export class WorkflowServer {
     });
     return {
       outcome: "accepted",
-      receipt: { runId, followUpId: followUp.followUpId, state: followUp.state },
+      receipt: {
+        runId,
+        followUpId: followUp.followUpId,
+        state: followUp.state,
+      },
     };
   }
 
@@ -2716,7 +2800,10 @@ export class WorkflowServer {
       projectPath,
     });
     if (request.operation === "resourceManager.list") {
-      return { outcome: "accepted", receipt: store.listResources() as unknown as JsonValue };
+      return {
+        outcome: "accepted",
+        receipt: store.listResources() as unknown as JsonValue,
+      };
     }
     const resourceManager = requireString(payload.resourceManager, "resourceManager");
     const key = requireString(payload.key, "key");
@@ -2724,7 +2811,10 @@ export class WorkflowServer {
     if (request.operation === "resourceManager.get") {
       const resource = store.getResource(ref);
       return resource === undefined
-        ? { outcome: "notFound", error: `Managed resource not found: ${resourceManager}/${key}` }
+        ? {
+            outcome: "notFound",
+            error: `Managed resource not found: ${resourceManager}/${key}`,
+          }
         : { outcome: "accepted", receipt: resource as unknown as JsonValue };
     }
     if (request.operation === "resourceManager.apply") {
@@ -2755,7 +2845,12 @@ export class WorkflowServer {
           error: "ResourceManager source changed before apply committed",
         };
       }
-      const resource = store.putResource({ resourceManager, key, spec, initialStatus });
+      const resource = store.putResource({
+        resourceManager,
+        key,
+        spec,
+        initialStatus,
+      });
       return { outcome: "accepted", receipt: resource as unknown as JsonValue };
     }
     const existing = store.getResource(ref);
@@ -3002,7 +3097,10 @@ export class WorkflowServer {
       };
     }
     if (interaction.kind !== "checkpoint") {
-      return { outcome: "rejected", error: "Only an ordinary checkpoint accepts an answer" };
+      return {
+        outcome: "rejected",
+        error: "Only an ordinary checkpoint accepts an answer",
+      };
     }
     const runId = interaction.runId;
     if (
@@ -3044,7 +3142,10 @@ export class WorkflowServer {
       interaction.targetSessionId !== payload.targetSessionId ||
       (command.runId !== undefined && interaction.runId !== command.runId)
     ) {
-      return { outcome: "notFound", error: `Decision request not found: ${requestId}` };
+      return {
+        outcome: "notFound",
+        error: `Decision request not found: ${requestId}`,
+      };
     }
     if (this.queue.isWorkflowRunPaused(interaction.runId)) {
       return { outcome: "conflict", error: "Workflow run is paused" };
@@ -3085,7 +3186,10 @@ export class WorkflowServer {
       idempotencyKey: options.idempotencyKey,
     });
     if (accepted.status === "conflict") {
-      return { outcome: "conflict", error: "Another human decision answer already won" };
+      return {
+        outcome: "conflict",
+        error: "Another human decision answer already won",
+      };
     }
     this.serverState.submitInteraction({
       requestId: options.interaction.requestId,
@@ -3109,6 +3213,383 @@ export class WorkflowServer {
 
   private scheduleInteractionResume(afterCommit: Array<() => void>): void {
     afterCommit.push(() => void this.claimOne());
+  }
+
+  private async cancelRunOperations(
+    request: ClientRequest,
+  ): Promise<Omit<ClientResponse, "schema" | "type" | "requestId">> {
+    const runId = requireRunId(request);
+    if (this.recovery.root(runId) === runId) {
+      const children = this.state.connection
+        .prepare(
+          "SELECT run_id AS runId FROM runs WHERE recovery_root_run_id = ? AND status IN ('queued', 'running', 'waiting')",
+        )
+        .all(runId) as { runId: string }[];
+      for (const child of children) await this.cancelRunDeduped(child.runId);
+    }
+    return await this.cancelRunDeduped(runId);
+  }
+
+  private async cancelRunDeduped(
+    runId: string,
+  ): Promise<Omit<ClientResponse, "schema" | "type" | "requestId">> {
+    const prior = this.runCancellations.get(runId);
+    if (prior !== undefined) return await prior;
+    let task: Promise<Omit<ClientResponse, "schema" | "type" | "requestId">>;
+    task = this.cancelRunById(runId).finally(() => {
+      if (this.runCancellations.get(runId) === task) this.runCancellations.delete(runId);
+    });
+    this.runCancellations.set(runId, task);
+    return await task;
+  }
+
+  private async cancelRunById(
+    runId: string,
+  ): Promise<Omit<ClientResponse, "schema" | "type" | "requestId">> {
+    const existing = this.queue.getWorkflowRun(runId);
+    if (existing !== undefined && TERMINAL_QUEUE_STATUSES.has(existing.status)) {
+      this.recovery.cancel(runId);
+      const cleanup = await this.reconcileTerminalCoAgentCleanup(runId);
+      if (
+        cleanup !== undefined &&
+        this.shouldRecordTerminalCoAgentCleanupEvidence(runId, cleanup)
+      ) {
+        this.recordTerminalCoAgentCleanupEvidence(runId, cleanup);
+      }
+      return {
+        outcome: "accepted",
+        receipt: {
+          runId,
+          status: existing.status,
+          recovery: "cancelled",
+          ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+        },
+      };
+    }
+    this.recovery.cancel(runId);
+    const active = this.activeRuns.get(runId);
+    if (active !== undefined) return await this.cancelActiveRun(active);
+    const pendingClaim = this.pendingRunClaims.get(runId);
+    if (pendingClaim !== undefined) this.clearPendingStart(runId, pendingClaim);
+    return await this.cancelUnclaimedRun(runId);
+  }
+
+  private async cancelUnclaimedRun(
+    runId: string,
+  ): Promise<Omit<ClientResponse, "schema" | "type" | "requestId">> {
+    const claimToken = randomUUID();
+    const claimed = this.queue.claimWorkflowRunForControl({
+      runId,
+      runnerId: this.serverId,
+      claimToken,
+      leaseMs: Math.max(this.runClaimLeaseMs, this.runnerCancelGraceMs + 30_000),
+    });
+    if (claimed === undefined) {
+      const terminal = this.acceptedTerminalCancel(runId);
+      if (terminal !== undefined) return terminal;
+      const cancelled = this.queue.cancelWorkflowRun({ runId });
+      if (cancelled) {
+        this.tryEnsureTerminalWorkflowMessage(runId);
+        return { outcome: "accepted", receipt: { runId, status: "cancelled" } };
+      }
+      return {
+        outcome: "rejected",
+        error: "Run has a live owner or is already terminal",
+      };
+    }
+    try {
+      const cleanup = await this.runWithControlClaim(
+        runId,
+        claimToken,
+        async () => await this.finalizeServerCoAgentCleanup(runId),
+      );
+      const cancelled = this.queue.cancelWorkflowRun({
+        runId,
+        claimToken,
+        ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+      });
+      if (!cancelled) {
+        const terminal = this.acceptedTerminalCancel(runId, cleanup);
+        if (terminal !== undefined) return terminal;
+        const stale = this.queue.cancelWorkflowRun({
+          runId,
+          ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+        });
+        if (!stale) {
+          return {
+            outcome: "claimLost",
+            error: "Run claim was lost before cancellation",
+          };
+        }
+      }
+      this.tryEnsureTerminalWorkflowMessage(runId);
+      return {
+        outcome: "accepted",
+        receipt: {
+          runId,
+          status: "cancelled",
+          ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+        },
+      };
+    } finally {
+      if (this.controlClaims.get(runId) === claimToken) this.controlClaims.delete(runId);
+    }
+  }
+
+  private async cancelActiveRun(
+    active: ActiveRun,
+  ): Promise<Omit<ClientResponse, "schema" | "type" | "requestId">> {
+    const runId = active.record.runId;
+    if (active.control === "handoff" || active.control === "pause") {
+      try {
+        await active.supervisor.stop("cancelled");
+      } catch (error) {
+        this.log(`${active.control} runner stop failed for ${runId}: ${errorMessage(error)}`);
+      }
+      const terminal = this.acceptedTerminalCancel(runId);
+      if (terminal !== undefined) return terminal;
+      return await this.cancelUnclaimedRun(runId);
+    }
+    active.control = "cancel";
+    let resolveCompletion: () => void = () => undefined;
+    const completion = new Promise<void>((resolve) => {
+      resolveCompletion = resolve;
+    });
+    active.cancelCompletion = completion;
+    try {
+      try {
+        await active.supervisor.cancel(
+          this.hasCoAgentAttempts(runId)
+            ? this.runnerCancelGraceMs
+            : Math.min(this.runnerCancelGraceMs, 2_000),
+        );
+      } catch (error) {
+        this.log(`runner cancel failed for ${runId}: ${errorMessage(error)}`);
+        await active.supervisor.stop("cancelled").catch(() => undefined);
+      }
+      return await this.completeActiveRunCancel(active);
+    } finally {
+      resolveCompletion();
+    }
+  }
+
+  private async completeActiveRunCancel(
+    active: ActiveRun,
+  ): Promise<Omit<ClientResponse, "schema" | "type" | "requestId">> {
+    const runId = active.record.runId;
+    const durable = this.runStore.readRunState(runId);
+    const evidence = this.terminalCoAgentCleanupEvidence(runId);
+    const queueRecord = this.queue.getWorkflowRun(runId);
+    if (
+      durable !== null &&
+      TERMINAL_WORKFLOW_STATUSES.has(durable.status) &&
+      queueRecord !== undefined &&
+      TERMINAL_QUEUE_STATUSES.has(queueRecord.status)
+    ) {
+      let cleanup = evidence;
+      if (
+        durable.status === "cancelled" &&
+        cleanup === undefined &&
+        this.hasCoAgentAttempts(runId)
+      ) {
+        cleanup = await this.runWithControlClaim(runId, active.claimToken, async () => {
+          this.runStore.synchronizeRevision(runId);
+          return await this.finalizeServerCoAgentCleanup(runId);
+        });
+        if (cleanup !== undefined) this.recordTerminalCoAgentCleanupEvidence(runId, cleanup);
+      }
+      this.tryEnsureTerminalWorkflowMessage(runId);
+      return {
+        outcome: "accepted",
+        receipt: {
+          runId,
+          status: queueRecord.status,
+          ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+        },
+      };
+    }
+    const cleanup = await this.runWithControlClaim(runId, active.claimToken, async () => {
+      this.runStore.synchronizeRevision(runId);
+      return await this.finalizeServerCoAgentCleanup(runId);
+    });
+    const cancelled = this.queue.cancelWorkflowRun({
+      runId,
+      claimToken: active.claimToken,
+      ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+    });
+    if (!cancelled) {
+      const terminal = this.acceptedTerminalCancel(runId, cleanup ?? evidence);
+      if (terminal !== undefined) return terminal;
+      const stale = this.queue.cancelWorkflowRun({
+        runId,
+        ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+      });
+      if (!stale) {
+        return {
+          outcome: "claimLost",
+          error: "Run claim was lost before cancellation",
+        };
+      }
+    }
+    this.tryEnsureTerminalWorkflowMessage(runId);
+    return {
+      outcome: "accepted",
+      receipt: {
+        runId,
+        status: "cancelled",
+        ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+      },
+    };
+  }
+
+  private acceptedTerminalCancel(
+    runId: string,
+    cleanup?: JsonValue,
+  ): Omit<ClientResponse, "schema" | "type" | "requestId"> | undefined {
+    const existing = this.queue.getWorkflowRun(runId);
+    if (existing === undefined || !TERMINAL_QUEUE_STATUSES.has(existing.status)) {
+      return undefined;
+    }
+    return {
+      outcome: "accepted",
+      receipt: {
+        runId,
+        status: existing.status,
+        ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
+      },
+    };
+  }
+
+  private async runWithControlClaim<T>(
+    runId: string,
+    claimToken: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.controlClaims.get(runId);
+    this.controlClaims.set(runId, claimToken);
+    try {
+      return await operation();
+    } finally {
+      if (previous === undefined) this.controlClaims.delete(runId);
+      else this.controlClaims.set(runId, previous);
+    }
+  }
+
+  private get runnerCancelGraceMs(): number {
+    return this.options.runnerCancelGraceMs ?? DEFAULT_RUNNER_CANCEL_GRACE_MS;
+  }
+
+  private hasCoAgentAttempts(runId: string): boolean {
+    return (
+      this.state.connection
+        .prepare("SELECT 1 AS present FROM co_agent_attempts WHERE run_id = ? LIMIT 1")
+        .get(runId) !== undefined
+    );
+  }
+
+  private terminalCoAgentCleanupEvidence(runId: string): JsonValue | undefined {
+    const run = this.runStore.readRun(runId, { includeTrace: true });
+    const events = run?.traceEvents ?? [];
+    let terminal: { seq: number; value: JsonValue } | undefined;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event === undefined || !TERMINAL_WORKFLOW_EVENTS.has(event.type)) continue;
+      const payload = event.payload;
+      if (isObjectRecord(payload) && Object.hasOwn(payload, "coAgentInbox")) {
+        terminal = { seq: event.seq, value: payload.coAgentInbox as JsonValue };
+      }
+      break;
+    }
+    const reconciliation = this.state.connection
+      .prepare(
+        `SELECT e.resource_revision AS seq, e.payload_hash AS payloadHash
+         FROM events e JOIN runs r ON r.resource_id = e.resource_id
+         WHERE r.run_id = ? AND e.event_type = 'run.co_agent_terminal_cleanup'
+         ORDER BY e.event_seq DESC LIMIT 1`,
+      )
+      .get(runId);
+    if (
+      isObjectRecord(reconciliation) &&
+      Buffer.isBuffer(reconciliation.payloadHash) &&
+      typeof reconciliation.seq === "number"
+    ) {
+      const payload = this.state.readJson(reconciliation.payloadHash);
+      if (isObjectRecord(payload) && Object.hasOwn(payload, "coAgentInbox")) {
+        const value = payload.coAgentInbox as JsonValue;
+        if (terminal === undefined || reconciliation.seq >= terminal.seq) {
+          return value;
+        }
+      }
+    }
+    return terminal?.value;
+  }
+
+  /**
+   * A later reconciliation records its evidence when it makes durable progress
+   * past the terminal record: a retained/error result became purged, or a
+   * missing/pending purge became purged. A no-op repeat pass over an already
+   * closed run does not append another event.
+   */
+  private shouldRecordTerminalCoAgentCleanupEvidence(runId: string, cleanup: JsonValue): boolean {
+    const existing = this.terminalCoAgentCleanupEvidence(runId);
+    if (existing === undefined) return true;
+    if (canonicalJson(existing) === canonicalJson(cleanup)) return false;
+    if (!isObjectRecord(existing) || !isObjectRecord(cleanup)) return false;
+    const existingRetained = Array.isArray(existing.retained) ? existing.retained.length : 0;
+    const freshRetained = Array.isArray(cleanup.retained) ? cleanup.retained.length : 0;
+    const existingError = typeof existing.error === "string" && existing.error.trim().length > 0;
+    const freshError = typeof cleanup.error === "string" && cleanup.error.trim().length > 0;
+    if (freshRetained < existingRetained || (existingError && !freshError)) return true;
+    return existing.purged !== true && cleanup.purged === true;
+  }
+
+  private recordTerminalCoAgentCleanupEvidence(runId: string, cleanup: JsonValue): void {
+    const run = this.queue.getWorkflowRun(runId);
+    if (run === undefined) return;
+    this.queue.recordRunEvent({
+      runId,
+      workflowRef: run.workflowSourceRef,
+      type: "run.co_agent_terminal_cleanup",
+      runnerId: this.serverId,
+      payload: { status: run.status, coAgentInbox: cleanup },
+    });
+  }
+
+  private async reconcileTerminalCoAgentCleanup(runId: string): Promise<JsonValue | undefined> {
+    if (!this.hasCoAgentAttempts(runId)) return undefined;
+    this.runStore.synchronizeRevision(runId);
+    return await this.finalizeServerCoAgentCleanup(runId);
+  }
+
+  /**
+   * Server-side fallback for a terminal run whose runner could not run engine
+   * cleanup. Reuses the existing idempotent terminal cleanup and the same
+   * supported close path; non-co-agent runs never load the transport module.
+   */
+  private async finalizeServerCoAgentCleanup(runId: string): Promise<JsonValue | undefined> {
+    if (!this.hasCoAgentAttempts(runId)) return undefined;
+    try {
+      this.runStore.synchronizeRevision(runId);
+      const runtime = await import("../workflows/co-agent/runtime.js");
+      const result = await runtime.finalizeCoAgentRun({
+        ...(this.options.coAgentClient === undefined ? {} : { client: this.options.coAgentClient }),
+        store: {
+          findOpenCoAgentAttempts: (id) => this.runStore.findOpenCoAgentAttempts(id),
+          closeCoAgentAttempt: (id, request: CoAgentCloseRequest) =>
+            this.runStore.closeCoAgentAttemptAtTerminalCleanup(id, request),
+        },
+        runId,
+      });
+      return result as unknown as JsonValue;
+    } catch (error) {
+      return {
+        schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
+        purged: false,
+        closed: [],
+        retained: [],
+        error: `server co-agent cleanup failed: ${errorMessage(error)}`,
+      };
+    }
   }
 
   private startRun(
@@ -3193,11 +3674,17 @@ export class WorkflowServer {
       interaction.targetSessionId !== payload.targetSessionId ||
       (request.runId !== undefined && interaction.runId !== request.runId)
     ) {
-      return { outcome: "notFound", error: `Interactive request not found: ${requestId}` };
+      return {
+        outcome: "notFound",
+        error: `Interactive request not found: ${requestId}`,
+      };
     }
     const runId = interaction.runId;
     if (interaction.kind !== "agent") {
-      return { outcome: "rejected", error: "Only a submitted agent request accepts updates" };
+      return {
+        outcome: "rejected",
+        error: "Only a submitted agent request accepts updates",
+      };
     }
     if (this.queue.isWorkflowRunPaused(runId)) {
       return { outcome: "conflict", error: "Workflow run is paused" };
@@ -3213,14 +3700,20 @@ export class WorkflowServer {
     const stepContract = requireRecord(storedContract.contract, "workflow step contract");
     const nodeId = requireString(stepContract.nodeId, "contract.nodeId");
     if (interaction.status !== "pending") {
-      return { outcome: "conflict", error: "Interactive request attempt is stale" };
+      return {
+        outcome: "conflict",
+        error: "Interactive request attempt is stale",
+      };
     }
     if (
       request.expectedRevision !== undefined &&
       interaction.revision !==
         requireNonNegativeInteger(request.expectedRevision, "expectedRevision")
     ) {
-      return { outcome: "conflict", error: "Interactive request revision is stale" };
+      return {
+        outcome: "conflict",
+        error: "Interactive request revision is stale",
+      };
     }
     const value = requireRecord(payload.value, "interaction update value");
     const update = validateWorkflowUpdate(value.update);
@@ -3232,7 +3725,10 @@ export class WorkflowServer {
       leaseMs: this.runClaimLeaseMs,
     });
     if (claimed === undefined) {
-      return { outcome: "claimLost", error: "Interactive run is not available for update" };
+      return {
+        outcome: "claimLost",
+        error: "Interactive run is not available for update",
+      };
     }
     this.controlClaims.set(runId, token);
     try {
@@ -3266,7 +3762,10 @@ export class WorkflowServer {
       current.targetSessionId !== payload.targetSessionId ||
       (request.runId !== undefined && current.runId !== request.runId)
     ) {
-      return { outcome: "notFound", error: `No matching agent request: ${requestId}` };
+      return {
+        outcome: "notFound",
+        error: `No matching agent request: ${requestId}`,
+      };
     }
     const expectedKind = request.operation === "interaction.assistant" ? "assistant" : "agent";
     if (current.kind !== expectedKind) {
@@ -3321,8 +3820,16 @@ export class WorkflowServer {
     }
     const interaction = submission.interaction;
     const receipt = isObjectRecord(submission.receipt)
-      ? { ...submission.receipt, requestId, submissionId: submission.submissionId }
-      : { requestId, submissionId: submission.submissionId, receipt: submission.receipt };
+      ? {
+          ...submission.receipt,
+          requestId,
+          submissionId: submission.submissionId,
+        }
+      : {
+          requestId,
+          submissionId: submission.submissionId,
+          receipt: submission.receipt,
+        };
     setImmediate(() => void this.claimOne());
     return {
       outcome: submission.outcome,
@@ -3999,7 +4506,9 @@ export class WorkflowServer {
         .all(Date.now(), Date.now()) as Array<{ projectPath?: unknown }>;
       for (const row of rows) {
         if (typeof row.projectPath !== "string") continue;
-        const discovered = await discoverResourceManagers({ cwd: row.projectPath });
+        const discovered = await discoverResourceManagers({
+          cwd: row.projectPath,
+        });
         if (this.stopping || this.claim === null) return false;
         if (discovered.length === 0) continue;
         const byName = new Map(discovered.map((item) => [item.name, item.path]));
@@ -4286,7 +4795,12 @@ export class WorkflowServer {
       )
       .get(scopeId, request.actorRequestKey) as { changeNumber?: unknown } | undefined;
     if (typeof prior?.changeNumber === "number") {
-      return { runId: request.runId, scopeId, changeNumber: prior.changeNumber, adopted: true };
+      return {
+        runId: request.runId,
+        scopeId,
+        changeNumber: prior.changeNumber,
+        adopted: true,
+      };
     }
     const projectPath = this.queue.workflowRunProjectPath(request.runId);
     if (projectPath === undefined) throw new Error("Workflow run project is missing");
@@ -4379,7 +4893,10 @@ export class WorkflowServer {
     if (active.settled) return;
     this.state.transaction(() => {
       const now = new Date();
-      const ref = { resourceManager: active.claim.resourceManager, key: active.claim.key };
+      const ref = {
+        resourceManager: active.claim.resourceManager,
+        key: active.claim.key,
+      };
       const status = applyStatusPatch(
         active.resource.status,
         result.status,
@@ -4428,7 +4945,9 @@ export class WorkflowServer {
         } else {
           active.store.requeueClaim(
             active.claim,
-            { availableAt: new Date(now.getTime() + (result.afterMs ?? 0)).toISOString() },
+            {
+              availableAt: new Date(now.getTime() + (result.afterMs ?? 0)).toISOString(),
+            },
             now.toISOString(),
           );
         }
@@ -4477,7 +4996,10 @@ export class WorkflowServer {
       });
       active.store.requeueClaim(
         active.claim,
-        { availableAt: new Date(now.getTime() + delay).toISOString(), error: failure },
+        {
+          availableAt: new Date(now.getTime() + delay).toISOString(),
+          error: failure,
+        },
         now.toISOString(),
       );
     });
@@ -4564,7 +5086,9 @@ export class WorkflowServer {
       .expiredInteractionRuns()
       .find(
         (candidate) =>
-          !this.activeRuns.has(candidate.runId) && !this.pendingRunClaims.has(candidate.runId),
+          !this.activeRuns.has(candidate.runId) &&
+          !this.pendingRunClaims.has(candidate.runId) &&
+          !this.controlClaims.has(candidate.runId),
       );
     if (expired === undefined) return;
     const { runId, targetSessionId } = expired;
@@ -4650,6 +5174,7 @@ export class WorkflowServer {
     const excluded = new Set([
       ...this.activeRuns.keys(),
       ...this.pendingRunClaims.keys(),
+      ...this.controlClaims.keys(),
       ...this.blockedRuns,
     ]);
     const claimToken = randomUUID();
@@ -4759,18 +5284,22 @@ export class WorkflowServer {
     try {
       this.runStore.synchronizeRevision(runId);
       const effectRecovery = await this.runStore.recoverApplyingEffects(runId);
-      if (effectRecovery === "ambiguous" || hasUncertainEffect(this.state, runId)) {
-        if (!this.queue.parkWorkflowRunForAmbiguousEffect({ runId, claimToken })) {
-          throw new Error("Run claim was lost during ambiguous-effect recovery");
+      if (active.control === "cancel") {
+        await supervisor.stop("cancelled");
+      } else {
+        if (effectRecovery === "ambiguous" || hasUncertainEffect(this.state, runId)) {
+          if (!this.queue.parkWorkflowRunForAmbiguousEffect({ runId, claimToken })) {
+            throw new Error("Run claim was lost during ambiguous-effect recovery");
+          }
+          this.serverState.finishRunner({
+            runnerEpoch: envelope.runnerEpoch,
+            outcome: "orphaned",
+            diagnostic: "effect outcome is ambiguous",
+          });
+          return;
         }
-        this.serverState.finishRunner({
-          runnerEpoch: envelope.runnerEpoch,
-          outcome: "orphaned",
-          diagnostic: "effect outcome is ambiguous",
-        });
-        return;
+        await supervisor.start();
       }
-      await supervisor.start();
       const result = await supervisor.wait();
       this.serverState.finishRunner({
         runnerEpoch: envelope.runnerEpoch,
@@ -4805,6 +5334,7 @@ export class WorkflowServer {
         await this.recoverRunnerExit(active, "crashed");
       }
     } finally {
+      await active.cancelCompletion?.catch(() => undefined);
       this.reapRunnerDescendants(envelope.runnerEpoch);
       this.activeRuns.delete(runId);
       this.views.noteWorkflowActivityChange();
@@ -4839,14 +5369,20 @@ export class WorkflowServer {
   ): Promise<WorkflowRunnerResponse> {
     if (message.operation === "runner.ready") {
       if (
-        !this.queue.verifyWorkflowRunClaim({ runId: message.runId, claimToken: active.claimToken })
+        !this.queue.verifyWorkflowRunClaim({
+          runId: message.runId,
+          claimToken: active.claimToken,
+        })
       ) {
         active.claimLost = true;
         setImmediate(() => void active.supervisor.stop("claimLost"));
         return runnerResponse(message, "claimLost", undefined, "Run claim expired");
       }
       this.serverState.markRunnerReady(message.runnerEpoch);
-      this.queue.markWorkflowRunRunning({ runId: message.runId, claimToken: active.claimToken });
+      this.queue.markWorkflowRunRunning({
+        runId: message.runId,
+        claimToken: active.claimToken,
+      });
       const revision = this.runStore.synchronizeRevision(message.runId);
       active.launchProgressRevision = revision;
       const current = this.queue.getWorkflowRun(message.runId);
@@ -4885,6 +5421,9 @@ export class WorkflowServer {
     if (message.operation === "process.register" || message.operation === "process.unregister") {
       return this.handleRunnerProcessOperation(active, message);
     }
+    if (active.control === "cancel" && !this.runnerOperationAllowedWhileCancelling(message)) {
+      return runnerResponse(message, "rejected", undefined, "Workflow run is cancelling");
+    }
     const currentRevision = this.runStore.runRevision(message.runId);
     if (message.expectedRevision !== currentRevision) {
       return runnerResponse(
@@ -4896,7 +5435,10 @@ export class WorkflowServer {
       );
     }
     if (
-      !this.queue.verifyWorkflowRunClaim({ runId: message.runId, claimToken: active.claimToken })
+      !this.queue.verifyWorkflowRunClaim({
+        runId: message.runId,
+        claimToken: active.claimToken,
+      })
     ) {
       active.claimLost = true;
       setImmediate(() => void active.supervisor.stop("claimLost"));
@@ -5137,13 +5679,58 @@ export class WorkflowServer {
     }
   }
 
+  /**
+   * While cancellation is unwinding, cleanup reads, close/complete writes, and
+   * the terminal cancellation transition stay writable; new launches, effect
+   * reservations, and non-terminal run transitions are refused.
+   */
+  private runnerOperationAllowedWhileCancelling(message: WorkflowRunnerMessage): boolean {
+    switch (message.operation) {
+      case "store.beginCoAgentLaunch":
+      case "store.reserveEffect":
+      case "interaction.request":
+      case "interaction.accept":
+      case "interaction.reject":
+      case "notification.request":
+        return false;
+      case "store.commitTransition": {
+        const payload = message.payload;
+        if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+          return false;
+        }
+        const transition = (payload as Record<string, unknown>).transition;
+        if (typeof transition !== "object" || transition === null || Array.isArray(transition)) {
+          return false;
+        }
+        const record = transition as Record<string, unknown>;
+        if (record.kind === "finish") return record.status === "cancelled";
+        if (
+          record.kind === "finishAttempt" &&
+          isObjectRecord(record.step) &&
+          record.step.outcome === "cancelled"
+        ) {
+          return true;
+        }
+        if (record.kind === "record" && isObjectRecord(record.event)) {
+          return record.event.type === "co_agent_cleanup_incomplete";
+        }
+        return false;
+      }
+      default:
+        return true;
+    }
+  }
+
   private handleRunnerProcessOperation(
     active: ActiveRun,
     message: WorkflowRunnerMessage,
   ): WorkflowRunnerResponse {
     if (
       message.operation === "process.register" &&
-      !this.queue.verifyWorkflowRunClaim({ runId: message.runId, claimToken: active.claimToken })
+      !this.queue.verifyWorkflowRunClaim({
+        runId: message.runId,
+        claimToken: active.claimToken,
+      })
     ) {
       active.claimLost = true;
       setImmediate(() => void active.supervisor.stop("claimLost"));
@@ -5375,7 +5962,12 @@ export class WorkflowServer {
            WHERE run_id = ? AND status = 'running'`,
         )
         .run("waiting for origin Pi session", now, null, message.runId);
-      if (!this.queue.parkWorkflowRun({ runId: message.runId, claimToken: active.claimToken })) {
+      if (
+        !this.queue.parkWorkflowRun({
+          runId: message.runId,
+          claimToken: active.claimToken,
+        })
+      ) {
         throw new Error("Interactive request could not release the run claim");
       }
       active.control = "handoff";
@@ -5424,7 +6016,11 @@ export class WorkflowServer {
   private applyLifecycleProjection(context: {
     runId: string;
     state: WorkflowRunState;
-    event: { type: string; attemptId?: string; payload?: Record<string, unknown> };
+    event: {
+      type: string;
+      attemptId?: string;
+      payload?: Record<string, unknown>;
+    };
     database: StateDatabase;
     now: number;
   }): void {
@@ -5495,6 +6091,17 @@ export class WorkflowServer {
       context.runId,
       context.state.status === "waiting" ? "run.park_queue" : "run.settle_queue",
     );
+    if (context.state.status === "cancelled") {
+      // Cooperative engine cancellation commits run_cancelled before any
+      // queue.cancelWorkflowRun call, so settle the same dependents atomically:
+      // pending/applying effects and protected human decisions must not survive
+      // the cancelled run just because the server path did not terminalize it.
+      this.queue.cancelTerminalRunDependents({
+        runId: context.runId,
+        actorId: active.record.runnerId ?? "workflow-control",
+        now: context.now,
+      });
+    }
   }
 
   private ensureTerminalWorkflowMessage(
@@ -5732,7 +6339,10 @@ export class WorkflowServer {
       runId,
       ...(state.error === undefined ? {} : { error: state.error }),
     });
-    store.enqueue({ resourceManager: row.resourceManager, key: row.resourceKey });
+    store.enqueue({
+      resourceManager: row.resourceManager,
+      key: row.resourceKey,
+    });
   }
 
   private commitActivePause(active: ActiveRun): void {
@@ -5787,12 +6397,21 @@ export class WorkflowServer {
       return;
     }
     if (active.workflowLoadFailure !== undefined) {
+      const cleanup = await this.runWithControlClaim(
+        active.record.runId,
+        active.claimToken,
+        async () => {
+          this.runStore.synchronizeRevision(active.record.runId);
+          return await this.finalizeServerCoAgentCleanup(active.record.runId);
+        },
+      );
       if (
         this.queue.failWorkflowRun({
           runId: active.record.runId,
           claimToken: active.claimToken,
           errorCode: "workflowLoadFailed",
           errorMessage: active.workflowLoadFailure,
+          ...(cleanup === undefined ? {} : { coAgentInbox: cleanup }),
         })
       ) {
         this.tryEnsureTerminalWorkflowMessage(active.record.runId, Date.now(), {
@@ -5816,7 +6435,10 @@ export class WorkflowServer {
       this.log(`run ${active.record.runId} parked after a runner made no progress`);
       return;
     }
-    this.queue.parkWorkflowRun({ runId: active.record.runId, claimToken: active.claimToken });
+    this.queue.parkWorkflowRun({
+      runId: active.record.runId,
+      claimToken: active.claimToken,
+    });
     this.log(`run ${active.record.runId} parked after runner ${outcome}`);
   }
 
@@ -6092,7 +6714,10 @@ function runPageReceipt(view: WorkflowRunView, kind: WorkflowPageKind, cursor: n
     };
   }
   if (kind === "trace" || kind === "trace_at_step") {
-    return { ...base, ...requireRecord(view.tracePage, "trace page") } as JsonValue;
+    return {
+      ...base,
+      ...requireRecord(view.tracePage, "trace page"),
+    } as JsonValue;
   }
   if (kind === "session_entries" || kind === "session_events") {
     const session = requireRecord(view.session, "session view");

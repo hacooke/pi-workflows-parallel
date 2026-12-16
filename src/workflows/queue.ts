@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { closeRunTime } from "../state/attempt-time.js";
 import { StateDatabase } from "../state/database.js";
-import { canonicalJson, type JsonObject } from "../state/json.js";
+import { canonicalJson, type JsonObject, type JsonValue } from "../state/json.js";
 import { resourceIdFor, tokenHash } from "../state/mutation.js";
 import {
   ProjectStore,
@@ -1406,6 +1406,8 @@ export class WorkflowRunQueueStore extends ProjectStore {
     claimToken?: string;
     errorCode: string;
     errorMessage: string;
+    /** Terminal co-agent cleanup result recorded with the failure event. */
+    coAgentInbox?: JsonValue;
     now?: string;
   }): boolean {
     return this.terminalRun(
@@ -1415,10 +1417,17 @@ export class WorkflowRunQueueStore extends ProjectStore {
       options.errorCode,
       options.errorMessage,
       options.now,
+      options.coAgentInbox,
     );
   }
 
-  cancelWorkflowRun(options: { runId: string; claimToken?: string; now?: string }): boolean {
+  cancelWorkflowRun(options: {
+    runId: string;
+    claimToken?: string;
+    /** Terminal co-agent cleanup result recorded with the cancellation event. */
+    coAgentInbox?: JsonValue;
+    now?: string;
+  }): boolean {
     const cancelled = this.terminalRun(
       options.runId,
       options.claimToken,
@@ -1426,10 +1435,12 @@ export class WorkflowRunQueueStore extends ProjectStore {
       "cancelled",
       "Workflow run cancelled",
       options.now,
+      options.coAgentInbox,
     );
     if (cancelled || options.claimToken !== undefined) return cancelled;
     return this.cancelStaleWorkflowRun({
       runId: options.runId,
+      ...(options.coAgentInbox === undefined ? {} : { coAgentInbox: options.coAgentInbox }),
       ...(options.now === undefined ? {} : { now: options.now }),
     });
   }
@@ -1439,6 +1450,7 @@ export class WorkflowRunQueueStore extends ProjectStore {
     runId: string;
     controlId?: string;
     claimToken?: string;
+    coAgentInbox?: JsonValue;
     now?: string;
   }): boolean {
     const now = epoch(validTimestamp(options.now));
@@ -1521,7 +1533,12 @@ export class WorkflowRunQueueStore extends ProjectStore {
         "run.queue_cancelled",
         "control",
         controlId,
-        { status: "cancelled", code: "cancelled", staleControl: true },
+        {
+          status: "cancelled",
+          code: "cancelled",
+          staleControl: true,
+          ...(options.coAgentInbox === undefined ? {} : { coAgentInbox: options.coAgentInbox }),
+        },
         now,
         generation,
       );
@@ -1621,6 +1638,27 @@ export class WorkflowRunQueueStore extends ProjectStore {
       runnerId: row.runnerId,
       payload: row.payloadHash === null ? {} : (this.state.readJson(row.payloadHash) as JsonObject),
     }));
+  }
+
+  /**
+   * Settle pending run-owned dependents when the engine commits a cancelled
+   * run transition. The call shares the transition transaction so node
+   * attempts, effects, and human decisions settle atomically with the run.
+   */
+  cancelTerminalRunDependents(options: { runId: string; actorId?: string; now?: number }): void {
+    const now = options.now ?? Date.now();
+    const row = this.state.connection
+      .prepare("SELECT error_hash AS errorHash FROM runs WHERE run_id = ?")
+      .get(options.runId) as { errorHash?: Buffer | null } | undefined;
+    const errorHash = Buffer.isBuffer(row?.errorHash)
+      ? row.errorHash
+      : this.state.putText("Workflow run cancelled", now);
+    this.cancelWorkflowRunDependents(
+      options.runId,
+      options.actorId ?? "workflow-control",
+      errorHash,
+      now,
+    );
   }
 
   settleRunEffect(runId: string, effectType: "run.park_queue" | "run.settle_queue"): void {
@@ -1759,7 +1797,10 @@ export class WorkflowRunQueueStore extends ProjectStore {
     claimToken: string,
     leaseMs: number,
     now: number,
-    options: { allowPendingInteraction?: boolean; preserveQueueStatus?: boolean } = {},
+    options: {
+      allowPendingInteraction?: boolean;
+      preserveQueueStatus?: boolean;
+    } = {},
   ): WorkflowRunQueueRecord | undefined {
     return this.state.transaction(() =>
       this.claimRunInTransaction(runId, runnerId, claimToken, leaseMs, now, options),
@@ -1772,7 +1813,10 @@ export class WorkflowRunQueueStore extends ProjectStore {
     claimToken: string,
     leaseMs: number,
     now: number,
-    options: { allowPendingInteraction?: boolean; preserveQueueStatus?: boolean } = {},
+    options: {
+      allowPendingInteraction?: boolean;
+      preserveQueueStatus?: boolean;
+    } = {},
   ): WorkflowRunQueueRecord | undefined {
     const row = this.workflowRunRow(runId);
     if (row === undefined || ["done", "failed", "cancelled"].includes(row.status)) return undefined;
@@ -1894,7 +1938,11 @@ export class WorkflowRunQueueStore extends ProjectStore {
       const row = this.workflowRunRow(runId);
       if (
         row === undefined ||
-        !this.verifyWorkflowRunClaim({ runId, claimToken, now: new Date(now).toISOString() })
+        !this.verifyWorkflowRunClaim({
+          runId,
+          claimToken,
+          now: new Date(now).toISOString(),
+        })
       )
         return false;
       this.state.connection
@@ -1942,6 +1990,7 @@ export class WorkflowRunQueueStore extends ProjectStore {
     code: string,
     error: string,
     nowValue?: string,
+    coAgentInbox?: JsonValue,
   ): boolean {
     const now = epoch(validTimestamp(nowValue));
     return this.state.transaction(() => {
@@ -2025,7 +2074,12 @@ export class WorkflowRunQueueStore extends ProjectStore {
         `run.queue_${status}`,
         lease.ownerType ?? "system",
         lease.ownerId,
-        { status, code, error },
+        {
+          status,
+          code,
+          error,
+          ...(coAgentInbox === undefined ? {} : { coAgentInbox }),
+        },
         now,
         lease.generation || undefined,
       );

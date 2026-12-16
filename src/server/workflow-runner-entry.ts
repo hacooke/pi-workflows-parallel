@@ -4,9 +4,11 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { builtinWorkflowCatalog } from "../builtins/catalog.js";
 import { canonicalJson, parseJson, type JsonValue } from "../state/json.js";
+import type { CoAgentClient } from "../workflows/co-agent/client.js";
 import { compositionMetadata } from "../workflows/composition.js";
 import { WorkflowEngine } from "../workflows/engine.js";
 import {
+  CancelledError,
   ClaimLostError,
   RunParkedError,
   WorkflowSourceChangedError,
@@ -30,7 +32,8 @@ import {
   encodeRunnerLine,
   isRunnerContentChunk,
   isRunnerContentReference,
-  parseRunnerResponse,
+  parseRunnerServerFrame,
+  type WorkflowRunnerControl,
   type WorkflowRunnerMessage,
   type WorkflowRunnerResponse,
   type WorkflowRunnerCommand,
@@ -64,7 +67,12 @@ export class StdioRunnerTransport implements WorkflowRunnerStoreTransport {
   >();
   private buffered = Buffer.alloc(0);
 
-  constructor(private readonly launch: WorkflowRunnerLaunchEnvelope) {
+  private cancelRequested = false;
+
+  constructor(
+    private readonly launch: WorkflowRunnerLaunchEnvelope,
+    private readonly options: { onCancel?: () => void } = {},
+  ) {
     process.stdin.on("data", (chunk: Buffer) => this.onData(chunk));
     process.stdin.on("error", (error) => this.failAll(error));
     process.stdin.resume();
@@ -177,7 +185,12 @@ export class StdioRunnerTransport implements WorkflowRunnerStoreTransport {
       this.buffered = this.buffered.subarray(newline + 1);
       if (frame.byteLength === 0) continue;
       try {
-        const response = parseRunnerResponse(frame);
+        const parsed = parseRunnerServerFrame(frame);
+        if (parsed.kind === "control") {
+          this.onControl(parsed.control);
+          continue;
+        }
+        const response = parsed.response;
         const pending = this.pending.get(response.messageId);
         if (pending === undefined) throw new Error("Runner response has no pending request");
         this.pending.delete(response.messageId);
@@ -185,6 +198,20 @@ export class StdioRunnerTransport implements WorkflowRunnerStoreTransport {
       } catch (error) {
         this.failAll(error instanceof Error ? error : new Error(String(error)));
       }
+    }
+  }
+
+  private onControl(control: WorkflowRunnerControl): void {
+    if (
+      control.runId !== this.launch.runId ||
+      control.generation !== this.launch.generation ||
+      control.runnerEpoch !== this.launch.runnerEpoch
+    ) {
+      throw new Error("Runner control frame does not match the launch identity");
+    }
+    if (control.kind === "runner.cancel" && !this.cancelRequested) {
+      this.cancelRequested = true;
+      this.options.onCancel?.();
     }
   }
 
@@ -321,14 +348,17 @@ export async function executeRunnerRunCommand(
   runId: string,
   workflowSource: WorkflowSource,
   command: WorkflowRunnerCommand,
+  options: { signal?: AbortSignal } = {},
 ) {
+  const signal = options.signal === undefined ? {} : { signal: options.signal };
   switch (command.kind) {
     case "start":
     case "restart":
-      return await engine.run(workflow, command.input, { runId, workflowSource });
+      return await engine.run(workflow, command.input, { runId, workflowSource, ...signal });
     case "resume":
       return await engine.resumeRun(workflow, runId, {
         workflowSource,
+        ...signal,
         ...(command.resumeInteractionAttemptId === undefined
           ? {}
           : { resumeInteractionAttemptId: command.resumeInteractionAttemptId }),
@@ -336,9 +366,24 @@ export async function executeRunnerRunCommand(
   }
 }
 
-export async function runWorkflowRunner(): Promise<number> {
+export type WorkflowRunnerOptions = {
+  /** Injected co-agent transport, so tests can run the production runner with a fake backend. */
+  coAgentClient?: CoAgentClient;
+  coAgentWaitSliceMs?: number;
+};
+
+export async function runWorkflowRunner(options: WorkflowRunnerOptions = {}): Promise<number> {
   const launch = readLaunchEnvelope();
-  const transport = new StdioRunnerTransport(launch);
+  const cancelAbort = new AbortController();
+  let engine: WorkflowEngine | undefined;
+  let cancelRequested = false;
+  const requestCancel = () => {
+    if (cancelRequested) return;
+    cancelRequested = true;
+    cancelAbort.abort(new CancelledError("Workflow run cancelled"));
+    engine?.cancel();
+  };
+  const transport = new StdioRunnerTransport(launch, { onCancel: requestCancel });
   try {
     const ready = await transport.control("runner.ready", {});
     if (ready.outcome !== "accepted" || ready.result === undefined) {
@@ -406,21 +451,49 @@ export async function runWorkflowRunner(): Promise<number> {
         await closeRpc();
       };
     }
-    const engine = new WorkflowEngine({
+    const coAgent =
+      options.coAgentClient === undefined && options.coAgentWaitSliceMs === undefined
+        ? undefined
+        : {
+            ...(options.coAgentClient === undefined ? {} : { client: options.coAgentClient }),
+            ...(options.coAgentWaitSliceMs === undefined
+              ? {}
+              : { waitSliceMs: options.coAgentWaitSliceMs }),
+          };
+    engine = new WorkflowEngine({
       store,
       executor,
       notificationSink: {
         notify: async (request) => await store.requestNotification(request),
       },
+      ...(coAgent === undefined ? {} : { coAgent }),
     });
+    if (cancelRequested) engine.cancel();
     try {
-      const result = await executeRunnerRunCommand(
-        engine,
-        workflow,
-        launch.runId,
-        workflowSource.root,
-        bootstrap.command,
-      );
+      let result;
+      try {
+        result = await executeRunnerRunCommand(
+          engine,
+          workflow,
+          launch.runId,
+          workflowSource.root,
+          bootstrap.command,
+          { signal: cancelAbort.signal },
+        );
+      } catch (error) {
+        if (cancelRequested && error instanceof CancelledError) {
+          try {
+            await transport.control("runner.exiting", {
+              status: "cancelled",
+              error: errorMessage(error),
+            });
+          } catch {
+            // The server already stopped this runner; the durable fallback owns cleanup.
+          }
+          return 0;
+        }
+        throw error;
+      }
       await transport.control("runner.exiting", {
         status: result.state.status,
         traceSeq: result.state.traceSeq,

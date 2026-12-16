@@ -11,6 +11,9 @@ import { createHash } from "node:crypto";
  * the viewer together instead of drifting between copies.
  */
 
+/** Versioned schema id of a terminal-run co-agent cleanup result (HCO-155). */
+export const CO_AGENT_RUN_CLEANUP_SCHEMA = "pi-workflows.co-agent-run-cleanup.v1";
+
 /** Launch status a co-agent attempt row may record. */
 export const CO_AGENT_ATTEMPT_LAUNCH_STATUSES = [
   "launching",
@@ -315,10 +318,11 @@ export type CoAgentWorkerProofCandidate = {
 };
 
 /**
- * Evidence the operator client collected before retrying an attempt. The server
- * cannot open the transport state root, so it records this proof in the audit
- * event and re-applies the safety rule to it: no candidate may be live, and no
- * candidate may carry a state that the backend did not prove gone.
+ * Evidence the operator client collected before retrying an attempt. The
+ * operator path cannot open the transport state root itself, so the client
+ * records this proof and the server re-applies the safety rule to it: no
+ * candidate may be live, and no candidate may carry a state that the backend
+ * did not prove gone.
  */
 export type CoAgentWorkerProof = {
   checkedScopes: CoAgentRecoveryScope[];
@@ -488,9 +492,10 @@ export type CoAgentCloseReceipt = {
   terminalName: string;
   backendId: string | null;
   /**
-   * The run's durable participant inbox key. The server never opens the
-   * transport state root, so it only reports the key; the operator client uses
-   * it to purge that inbox after the last open row is closed.
+   * The run's durable participant inbox key. Operator close only reports the
+   * key (the operator client uses it to purge that inbox after the last open
+   * row is closed); server terminal cleanup and cancellation reconciliation may
+   * use it with their lazy-loaded transport.
    */
   orchestratorKey: string;
   openAttemptCount: number;

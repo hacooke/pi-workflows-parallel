@@ -45,6 +45,7 @@ export class ChildRunnerSupervisor<Message, Response> {
   private diagnostic = Buffer.alloc(0);
   private terminalMessage = false;
   private stopping: RunnerOutcome | null = null;
+  private readonly queuedControlFrames: Buffer[] = [];
   private processing = Promise.resolve();
   private readyResolve: (() => void) | undefined;
   private readyReject: ((error: Error) => void) | undefined;
@@ -73,10 +74,12 @@ export class ChildRunnerSupervisor<Message, Response> {
     if (child.pid === undefined) throw new Error(`${this.options.label} did not receive a PID`);
     this.identity = this.options.registry.register(child.pid);
     this.options.onSpawn?.(this.identity);
+    child.stdin.on("error", () => undefined);
     child.stdout.on("data", (chunk: Buffer) => this.onStdout(chunk));
     child.stderr.on("data", (chunk: Buffer) => this.onStderr(chunk));
     child.on("error", (error) => this.readyReject?.(error));
     child.on("exit", (code, signal) => this.onExit(code, signal));
+    for (const frame of this.queuedControlFrames.splice(0)) this.writeControlFrame(frame);
 
     const timeout = setTimeout(() => {
       this.readyReject?.(new Error(`${this.options.label} startup timed out`));
@@ -92,6 +95,39 @@ export class ChildRunnerSupervisor<Message, Response> {
 
   async wait(): Promise<SupervisedRunnerResult> {
     return await this.exitPromise;
+  }
+
+  /** Write one server control frame; frames before spawn are buffered in order. */
+  sendControl(frame: Buffer): void {
+    if (this.child === null) {
+      this.queuedControlFrames.push(frame);
+      return;
+    }
+    if (this.child.stdin.destroyed) return;
+    this.writeControlFrame(frame);
+  }
+
+  private writeControlFrame(frame: Buffer): void {
+    if (this.child === null || this.child.stdin.destroyed) return;
+    try {
+      this.child.stdin.write(frame);
+    } catch {
+      // The process is already gone; its exit resolves supervision.
+    }
+  }
+
+  /** Wait up to `timeoutMs` for the supervised process to exit. */
+  async waitForExit(timeoutMs: number): Promise<boolean> {
+    if (this.child === null) return true;
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return true;
+    return await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      timer.unref?.();
+      void this.exitPromise.then(() => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
   }
 
   async stop(outcome: RunnerOutcome = "cancelled"): Promise<void> {

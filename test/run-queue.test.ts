@@ -738,16 +738,46 @@ describe("workflow run queue in canonical SQLite", () => {
     store.close();
   });
 
+  it("records terminal co-agent cleanup evidence on cancellation events", async () => {
+    const { store } = await setup();
+    reserve(store);
+    const coAgentInbox = {
+      schema: "pi-workflows.co-agent-run-cleanup.v1",
+      purged: true,
+      closed: ["work:attempt:co-agent-abc:be-1"],
+      retained: [],
+    };
+    expect(store.cancelWorkflowRun({ runId: "run-1", coAgentInbox })).toBe(true);
+    const event = store
+      .listRunEventsAfter(0)
+      .filter((entry) => entry.runId === "run-1" && entry.type === "run.queue_cancelled")
+      .at(-1);
+    expect(event?.payload).toMatchObject({ status: "cancelled", coAgentInbox });
+    store.close();
+  });
+
   it("records terminal queue failures in the run projection", async () => {
     const { store } = await setup();
     reserve(store);
+    const coAgentInbox = {
+      schema: "pi-workflows.co-agent-run-cleanup.v1",
+      purged: true,
+      closed: ["work:attempt:co-agent-abc:be-1"],
+      retained: [],
+    };
     expect(
       store.failWorkflowRun({
         runId: "run-1",
         errorCode: "launch_failed",
         errorMessage: "could not launch",
+        coAgentInbox,
       }),
     ).toBe(true);
+    const event = store
+      .listRunEventsAfter(0)
+      .filter((entry) => entry.runId === "run-1" && entry.type === "run.queue_failed")
+      .at(-1);
+    expect(event?.payload).toMatchObject({ status: "failed", coAgentInbox });
     expect(store.getWorkflowRun("run-1")).toMatchObject({
       status: "failed",
       errorCode: "launch_failed",

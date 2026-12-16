@@ -87,6 +87,45 @@ describe("workflow runner run commands", () => {
     });
     expect(engine.run).not.toHaveBeenCalled();
   });
+
+  it("forwards a cancellation signal into run and resume commands", async () => {
+    const result = { runId: "run-1", state: {} } as WorkflowRunResult;
+    const engine = {
+      run: vi.fn().mockResolvedValue(result),
+      resumeRun: vi.fn().mockResolvedValue(result),
+    } as unknown as Pick<WorkflowEngine, "run" | "resumeRun">;
+    const workflow = {} as WorkflowDefinition;
+    const source: WorkflowSource = { kind: "builtin", id: "demo", revision: "test" };
+    const abort = new AbortController();
+
+    await executeRunnerRunCommand(
+      engine,
+      workflow,
+      "run-1",
+      source,
+      { kind: "start", input: {} },
+      { signal: abort.signal },
+    );
+    await executeRunnerRunCommand(
+      engine,
+      workflow,
+      "run-1",
+      source,
+      { kind: "resume", resumeInteractionAttemptId: "attempt-1" },
+      { signal: abort.signal },
+    );
+
+    expect(engine.run).toHaveBeenCalledWith(
+      workflow,
+      {},
+      { runId: "run-1", workflowSource: source, signal: abort.signal },
+    );
+    expect(engine.resumeRun).toHaveBeenCalledWith(workflow, "run-1", {
+      workflowSource: source,
+      signal: abort.signal,
+      resumeInteractionAttemptId: "attempt-1",
+    });
+  });
 });
 
 describe("workflow runner assistant interaction validation", () => {
