@@ -19,6 +19,18 @@ const RPC_TIMEOUT_MS = 30_000;
 const RUNTIME_TIMEOUT_MS = 90_000;
 const MODEL_TIMEOUT_MS = 10 * 60 * 1_000;
 const DIAGNOSTIC_CHARS = 12_000;
+export const STAGE_TIMEOUTS = Object.freeze({
+  abortRecoveryMs: 30_000,
+  endpointCloseMs: 10_000,
+  modelIdleMs: 180_000,
+  piStopGraceMs: 3_000,
+  preflightAuthCheckMs: 60_000,
+  preflightRpcMs: 30_000,
+  processKillGraceMs: 3_000,
+  retentionClearMs: 75_000,
+  sessionCaptureMs: 60_000,
+});
+const STAGE_TIMEOUT = Symbol("live-e2e-stage-timeout");
 
 export function parseArgs(argv) {
   const options = {
@@ -157,6 +169,97 @@ function tail(text, length = DIAGNOSTIC_CHARS) {
   return text.length <= length ? text : text.slice(-length);
 }
 
+function delay(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+export async function raceWithTimeout(promise, timeoutMs, makeError) {
+  let timer;
+  const guarded = Promise.resolve(promise);
+  guarded.catch(() => {});
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try {
+        reject(typeof makeError === "function" ? makeError() : makeError);
+      } catch (error) {
+        reject(error);
+      }
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([guarded, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function safeDiagnostic(callback) {
+  if (typeof callback !== "function") return undefined;
+  try {
+    return callback();
+  } catch (error) {
+    return `diagnostic failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+function rpcDiagnostic(rpc) {
+  return safeDiagnostic(() => rpc?.diagnostic?.());
+}
+
+function boundedJson(value) {
+  try {
+    return tail(JSON.stringify(value) ?? String(value), 2_000);
+  } catch {
+    return tail(String(value), 2_000);
+  }
+}
+
+function timeoutMessage(stageName, timeoutMs, description, details = {}) {
+  const lines = [
+    `[live-e2e] stage "${stageName}" timed out after ${timeoutMs} ms waiting for ${description}`,
+  ];
+  if (details.lastError instanceof Error) {
+    lines.push(`last error: ${details.lastError.message}`);
+  } else if (details.lastError !== undefined) {
+    lines.push(`last error: ${String(details.lastError)}`);
+  }
+  if (details.observation !== undefined) {
+    lines.push(`last observation: ${boundedJson(details.observation)}`);
+  }
+  for (const diagnostic of [details.diagnostic, details.extraDiagnostic]) {
+    if (typeof diagnostic === "string" && diagnostic.length > 0) {
+      lines.push(tail(diagnostic, DIAGNOSTIC_CHARS));
+    }
+  }
+  return lines.join("\n");
+}
+
+function stageTimeoutError(stageName, timeoutMs, description, details = {}) {
+  return Object.assign(new Error(timeoutMessage(stageName, timeoutMs, description, details)), {
+    [STAGE_TIMEOUT]: true,
+  });
+}
+
+function isChildRunning(child) {
+  return child.exitCode == null && child.signalCode == null;
+}
+
+function waitForChildExit(child, timeoutMs) {
+  if (!isChildRunning(child)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let timer;
+    const onClose = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    timer = setTimeout(() => {
+      child.off?.("close", onClose);
+      resolve(false);
+    }, timeoutMs);
+    child.once?.("close", onClose);
+  });
+}
+
 function cleanEnvironment(environment) {
   return Object.fromEntries(
     Object.entries(environment).filter((entry) => typeof entry[1] === "string"),
@@ -169,14 +272,20 @@ function sanitize(text, context) {
     .replaceAll(context.profile ?? "\u0000", "<profile>");
 }
 
-async function runProcess(executable, args, options) {
+export async function runProcess(executable, args, options = {}) {
+  const timeoutMs = options.timeoutMs ?? PROCESS_TIMEOUT_MS;
+  const killGraceMs = options.killGraceMs ?? STAGE_TIMEOUTS.processKillGraceMs;
+  const closeGraceMs = options.closeGraceMs ?? STAGE_TIMEOUTS.processKillGraceMs;
+  if (options.stage !== undefined) {
+    stage(`${options.stage}: waiting up to ${timeoutMs} ms for ${executable} ${args.join(" ")}`);
+  }
   const child = spawn(executable, args, {
     cwd: options.cwd,
     env: options.env,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
-  options.children.add(child);
+  options.children?.add(child);
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk) => {
@@ -187,25 +296,69 @@ async function runProcess(executable, args, options) {
   });
 
   let timedOut = false;
+  let spawnError;
+  let result;
+  let timer;
   let killTimer;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    child.kill("SIGTERM");
-    killTimer = setTimeout(() => child.kill("SIGKILL"), 3_000);
-  }, options.timeoutMs ?? PROCESS_TIMEOUT_MS);
-  const result = await new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code, signal) => resolve({ code, signal }));
-  }).finally(() => {
+  let closeTimer;
+  try {
+    result = await new Promise((resolve) => {
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        resolve(value);
+      };
+      child.once("error", (error) => {
+        spawnError = error;
+        finish({ code: null, signal: null });
+      });
+      child.once("close", (code, signal) => finish({ code, signal }));
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // The child may already have exited.
+        }
+        killTimer = setTimeout(() => {
+          if (isChildRunning(child)) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // The child may already have exited.
+            }
+          }
+          closeTimer = setTimeout(() => {
+            // A descendant can keep stdout/stderr pipes open after the process is gone.
+            child.stdout?.destroy?.();
+            child.stderr?.destroy?.();
+            child.stdin?.destroy?.();
+            finish({ code: child.exitCode, signal: child.signalCode });
+          }, closeGraceMs);
+        }, killGraceMs);
+      }, timeoutMs);
+    });
+  } finally {
     clearTimeout(timer);
     clearTimeout(killTimer);
-    options.children.delete(child);
-  });
+    clearTimeout(closeTimer);
+    if (timedOut && isChildRunning(child)) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // The child may already have exited.
+      }
+    }
+    options.children?.delete(child);
+  }
+  if (spawnError !== undefined) throw spawnError;
 
   if (timedOut || result.code !== 0) {
-    const reason = timedOut
-      ? `timed out after ${options.timeoutMs ?? PROCESS_TIMEOUT_MS} ms`
+    const basis = timedOut
+      ? `timed out after ${timeoutMs} ms`
       : `exited with code ${String(result.code)} and signal ${String(result.signal)}`;
+    const reason = options.stage === undefined ? basis : `stage "${options.stage}" ${basis}`;
     throw new Error(
       `${executable} ${args.join(" ")} ${reason}\nstdout:\n${tail(stdout)}\nstderr:\n${tail(stderr)}`,
     );
@@ -234,7 +387,10 @@ export class RpcSession {
         `Pi RPC exited with code ${String(code)} and signal ${String(signal)}\n${this.diagnostic()}`,
       );
       this.exitError = error;
-      for (const pending of this.pending.values()) pending.reject(error);
+      for (const pending of this.pending.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(error);
+      }
       this.pending.clear();
     });
   }
@@ -269,18 +425,29 @@ export class RpcSession {
     }
   }
 
-  async request(type, fields = {}, timeoutMs = RPC_TIMEOUT_MS) {
+  async request(type, fields = {}, timeoutMs = RPC_TIMEOUT_MS, options = {}) {
     if (this.exited) throw new Error(`Pi RPC is not running\n${this.diagnostic()}`);
     if (this.parseError !== undefined) throw this.parseError;
     const id = `live-e2e-${randomUUID()}`;
+    let entry;
     const response = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Pi RPC ${type} timed out\n${this.diagnostic()}`));
+        const label =
+          options.stage === undefined
+            ? `Pi RPC ${type}`
+            : `[live-e2e] stage "${options.stage}" RPC ${type}`;
+        reject(new Error(`${label} timed out after ${timeoutMs} ms\n${this.diagnostic()}`));
       }, timeoutMs);
-      this.pending.set(id, { reject, resolve, timer });
+      entry = { reject, resolve, timer };
+      this.pending.set(id, entry);
     });
-    this.child.stdin.write(`${JSON.stringify({ id, type, ...fields })}\n`);
+    try {
+      this.child.stdin.write(`${JSON.stringify({ id, type, ...fields })}\n`);
+    } catch (error) {
+      if (this.pending.delete(id)) clearTimeout(entry.timer);
+      entry.reject(error);
+    }
     return await response;
   }
 
@@ -331,37 +498,78 @@ export class RpcSession {
       pending.reject(new Error("Pi RPC stopped"));
     }
     this.pending.clear();
-    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
-    this.child.stdin.end();
-    this.child.kill("SIGTERM");
-    await Promise.race([
-      new Promise((resolve) => this.child.once("close", resolve)),
-      new Promise((resolve) => setTimeout(resolve, 3_000)),
-    ]);
-    if (this.child.exitCode === null && this.child.signalCode === null) {
-      this.child.kill("SIGKILL");
-      await new Promise((resolve) => this.child.once("close", resolve));
+    if (!isChildRunning(this.child)) return;
+    try {
+      this.child.stdin?.end?.();
+    } catch {
+      // The stdin pipe may already be closed.
+    }
+    this.child.kill?.("SIGTERM");
+    const closed = await waitForChildExit(this.child, STAGE_TIMEOUTS.piStopGraceMs);
+    if (!closed && isChildRunning(this.child)) {
+      this.child.kill?.("SIGKILL");
+      await waitForChildExit(this.child, STAGE_TIMEOUTS.processKillGraceMs);
     }
   }
 }
 
-async function waitFor(description, check, options) {
-  const deadline = Date.now() + options.timeoutMs;
-  let lastError;
-  while (Date.now() < deadline) {
-    await options.rpc?.assertHealthy();
-    try {
-      const result = await check();
-      if (result !== false && result !== undefined && result !== null) return result;
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 100));
+function readObservation(options) {
+  if (typeof options.observe !== "function") return undefined;
+  try {
+    return options.observe();
+  } catch (error) {
+    return { observationError: error instanceof Error ? error.message : String(error) };
   }
-  const detail = lastError instanceof Error ? `: ${lastError.message}` : "";
-  throw new Error(
-    `Timed out waiting for ${description}${detail}\n${options.rpc?.diagnostic() ?? ""}`,
-  );
+}
+
+export async function waitFor(description, check, options) {
+  const stageName = options.stage ?? description;
+  const timeoutMs = options.timeoutMs;
+  const intervalMs = options.intervalMs ?? 100;
+  const deadline = Date.now() + timeoutMs;
+  let lastError;
+  let observation;
+  const makeError = () =>
+    stageTimeoutError(stageName, timeoutMs, description, {
+      lastError,
+      observation,
+      diagnostic: rpcDiagnostic(options.rpc),
+      extraDiagnostic: safeDiagnostic(options.diagnostic),
+    });
+  stage(`${stageName}: waiting up to ${timeoutMs} ms for ${description}`);
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    if (typeof options.rpc?.assertHealthy === "function") {
+      await raceWithTimeout(
+        Promise.resolve().then(() => options.rpc.assertHealthy()),
+        remaining,
+        makeError,
+      );
+    }
+    const checkRemaining = deadline - Date.now();
+    if (checkRemaining <= 0) break;
+    try {
+      const result = await raceWithTimeout(
+        Promise.resolve().then(check),
+        checkRemaining,
+        makeError,
+      );
+      if (result !== false && result !== undefined && result !== null) {
+        observation = readObservation(options) ?? observation;
+        return result;
+      }
+    } catch (error) {
+      if (error?.[STAGE_TIMEOUT] === true) throw error;
+      lastError = error;
+      if (Date.now() >= deadline) break;
+    }
+    observation = readObservation(options) ?? observation;
+    const sleepRemaining = deadline - Date.now();
+    if (sleepRemaining <= 0) break;
+    await delay(Math.min(intervalMs, sleepRemaining));
+  }
+  throw makeError();
 }
 
 function requireObject(value, description) {
@@ -383,7 +591,7 @@ function extensionUiEvents(rpc, start = 0) {
   return rpc.events.slice(start).filter((event) => event.type === "extension_ui_request");
 }
 
-function hasWorkflowUiState(rpc, workflowName, status, start = 0) {
+export function hasWorkflowUiState(rpc, workflowName, status, start = 0) {
   const events = extensionUiEvents(rpc, start);
   const statusSeen = events.some(
     (event) =>
@@ -391,7 +599,8 @@ function hasWorkflowUiState(rpc, workflowName, status, start = 0) {
       event.statusKey === "pi-workflows" &&
       typeof event.statusText === "string" &&
       // A run with a current or waiting node appends its id after the status
-      // bracket; the suite asserts the run identity and status, not the focus.
+      // bracket and may append a " · stale" marker; the suite asserts the run
+      // identity and status, not the focus or stale suffix.
       (event.statusText === `${workflowName} [${status}]` ||
         event.statusText.startsWith(`${workflowName} [${status}] `)),
   );
@@ -421,6 +630,38 @@ function hasWorkflowUiClear(rpc, start = 0) {
       !("widgetLines" in event),
   );
   return statusCleared && widgetCleared;
+}
+
+async function rpcRequest(rpc, type, fields, timeoutMs, stageName, description) {
+  const wanted = description ?? `Pi RPC ${type}`;
+  stage(`${stageName}: waiting up to ${timeoutMs} ms for ${wanted}`);
+  const makeError = () =>
+    stageTimeoutError(stageName, timeoutMs, wanted, { diagnostic: rpcDiagnostic(rpc) });
+  const request = Promise.resolve().then(() =>
+    rpc.request(type, fields, timeoutMs, { stage: stageName }),
+  );
+  return await raceWithTimeout(request, timeoutMs, makeError);
+}
+
+async function clientRequest(client, request, timeoutMs, stageName, description) {
+  stage(`${stageName}: waiting up to ${timeoutMs} ms for ${description}`);
+  return await raceWithTimeout(
+    Promise.resolve().then(() => client.request(request)),
+    timeoutMs,
+    () => stageTimeoutError(stageName, timeoutMs, description),
+  );
+}
+
+async function assertRpcHealthy(rpc, timeoutMs, stageName) {
+  stage(`${stageName}: waiting up to ${timeoutMs} ms for Pi health check`);
+  await raceWithTimeout(
+    Promise.resolve().then(() => rpc.assertHealthy()),
+    timeoutMs,
+    () =>
+      stageTimeoutError(stageName, timeoutMs, "Pi health check", {
+        diagnostic: rpcDiagnostic(rpc),
+      }),
+  );
 }
 
 function assertExactModel(state, provider, model, expectedApi) {
@@ -460,7 +701,8 @@ function validateProfile(profile) {
   });
 }
 
-async function findRun(client, workflowName, timeoutMs = 30_000, rpc) {
+async function findRun(client, workflowName, timeoutMs = 30_000, rpc, stageName) {
+  let lastObserved;
   return await waitFor(
     `server run ${workflowName}`,
     async () => {
@@ -469,45 +711,119 @@ async function findRun(client, workflowName, timeoutMs = 30_000, rpc) {
         "run list",
       );
       if (!Array.isArray(response.receipt)) return false;
+      lastObserved = {
+        runCount: response.receipt.length,
+        workflows: response.receipt.slice(0, 10).map((run) => run.workflowName),
+      };
       return response.receipt.find((run) => run.workflowName === workflowName) ?? false;
     },
-    { timeoutMs, rpc },
+    {
+      timeoutMs,
+      rpc,
+      stage: stageName ?? `run lookup: ${workflowName}`,
+      observe: () => lastObserved,
+    },
   );
 }
 
-async function waitForRunDisplay(client, runId, status, timeoutMs, rpc) {
+async function waitForRunDisplay(client, runId, status, timeoutMs, rpc, stageName) {
+  let lastObserved;
   return await waitFor(
     `workflow ${runId} to become ${status}`,
     async () => {
       const view = await client.getRun(runId);
+      lastObserved = {
+        status: view?.display?.status ?? null,
+        activity: view?.display?.activity ?? null,
+      };
       return view?.display?.status === status ? view : false;
     },
-    { rpc, timeoutMs },
+    {
+      rpc,
+      timeoutMs,
+      stage: stageName ?? `run display: ${runId} ${status}`,
+      observe: () => lastObserved,
+    },
   );
 }
 
-async function waitForPiIdle(rpc, timeoutMs = 30_000) {
+async function waitForPiIdle(rpc, timeoutMs = 30_000, stageName = "Pi idle") {
+  let lastObserved;
   return await waitFor(
     "Pi to become idle",
     async () => {
-      const state = requireObject(await rpc.request("get_state"), "Pi state");
+      const state = requireObject(
+        await rpc.request("get_state", {}, timeoutMs, { stage: stageName }),
+        "Pi state",
+      );
+      lastObserved = {
+        isStreaming: state.isStreaming,
+        pendingMessageCount: state.pendingMessageCount,
+      };
       return state.isStreaming === false && state.pendingMessageCount === 0;
     },
-    { rpc, timeoutMs },
+    { rpc, timeoutMs, stage: stageName, observe: () => lastObserved },
   );
 }
 
-async function waitForCompletedSessionCapture(client, runId, rpc, timeoutMs = 30_000) {
+export async function verifyExpectedModelAbort(
+  rpc,
+  client,
+  event,
+  runId,
+  timeouts = STAGE_TIMEOUTS,
+) {
+  const bounds = { ...STAGE_TIMEOUTS, ...timeouts };
+  const entries = await rpcRequest(
+    rpc,
+    "get_entries",
+    {},
+    bounds.abortRecoveryMs,
+    "model abort: session entries",
+    "Pi entries for abort verification",
+  );
+  if (workflowAbortAttempt(event, entries?.entries, runId) === undefined) return false;
+  try {
+    // Cancellation can reach Pi before the runner records the timeout outcome.
+    return await waitFor(
+      "the exact aborted attempt's durable timeout",
+      async () => {
+        const view = await client.getRun(runId);
+        return isExpectedWorkflowAbort(event, entries?.entries, view?.state, runId);
+      },
+      {
+        timeoutMs: bounds.abortRecoveryMs,
+        stage: "model abort: durable timeout",
+        diagnostic: () => rpcDiagnostic(rpc) ?? "",
+      },
+    );
+  } catch (error) {
+    if (error?.[STAGE_TIMEOUT] === true) throw error;
+    return false;
+  }
+}
+
+async function waitForCompletedSessionCapture(client, runId, rpc, timeoutMs = 30_000, stageName) {
+  let lastObserved;
   return await waitFor(
     `the completed workflow session capture for ${runId}`,
     async () => {
       const view = await client.getRun(runId);
+      lastObserved = {
+        capture: view?.session?.capture?.status ?? null,
+        integrity: view?.session?.integrity?.status ?? null,
+      };
       return view?.session?.capture?.status === "complete" &&
         view.session.integrity?.status === "complete"
         ? view
         : false;
     },
-    { rpc, timeoutMs },
+    {
+      rpc,
+      timeoutMs,
+      stage: stageName ?? `session capture: ${runId}`,
+      observe: () => lastObserved,
+    },
   );
 }
 
@@ -521,12 +837,12 @@ function assertOneFrame(output, workflowName, status) {
 }
 
 async function installCandidate(context) {
-  stage("packing the npm package");
+  stage(`install: packing the npm package (timeout ${PROCESS_TIMEOUT_MS} ms)`);
   await fs.mkdir(context.packs, { recursive: true });
   const packed = await runProcess(
     process.platform === "win32" ? "npm.cmd" : "npm",
     ["pack", "--silent", "--pack-destination", context.packs],
-    context.processOptions(REPO_ROOT),
+    { ...context.processOptions(REPO_ROOT), stage: "install: npm pack candidate" },
   );
   const archiveName = packed.stdout
     .split("\n")
@@ -536,7 +852,9 @@ async function installCandidate(context) {
   if (archiveName === undefined) throw new Error(`npm pack returned no archive: ${packed.stdout}`);
   const archivePath = path.join(context.packs, path.basename(archiveName));
 
-  stage("installing the packed package into an isolated consumer");
+  stage(
+    `install: installing the packed package into an isolated consumer (timeout ${PROCESS_TIMEOUT_MS} ms)`,
+  );
   await fs.mkdir(context.consumer, { recursive: true });
   await fs.writeFile(
     path.join(context.consumer, "package.json"),
@@ -545,7 +863,7 @@ async function installCandidate(context) {
   await runProcess(
     process.platform === "win32" ? "npm.cmd" : "npm",
     ["install", "--legacy-peer-deps", "--omit=dev", "--no-audit", "--no-fund", archivePath],
-    context.processOptions(context.consumer),
+    { ...context.processOptions(context.consumer), stage: "install: npm install candidate" },
   );
   const candidate = path.join(
     context.consumer,
@@ -556,17 +874,19 @@ async function installCandidate(context) {
   await fs.access(path.join(candidate, "dist", "extension", "index.js"));
   await fs.access(path.join(candidate, "dist", "client", "index.js"));
 
-  stage("installing the candidate package through base Pi");
+  stage(
+    `install: installing the candidate package through base Pi (timeout ${PROCESS_TIMEOUT_MS} ms)`,
+  );
   await runProcess(
     process.execPath,
     [context.options.piEntry, "install", candidate, "--local", "--approve"],
-    context.processOptions(context.project),
+    { ...context.processOptions(context.project), stage: "install: base Pi install candidate" },
   );
   return candidate;
 }
 
 async function buildPiw(context) {
-  stage("installing the piw candidate");
+  stage(`build: installing the piw candidate (timeout ${PROCESS_TIMEOUT_MS} ms)`);
   await runProcess(
     "cargo",
     [
@@ -578,7 +898,10 @@ async function buildPiw(context) {
       "--locked",
       "--force",
     ],
-    context.processOptions(REPO_ROOT, { CARGO_TARGET_DIR: context.cargoTarget }),
+    {
+      ...context.processOptions(REPO_ROOT, { CARGO_TARGET_DIR: context.cargoTarget }),
+      stage: "build: cargo install piw",
+    },
   );
   const binary = path.join(
     context.piwRoot,
@@ -629,21 +952,52 @@ function hasServerUnavailableNotice(rpc) {
 
 async function waitForSessionCoordinator(client, sessionId, rpc) {
   let coordinatorPresent = false;
-  const unsubscribe = await client.watchSession(sessionId, (event) => {
-    if (event.event === "session_snapshot" && typeof event.payload?.coordinatorEpoch === "string") {
-      coordinatorPresent = true;
-    }
-  });
+  const watchTimeoutMs = STAGE_TIMEOUTS.preflightRpcMs;
+  const unsubscribe = await raceWithTimeout(
+    Promise.resolve().then(() =>
+      client.watchSession(sessionId, (event) => {
+        if (
+          event.event === "session_snapshot" &&
+          typeof event.payload?.coordinatorEpoch === "string"
+        ) {
+          coordinatorPresent = true;
+        }
+      }),
+    ),
+    watchTimeoutMs,
+    () =>
+      stageTimeoutError(
+        "runtime: existing Pi session coordinator reconnect",
+        watchTimeoutMs,
+        "watch session subscription",
+        { diagnostic: rpcDiagnostic(rpc) },
+      ),
+  );
   try {
     await waitFor(
       "the existing Pi session to reconnect to the workflow server",
       () => {
         return coordinatorPresent;
       },
-      { rpc, timeoutMs: 30_000 },
+      {
+        rpc,
+        timeoutMs: 30_000,
+        stage: "runtime: existing Pi session coordinator reconnect",
+        observe: () => ({ coordinatorPresent }),
+      },
     );
   } finally {
-    await unsubscribe();
+    await raceWithTimeout(
+      Promise.resolve().then(() => unsubscribe()),
+      STAGE_TIMEOUTS.endpointCloseMs,
+      () =>
+        stageTimeoutError(
+          "cleanup: end session watch",
+          STAGE_TIMEOUTS.endpointCloseMs,
+          "session watch unsubscribe",
+          { diagnostic: rpcDiagnostic(rpc) },
+        ),
+    ).catch(() => undefined);
   }
   const notices = extensionUiEvents(rpc).filter(
     (event) =>
@@ -688,15 +1042,28 @@ async function startPi(context) {
   });
   context.children.add(child);
   const rpc = new RpcSession(child, context);
-  await waitFor("base Pi RPC startup", async () => await rpc.request("get_state"), {
-    rpc,
-    timeoutMs: 30_000,
-  });
+  await waitFor(
+    "base Pi RPC startup",
+    async () =>
+      await rpc.request("get_state", {}, 30_000, { stage: "startup: base Pi RPC get_state" }),
+    { rpc, timeoutMs: 30_000, stage: "startup: base Pi RPC get_state" },
+  );
   return rpc;
 }
 
-export async function assertPackageIsolation(rpc, candidate) {
-  const data = requireObject(await rpc.request("get_commands"), "Pi commands response");
+export async function assertPackageIsolation(rpc, candidate, timeouts = STAGE_TIMEOUTS) {
+  const bounds = { ...STAGE_TIMEOUTS, ...timeouts };
+  const data = requireObject(
+    await rpcRequest(
+      rpc,
+      "get_commands",
+      {},
+      bounds.preflightRpcMs,
+      "startup: installed candidate commands",
+      "Pi commands response",
+    ),
+    "Pi commands response",
+  );
   if (!Array.isArray(data.commands)) throw new Error("Pi commands response has no command list");
   const commandPath = (command) => command.path ?? command.sourceInfo?.path;
   for (const required of ["workflow", "resource-manager", "piw"]) {
@@ -735,23 +1102,44 @@ async function runRuntimeWorkflow(context, rpc, client, piwBinary) {
   const workflowName = "live-runtime-e2e";
   stage("running the model-free workflow through Pi");
   const runningEvents = rpc.events.length;
-  await rpc.request("prompt", { message: `/workflow ${workflowName}` });
+  await rpcRequest(
+    rpc,
+    "prompt",
+    { message: `/workflow ${workflowName}` },
+    RPC_TIMEOUT_MS,
+    "runtime: workflow start prompt",
+    "Pi workflow start prompt response",
+  );
   await waitFor(
     "the running Pi workflow widget and status",
     () => hasWorkflowUiState(rpc, workflowName, "running", runningEvents),
-    { rpc, timeoutMs: 30_000 },
+    { rpc, timeoutMs: 30_000, stage: "runtime: running widget and status" },
   );
-  const run = await findRun(client, workflowName);
+  const run = await findRun(
+    client,
+    workflowName,
+    RPC_TIMEOUT_MS,
+    rpc,
+    "runtime: server run lookup",
+  );
   const runId = run.runId;
 
   const pauseEvents = rpc.events.length;
-  await rpc.request("prompt", { message: "/workflow pause" });
+  await rpcRequest(
+    rpc,
+    "prompt",
+    { message: "/workflow pause" },
+    RPC_TIMEOUT_MS,
+    "runtime: pause prompt",
+    "Pi pause prompt response",
+  );
   await waitFor(
     "the paused Pi workflow widget and status",
     () => hasWorkflowUiState(rpc, workflowName, "paused", pauseEvents),
-    { rpc, timeoutMs: 30_000 },
+    { rpc, timeoutMs: 30_000, stage: "runtime: paused widget and status" },
   );
-  await waitForRunDisplay(client, runId, "paused", 30_000, rpc);
+  await waitForRunDisplay(client, runId, "paused", 30_000, rpc, "runtime: paused run display");
+  let lastServerStatus;
   await waitFor(
     "a parked run with no active worker",
     async () => {
@@ -760,26 +1148,48 @@ async function runRuntimeWorkflow(context, rpc, client, piwBinary) {
         "server status",
       );
       const receipt = requireObject(response.receipt, "server status receipt");
+      lastServerStatus = {
+        activeRunners: receipt.activeRunners,
+        parkedRuns: receipt.parkedRuns,
+      };
       return receipt.activeRunners === 0 && receipt.parkedRuns === 1 ? receipt : false;
     },
-    { rpc, timeoutMs: 30_000 },
+    {
+      rpc,
+      timeoutMs: 30_000,
+      stage: "runtime: parked run with no active worker",
+      observe: () => lastServerStatus,
+    },
   );
 
-  const pausedFrame = await runProcess(
-    piwBinary,
-    [runId, "--once"],
-    context.processOptions(context.project),
-  );
+  const pausedFrame = await runProcess(piwBinary, [runId, "--once"], {
+    ...context.processOptions(context.project),
+    stage: "runtime: paused piw frame",
+  });
   assertOneFrame(pausedFrame.stdout, workflowName, "paused");
 
   const resumeEvents = rpc.events.length;
-  await rpc.request("prompt", { message: "/workflow resume" });
+  await rpcRequest(
+    rpc,
+    "prompt",
+    { message: "/workflow resume" },
+    RPC_TIMEOUT_MS,
+    "runtime: resume prompt",
+    "Pi resume prompt response",
+  );
   await waitFor(
     "the resumed Pi workflow widget and status",
     () => hasWorkflowUiState(rpc, workflowName, "running", resumeEvents),
-    { rpc, timeoutMs: 30_000 },
+    { rpc, timeoutMs: 30_000, stage: "runtime: resumed widget and status" },
   );
-  const completed = await waitForRunDisplay(client, runId, "completed", RUNTIME_TIMEOUT_MS, rpc);
+  const completed = await waitForRunDisplay(
+    client,
+    runId,
+    "completed",
+    RUNTIME_TIMEOUT_MS,
+    rpc,
+    "runtime: completed run display",
+  );
   const state = requireObject(completed.state, "runtime workflow state");
   if (!isDeepStrictEqual(state.finalOutput, { smoke: "runtime-passed" })) {
     throw new Error(
@@ -789,34 +1199,46 @@ async function runRuntimeWorkflow(context, rpc, client, piwBinary) {
   await waitFor(
     "the completed Pi workflow widget and status",
     () => hasWorkflowUiState(rpc, workflowName, "completed", resumeEvents),
-    { rpc, timeoutMs: 30_000 },
+    { rpc, timeoutMs: 30_000, stage: "runtime: completed widget and status" },
   );
   if (!context.options.runtimeOnly) {
-    await waitForPiIdle(rpc, MODEL_TIMEOUT_MS);
-    await waitForCompletedSessionCapture(client, runId, rpc, MODEL_TIMEOUT_MS);
+    await waitForPiIdle(rpc, STAGE_TIMEOUTS.modelIdleMs, "post-runtime: Pi idle after workflow");
+    await waitForCompletedSessionCapture(
+      client,
+      runId,
+      rpc,
+      STAGE_TIMEOUTS.sessionCaptureMs,
+      "post-runtime: completed workflow session capture",
+    );
   }
-  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  await delay(2_000);
   if (hasWorkflowUiClear(rpc, resumeEvents)) {
     throw new Error("Pi cleared the completed workflow before its retention interval");
   }
   await waitFor(
     "Pi to clear the retained workflow widget and status",
     () => hasWorkflowUiClear(rpc, resumeEvents),
-    { rpc, timeoutMs: 75_000 },
+    {
+      rpc,
+      timeoutMs: STAGE_TIMEOUTS.retentionClearMs,
+      stage: "runtime: retained workflow widget clear",
+    },
   );
 
-  const completedFrame = await runProcess(
-    piwBinary,
-    [runId, "--once"],
-    context.processOptions(context.project),
-  );
+  const completedFrame = await runProcess(piwBinary, [runId, "--once"], {
+    ...context.processOptions(context.project),
+    stage: "runtime: completed piw frame",
+  });
   assertOneFrame(completedFrame.stdout, workflowName, "completed");
-  await rpc.assertHealthy();
+  await assertRpcHealthy(rpc, RPC_TIMEOUT_MS, "runtime: Pi health check");
   return runId;
 }
 
-async function preflightModel(context, rpc) {
-  stage(`checking authentication for ${context.options.provider}/${context.options.model}`);
+export async function preflightModel(context, rpc, timeouts = STAGE_TIMEOUTS) {
+  const bounds = { ...STAGE_TIMEOUTS, ...timeouts };
+  stage(
+    `preflight: pi auth check for ${context.options.provider}/${context.options.model} (timeout ${bounds.preflightAuthCheckMs} ms)`,
+  );
   const auth = await runProcess(
     process.execPath,
     [
@@ -829,14 +1251,27 @@ async function preflightModel(context, rpc) {
       context.options.model,
       "--json",
     ],
-    context.processOptions(context.project),
+    {
+      ...context.processOptions(context.project),
+      stage: "preflight: pi auth check",
+      timeoutMs: bounds.preflightAuthCheckMs,
+    },
   );
   const authStatus = requireObject(JSON.parse(auth.stdout), "Pi authentication status");
   if (authStatus.status !== "ready") {
     throw new Error(`Pi authentication is not ready: ${JSON.stringify(authStatus)}`);
   }
 
-  const available = requireObject(await rpc.request("get_available_models"), "Pi available models");
+  const available = requireObject(
+    await rpcRequest(
+      rpc,
+      "get_available_models",
+      {},
+      bounds.preflightRpcMs,
+      "preflight: get_available_models",
+    ),
+    "Pi available models",
+  );
   if (!Array.isArray(available.models)) throw new Error("Pi returned no available model list");
   const model = available.models.find(
     (candidate) =>
@@ -869,7 +1304,14 @@ async function preflightModel(context, rpc) {
       `The exact model did not adopt its requested output allowance: ${model.maxTokens}`,
     );
   }
-  const state = await rpc.request("get_state");
+  const state = await rpcRequest(
+    rpc,
+    "get_state",
+    {},
+    bounds.preflightRpcMs,
+    "preflight: get_state",
+    "Pi selected model verification",
+  );
   assertExactModel(state, context.options.provider, context.options.model, model.api);
   return model.api;
 }
@@ -879,36 +1321,51 @@ async function runModelWorkflow(context, rpc, client, api) {
   stage(
     `running the real-model workflow through ${context.options.provider}/${context.options.model}`,
   );
-  await rpc.request("prompt", { message: "Reply READY without using tools." });
-  await waitForPiIdle(rpc, MODEL_TIMEOUT_MS);
-  await rpc.request("prompt", {
-    message: `Use the workflow tool to start ${workflowName} exactly once with this input: ${JSON.stringify({ directory: context.project })}. This is a workflow handoff and timeout-recovery test. After the start call, end your reply. Do not run commands or submit a step before its workflow message arrives.`,
-  });
-  const run = await findRun(client, workflowName, MODEL_TIMEOUT_MS, rpc);
-  rpc.expectedModelAbort = async (event) => {
-    const entries = await rpc.request("get_entries");
-    if (workflowAbortAttempt(event, entries?.entries, run.runId) === undefined) return false;
-    try {
-      // Cancellation can reach Pi before the runner records the timeout outcome.
-      return await waitFor(
-        "the exact aborted attempt's durable timeout",
-        async () => {
-          const view = await client.getRun(run.runId);
-          return isExpectedWorkflowAbort(event, entries?.entries, view?.state, run.runId);
-        },
-        { timeoutMs: RPC_TIMEOUT_MS },
-      );
-    } catch {
-      return false;
-    }
-  };
+  await rpcRequest(
+    rpc,
+    "prompt",
+    { message: "Reply READY without using tools." },
+    STAGE_TIMEOUTS.preflightRpcMs,
+    "provider: READY prompt",
+    "Pi READY prompt response",
+  );
+  await waitForPiIdle(rpc, STAGE_TIMEOUTS.modelIdleMs, "provider: READY idle");
+  await rpcRequest(
+    rpc,
+    "prompt",
+    {
+      message: `Use the workflow tool to start ${workflowName} exactly once with this input: ${JSON.stringify({ directory: context.project })}. This is a workflow handoff and timeout-recovery test. After the start call, end your reply. Do not run commands or submit a step before its workflow message arrives.`,
+    },
+    STAGE_TIMEOUTS.preflightRpcMs,
+    "provider: workflow start prompt",
+    "Pi workflow start prompt response",
+  );
+  const run = await findRun(
+    client,
+    workflowName,
+    STAGE_TIMEOUTS.modelIdleMs,
+    rpc,
+    "provider: workflow run lookup",
+  );
+  rpc.expectedModelAbort = async (event) =>
+    await verifyExpectedModelAbort(rpc, client, event, run.runId);
+  let lastActiveDisplay;
   const active = await waitFor(
     "the live model's running workflow display",
     async () => {
       const view = await client.getRun(run.runId);
+      lastActiveDisplay = {
+        status: view?.display?.status ?? null,
+        activity: view?.display?.activity ?? null,
+      };
       return view?.display?.activity === "origin_turn" ? view : false;
     },
-    { rpc, timeoutMs: MODEL_TIMEOUT_MS },
+    {
+      rpc,
+      timeoutMs: STAGE_TIMEOUTS.modelIdleMs,
+      stage: "provider: running workflow display",
+      observe: () => lastActiveDisplay,
+    },
   );
   if (
     active.display.status !== "running" ||
@@ -919,7 +1376,14 @@ async function runModelWorkflow(context, rpc, client, api) {
       `Active workflow display or response controls are incorrect: ${JSON.stringify(active.display)}`,
     );
   }
-  const completed = await waitForRunDisplay(client, run.runId, "completed", MODEL_TIMEOUT_MS, rpc);
+  const completed = await waitForRunDisplay(
+    client,
+    run.runId,
+    "completed",
+    MODEL_TIMEOUT_MS,
+    rpc,
+    "provider: workflow completion display",
+  );
   const state = requireObject(completed.state, "model workflow state");
   const expected = {
     smoke: "model-passed",
@@ -967,10 +1431,26 @@ async function runModelWorkflow(context, rpc, client, api) {
     throw new Error(`Model workflow unexpectedly restarted: ${JSON.stringify(run)}`);
   }
 
-  await waitForPiIdle(rpc, MODEL_TIMEOUT_MS);
-  await waitForCompletedSessionCapture(client, run.runId, rpc, MODEL_TIMEOUT_MS);
+  await waitForPiIdle(rpc, STAGE_TIMEOUTS.modelIdleMs, "post-workflow: Pi idle after workflow");
+  await waitForCompletedSessionCapture(
+    client,
+    run.runId,
+    rpc,
+    STAGE_TIMEOUTS.sessionCaptureMs,
+    "post-workflow: completed workflow session capture",
+  );
 
-  const entriesData = requireObject(await rpc.request("get_entries"), "Pi entries response");
+  const entriesData = requireObject(
+    await rpcRequest(
+      rpc,
+      "get_entries",
+      {},
+      STAGE_TIMEOUTS.preflightRpcMs,
+      "post-workflow: session entries",
+      "Pi entries response",
+    ),
+    "Pi entries response",
+  );
   if (!Array.isArray(entriesData.entries)) throw new Error("Pi returned no session entries");
   const starts = entriesData.entries.flatMap((entry) =>
     entry.message?.role === "assistant" && Array.isArray(entry.message.content)
@@ -1037,12 +1517,19 @@ async function runModelWorkflow(context, rpc, client, api) {
       : total;
   }, 0);
   assertExactModel(
-    await rpc.request("get_state"),
+    await rpcRequest(
+      rpc,
+      "get_state",
+      {},
+      STAGE_TIMEOUTS.preflightRpcMs,
+      "post-workflow: final Pi state",
+      "Pi final selected model verification",
+    ),
     context.options.provider,
     context.options.model,
     api,
   );
-  await rpc.assertHealthy();
+  await assertRpcHealthy(rpc, STAGE_TIMEOUTS.preflightRpcMs, "post-workflow: Pi health check");
   return { costUsd, runId: run.runId };
 }
 
@@ -1056,21 +1543,41 @@ async function waitForEndpointClosed(endpoint) {
           socket.destroy();
           resolve(false);
         });
-        socket.once("error", () => resolve(true));
+        socket.once("error", () => {
+          socket.destroy();
+          resolve(true);
+        });
       }),
-    { timeoutMs: 10_000 },
+    {
+      timeoutMs: STAGE_TIMEOUTS.endpointCloseMs,
+      stage: "cleanup: workflow server endpoint close",
+    },
   );
 }
 
-async function stopChildren(children) {
-  for (const child of children) {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+export async function stopChildren(children, options = {}) {
+  const stopGraceMs = options.stopGraceMs ?? 500;
+  const killGraceMs = options.killGraceMs ?? STAGE_TIMEOUTS.processKillGraceMs;
+  const list = [...children];
+  for (const child of list) {
+    if (isChildRunning(child)) child.kill("SIGTERM");
   }
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  for (const child of children) {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-  }
+  await Promise.all(
+    list.filter(isChildRunning).map((child) => waitForChildExit(child, stopGraceMs)),
+  );
+  const remaining = list.filter(isChildRunning);
+  for (const child of remaining) child.kill("SIGKILL");
+  await Promise.all(remaining.map((child) => waitForChildExit(child, killGraceMs)));
   children.clear();
+}
+
+async function settleCleanup(context, label, action) {
+  try {
+    await action();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    stage(`cleanup issue (${label}): ${tail(sanitize(message, context), 2_000)}`);
+  }
 }
 
 async function execute(root, options) {
@@ -1191,14 +1698,16 @@ async function execute(root, options) {
 
     const packageJson = JSON.parse(await fs.readFile(path.join(candidate, "package.json"), "utf8"));
     const piVersion = (
-      await runProcess(
-        process.execPath,
-        [options.piEntry, "--version"],
-        context.processOptions(context.project),
-      )
+      await runProcess(process.execPath, [options.piEntry, "--version"], {
+        ...context.processOptions(context.project),
+        stage: "startup: package Pi version",
+      })
     ).stdout.trim();
     const rustVersion = (
-      await runProcess("rustc", ["--version"], context.processOptions(context.project))
+      await runProcess("rustc", ["--version"], {
+        ...context.processOptions(context.project),
+        stage: "startup: rustc version",
+      })
     ).stdout.trim();
 
     const databasePath = path.join(context.home, ".pi", "agent", "workflows", "state.sqlite");
@@ -1211,6 +1720,7 @@ async function execute(root, options) {
       {
         rpc,
         timeoutMs: 30_000,
+        stage: "startup: initial incompatible-state server failure",
       },
     );
     await moveIncompatibleState(databasePath);
@@ -1223,7 +1733,17 @@ async function execute(root, options) {
       databasePath,
       env: context.env,
     });
-    await client.ensureAvailable();
+    stage(`startup: workflow client connection (timeout ${RPC_TIMEOUT_MS} ms)`);
+    await raceWithTimeout(
+      Promise.resolve().then(() => client.ensureAvailable()),
+      RPC_TIMEOUT_MS,
+      () =>
+        stageTimeoutError(
+          "startup: workflow client connection",
+          RPC_TIMEOUT_MS,
+          "client ensureAvailable",
+        ),
+    );
     await waitForSessionCoordinator(client, context.sessionId, rpc);
 
     const runtimeRunId = await runRuntimeWorkflow(context, rpc, client, piwBinary);
@@ -1238,14 +1758,20 @@ async function execute(root, options) {
     }
 
     const serverStatus = requireAccepted(
-      await client.request({ operation: "server.status" }),
+      await clientRequest(
+        client,
+        { operation: "server.status" },
+        RPC_TIMEOUT_MS,
+        "final: server status",
+        "final server status response",
+      ),
       "final server status",
     );
     const serverReceipt = requireObject(serverStatus.receipt, "final server status receipt");
     if (serverReceipt.lifecycleContradictions !== 0 || serverReceipt.ambiguousEffects !== 0) {
       throw new Error(`Server ended with unsafe state: ${JSON.stringify(serverReceipt)}`);
     }
-    await rpc.assertHealthy();
+    await assertRpcHealthy(rpc, RPC_TIMEOUT_MS, "final: Pi health check");
     process.stdout.write(
       `${JSON.stringify({
         api: api ?? null,
@@ -1266,19 +1792,68 @@ async function execute(root, options) {
     const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
     throw new Error(sanitize(message, context));
   } finally {
-    if (rpc !== undefined) await rpc.stop();
+    if (rpc !== undefined) {
+      await settleCleanup(context, "Pi RPC stop", async () => {
+        await raceWithTimeout(
+          rpc.stop(),
+          STAGE_TIMEOUTS.piStopGraceMs + STAGE_TIMEOUTS.processKillGraceMs + 5_000,
+          () =>
+            stageTimeoutError(
+              "cleanup: Pi RPC stop",
+              STAGE_TIMEOUTS.piStopGraceMs + STAGE_TIMEOUTS.processKillGraceMs + 5_000,
+              "Pi RPC stop",
+            ),
+        );
+      });
+    }
     if (client !== undefined) {
       const endpoint = client.endpoint;
-      try {
-        await client.request({ operation: "server.stop" });
-      } catch {
-        // The server is already stopped or never became available.
-      }
-      await client.close();
-      await waitForEndpointClosed(endpoint);
+      await settleCleanup(context, "server stop", async () => {
+        await raceWithTimeout(
+          Promise.resolve().then(() => client.request({ operation: "server.stop" })),
+          STAGE_TIMEOUTS.endpointCloseMs,
+          () =>
+            stageTimeoutError(
+              "cleanup: server stop request",
+              STAGE_TIMEOUTS.endpointCloseMs,
+              "server stop request",
+            ),
+        );
+      });
+      await settleCleanup(context, "client close", async () => {
+        await raceWithTimeout(
+          Promise.resolve().then(() => client.close()),
+          STAGE_TIMEOUTS.endpointCloseMs,
+          () =>
+            stageTimeoutError(
+              "cleanup: client close",
+              STAGE_TIMEOUTS.endpointCloseMs,
+              "workflow client close",
+            ),
+        );
+      });
+      await settleCleanup(context, "endpoint close", async () => {
+        await waitForEndpointClosed(endpoint);
+      });
     }
-    await stopChildren(context.children);
-    if (fixtureServer !== undefined) await new Promise((resolve) => fixtureServer.close(resolve));
+    await settleCleanup(context, "child process stop", async () => {
+      await stopChildren(context.children);
+    });
+    if (fixtureServer !== undefined) {
+      await settleCleanup(context, "fixture server close", async () => {
+        fixtureServer.closeAllConnections?.();
+        await raceWithTimeout(
+          new Promise((resolve) => fixtureServer.close(() => resolve())),
+          STAGE_TIMEOUTS.endpointCloseMs,
+          () =>
+            stageTimeoutError(
+              "cleanup: fixture server close",
+              STAGE_TIMEOUTS.endpointCloseMs,
+              "fixture server close",
+            ),
+        );
+      });
+    }
   }
 }
 
