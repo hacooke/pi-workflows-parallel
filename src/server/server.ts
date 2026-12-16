@@ -3575,6 +3575,8 @@ export class WorkflowServer {
         ...(this.options.coAgentClient === undefined ? {} : { client: this.options.coAgentClient }),
         store: {
           findOpenCoAgentAttempts: (id) => this.runStore.findOpenCoAgentAttempts(id),
+          listCoAgentAttempts: (id) => this.runStore.listCoAgentAttempts(id),
+          importCoAgentSession: (id, request) => this.runStore.importCoAgentSession(id, request),
           closeCoAgentAttempt: (id, request: CoAgentCloseRequest) =>
             this.runStore.closeCoAgentAttemptAtTerminalCleanup(id, request),
         },
