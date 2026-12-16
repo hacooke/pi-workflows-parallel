@@ -430,8 +430,9 @@ worker is live or unknown, and keeps the row's earlier error in the settling
 reason; the next resume creates a fresh attempt. Once the last open row
 of a finished run is settled, `close` and `retry` also purge that run's
 participant inbox through the co-agent API, and print `purged`, `skipped`, or
-`failed` with the reason. The workflow server never opens the transport state
-root.
+`failed` with the reason. Ordinary runs and operator row commands never open
+the transport state root; the server lazy-loads it only for terminal cleanup or
+cancellation reconciliation of a run that durably recorded co-agent attempts.
 
 Co-agent nodes require `@hacooke/pi-co-agent` 0.3.0. The package pins that exact
 published version, and the runtime is imported statically. The

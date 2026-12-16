@@ -11,6 +11,7 @@ import { coAgentOrchestratorKey } from "../src/workflows/co-agent/naming.js";
 import { CO_AGENT_SESSION_SPOOL_ENV } from "../src/workflows/co-agent/session.js";
 import { coAgent, defineWorkflow } from "../src/workflows/definition.js";
 import { WorkflowEngine } from "../src/workflows/engine.js";
+import { CancelledError } from "../src/workflows/errors.js";
 import { RUN_STATE_SCHEMA, WorkflowRunStore } from "../src/workflows/store.js";
 import { executionTransition } from "../src/workflows/transitions.js";
 import {
@@ -49,6 +50,8 @@ async function scriptedClient(options: {
     env?: Record<string, string> | undefined;
     piArgs?: string[] | undefined;
   }) => void;
+  /** Holds spawn open so a cancel can land while the worker launch is in flight. */
+  spawnGate?: () => Promise<void>;
   /**
    * Refuse a close without proving the worker gone. `count` is the 1-based close
    * attempt, so a test can fail the node's close and let cleanup's retry pass.
@@ -81,6 +84,7 @@ async function scriptedClient(options: {
       calls.spawns += 1;
       calls.spawnNames.push(params.name);
       options.onSpawn?.(params);
+      await options.spawnGate?.();
       childKey = `co-agent-${params.name}`.slice(0, 32);
       terminals.set("be-1", { address: "be-1", name: childKey, state: "live" });
       return resultOk<CoAgentHandle>({
@@ -746,6 +750,100 @@ describe("WorkflowEngine co-agent cleanup", () => {
     expect(store.findOpenCoAgentAttempts(runId)).toEqual([]);
     expect(harness.calls.purged).toEqual([coAgentOrchestratorKey(runId)]);
     expect(terminalCleanup(store, runId)?.closed).toHaveLength(1);
+  }, 30_000);
+
+  it("closes a worker spawned after cancellation landed during the launch race", async () => {
+    let spawnStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      spawnStarted = resolve;
+    });
+    let releaseSpawn: () => void = () => undefined;
+    const spawnGate = new Promise<void>((resolve) => {
+      releaseSpawn = resolve;
+    });
+    const harness = await scriptedClient({
+      onWait: async () => idle(),
+      onSpawn: () => spawnStarted(),
+      spawnGate: () => spawnGate,
+    });
+    const runId = `${RUN_ID}-launch-race`;
+    const store = new WorkflowRunStore(
+      await makeStateDatabasePath("pi-workflows-co-agent-launch-race"),
+    );
+    const engine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    });
+    const workflow = oneNodeCoAgentWorkflow("co-agent-launch-race", {
+      workerRetention: "always",
+    });
+    const abort = new AbortController();
+    const runPromise = engine.run(workflow, {}, { runId, signal: abort.signal });
+    await started;
+    abort.abort(new CancelledError());
+    releaseSpawn();
+    const result = await runPromise;
+
+    expect(result.state.status).toBe("cancelled");
+    // The just-spawned worker is interrupted and closed through the existing
+    // launch-failure discard path, and no launching/launched row stays open.
+    expect(harness.calls.interrupts).toEqual(["be-1"]);
+    expect(harness.calls.closes).toEqual(["be-1"]);
+    expect(store.findOpenCoAgentAttempts(runId)).toEqual([]);
+    expect(harness.calls.purged).toEqual([coAgentOrchestratorKey(runId)]);
+  }, 30_000);
+
+  it("closes a retained worker when a resumed run is cancelled before its co-agent node dispatches", async () => {
+    let firstEngine: WorkflowEngine | undefined;
+    const harness = await scriptedClient({
+      onWait: async (wait) => {
+        if (wait === 1) {
+          firstEngine?.park();
+          return idle();
+        }
+        return idle();
+      },
+    });
+    const runId = `${RUN_ID}-resume-cancel-retained`;
+    const store = new WorkflowRunStore(
+      await makeStateDatabasePath("pi-workflows-co-agent-resume-cancel"),
+    );
+    firstEngine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+    });
+    const workflow = oneNodeCoAgentWorkflow("co-agent-resume-cancel", {
+      workerRetention: "always",
+    });
+    const parked = await firstEngine.run(workflow, {}, { runId });
+    expect(parked.state.status).toBe("running");
+    expect(store.findOpenCoAgentAttempts(runId)).toHaveLength(1);
+    expect(harness.calls.closes).toEqual([]);
+
+    let resumedEngine: WorkflowEngine | undefined;
+    resumedEngine = new WorkflowEngine({
+      executor: new ScriptedExecutor(),
+      store,
+      coAgent: { client: harness.client, waitSliceMs: 50 },
+      onRunStarted: () => {
+        resumedEngine?.cancel();
+      },
+    });
+    const result = await resumedEngine.resumeRun(workflow, runId);
+
+    expect(result.state.status).toBe("cancelled");
+    // The co-agent node never dispatched in the resumed execution, so the
+    // terminal cleanup still has to find and close the earlier open row.
+    expect(harness.calls.interrupts).toEqual(["be-1"]);
+    expect(harness.calls.closes).toEqual(["be-1"]);
+    expect(store.findOpenCoAgentAttempts(runId)).toEqual([]);
+    expect(harness.calls.purged).toEqual([coAgentOrchestratorKey(runId)]);
+    const cleanup = terminalCleanup(store, runId);
+    expect(cleanup?.purged).toBe(true);
+    expect(cleanup?.retained).toEqual([]);
+    expect(cleanup?.closed).toHaveLength(1);
   }, 30_000);
 
   it("closes a worker kept on a cancelled run", async () => {

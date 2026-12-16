@@ -169,6 +169,8 @@ export class WorkflowEngine {
   private parked = false;
   private paused = false;
   private wakePause: (() => void) | null = null;
+  private cancelSignal: AbortSignal | undefined;
+  private cancelSignalCleanup: (() => void) | undefined;
 
   constructor(options: WorkflowEngineOptions) {
     this.executor = options.executor;
@@ -251,6 +253,31 @@ export class WorkflowEngine {
     this.wakePause?.();
   }
 
+  /** Bind one external cancel signal for a run/resume call; cancel survives reset. */
+  private bindCancelSignal(signal: AbortSignal | undefined): void {
+    this.releaseCancelSignal();
+    this.cancelSignal = signal;
+    if (signal === undefined) return;
+    if (signal.aborted) {
+      this.cancelled = true;
+      return;
+    }
+    const onAbort = () => this.cancel();
+    signal.addEventListener("abort", onAbort, { once: true });
+    this.cancelSignalCleanup = () => signal.removeEventListener("abort", onAbort);
+  }
+
+  private releaseCancelSignal(): void {
+    this.cancelSignalCleanup?.();
+    this.cancelSignalCleanup = undefined;
+    this.cancelSignal = undefined;
+  }
+
+  private async awaitWithCancel<T>(value: Promise<T>): Promise<T> {
+    if (this.cancelSignal === undefined) return await value;
+    return await Promise.race([value, abortRejection(this.cancelSignal)]);
+  }
+
   /**
    * Stop without a terminal event so another runner can claim and resume
    * the run. The active node aborts; its partial attempt is never recorded,
@@ -288,64 +315,78 @@ export class WorkflowEngine {
   async run(
     workflow: WorkflowDefinition,
     input: unknown,
-    options: { workflowSource?: WorkflowSource; runId?: string } = {},
+    options: { workflowSource?: WorkflowSource; runId?: string; signal?: AbortSignal } = {},
   ): Promise<WorkflowRunResult> {
     workflow = isCompiledWorkflow(workflow) ? workflow : compileWorkflowDefinition(workflow);
     validateWorkflowDefinition(workflow);
-    // Fail before any run row exists so bad input cannot leave partial state.
-    const suppliedInput = input === undefined ? null : input;
-    const normalizedInput = workflow.input ? await workflow.input(suppliedInput) : suppliedInput;
-    assertJsonSerializable(normalizedInput, "Workflow run input");
     if (options.runId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(options.runId)) {
       throw new Error(`Invalid workflow run id: ${JSON.stringify(options.runId)}`);
     }
     this.cancelled = false;
     this.paused = false;
     this.parked = false;
-
-    const state = await this.createRunState(
-      workflow,
-      normalizedInput,
-      options.workflowSource,
-      options.runId,
-    );
-    const initialSettings =
-      workflow.settings === undefined
-        ? []
-        : [
-            {
-              mountPath: "",
-              invocation: 1,
-              settings: (await resolveInitialWorkflowSettings(workflow.settings, normalizedInput))
-                .json,
-            },
-          ];
-    const runId = await this.store.initializeRun(workflow, state, { initialSettings });
-    await this.persist(runId, state, {
-      scope: "run",
-      type: "run_started",
-      payload: {
-        workflowName: workflow.name,
-        ...(state.runTitle ? { runTitle: state.runTitle } : {}),
-        input: state.input,
-      },
-    });
-    // Awaited so anything the hook writes (e.g. a session binding and its
-    // `session_bound` event) lands before node events and can never trail
-    // the terminal event of a fast run.
-    await this.onRunStarted?.(runId, state);
-
+    this.bindCancelSignal(options.signal);
     try {
-      await this.executeGraph(workflow, state, runId);
-    } catch (error) {
-      if (isClaimLostError(error)) throw error;
-      if (isRunParkedError(error) || this.parked) {
+      // Fail before any run row exists so bad input cannot leave partial state.
+      const suppliedInput = input === undefined ? null : input;
+      const normalizedInput = workflow.input
+        ? await this.awaitWithCancel(workflow.input(suppliedInput))
+        : suppliedInput;
+      assertJsonSerializable(normalizedInput, "Workflow run input");
+      if (this.cancelled) throw new CancelledError();
+
+      const state = await this.createRunState(
+        workflow,
+        normalizedInput,
+        options.workflowSource,
+        options.runId,
+      );
+      if (this.cancelled) throw new CancelledError();
+      const initialSettings =
+        workflow.settings === undefined
+          ? []
+          : [
+              {
+                mountPath: "",
+                invocation: 1,
+                settings: (
+                  await this.awaitWithCancel(
+                    resolveInitialWorkflowSettings(workflow.settings, normalizedInput),
+                  )
+                ).json,
+              },
+            ];
+      if (this.cancelled) throw new CancelledError();
+      const runId = await this.store.initializeRun(workflow, state, { initialSettings });
+      try {
+        await this.persist(runId, state, {
+          scope: "run",
+          type: "run_started",
+          payload: {
+            workflowName: workflow.name,
+            ...(state.runTitle ? { runTitle: state.runTitle } : {}),
+            input: state.input,
+          },
+        });
+        // Awaited so anything the hook writes (e.g. a session binding and its
+        // `session_bound` event) lands before node events and can never trail
+        // the terminal event of a fast run.
+        await this.onRunStarted?.(runId, state);
+        if (this.cancelled) throw new CancelledError();
+
+        await this.executeGraph(workflow, state, runId);
+      } catch (error) {
+        if (isClaimLostError(error)) throw error;
+        if (isRunParkedError(error) || this.parked) {
+          return { runId, state };
+        }
+        await this.finishAfterError(runId, state, error);
         return { runId, state };
       }
-      await this.finishAfterError(runId, state, error);
       return { runId, state };
+    } finally {
+      this.releaseCancelSignal();
     }
-    return { runId, state };
   }
 
   /**
@@ -359,6 +400,7 @@ export class WorkflowEngine {
     options: {
       workflowSource?: WorkflowSource;
       resumeInteractionAttemptId?: string;
+      signal?: AbortSignal;
     } = {},
   ): Promise<WorkflowRunResult> {
     workflow = isCompiledWorkflow(workflow) ? workflow : compileWorkflowDefinition(workflow);
@@ -368,107 +410,130 @@ export class WorkflowEngine {
     this.cancelled = false;
     this.paused = false;
     this.parked = false;
-    const stored = await this.store.readRunState(runId);
-    if (stored === null) throw new Error(`Cannot resume unreadable workflow run: ${runId}`);
-    const sourceMismatch = workflowIdentityMismatch(stored, workflow, options.workflowSource);
-    if (sourceMismatch) {
-      throw new WorkflowSourceChangedError(runId);
-    }
-    const state = await this.store.prepareRunResume(runId);
-
-    const point = this.resumePointFor(workflow, state);
-    const interruptedNode =
-      state.currentNode !== undefined ? workflow.nodes[state.currentNode] : undefined;
-    // A co-agent attempt keeps its exact attempt id only while that id still
-    // owns recoverable worker state. A row closed without an accepted report
-    // (park or cancel cleanup closed the worker) cannot launch again under the
-    // same id, so the node starts a fresh attempt and a fresh worker name.
-    const keepCoAgentAttempt =
-      interruptedNode?.nodeType === "co-agent" &&
-      state.currentNode !== undefined &&
-      state.currentAttemptId !== undefined &&
-      (await this.coAgentAttemptResumable(runId, state.currentNode, state.currentAttemptId));
-    let resumedAttempt: ResumedNodeAttempt | undefined;
-    if (
-      state.currentNode !== undefined &&
-      state.currentAttemptId !== undefined &&
-      state.currentNodeStartedAt !== undefined &&
-      (interruptedNode?.nodeType === "checkpoint" ||
-        keepCoAgentAttempt ||
-        (interruptedNode?.nodeType === "agent" &&
-          (assistantMessageConfig(interruptedNode) !== undefined ||
-            options.resumeInteractionAttemptId === state.currentAttemptId)))
-    ) {
-      const resumedSettings = await this.persistedSettingsBinding(state);
-      resumedAttempt = {
-        nodeId: state.currentNode,
-        attemptId: state.currentAttemptId,
-        startedAt: state.currentNodeStartedAt,
-        ...(state.currentNodeTimeoutMs === undefined
-          ? {}
-          : { timeoutMs: state.currentNodeTimeoutMs, elapsedMs: state.currentNodeElapsedMs ?? 0 }),
-        ...(resumedSettings !== undefined ? { settings: resumedSettings } : {}),
-      };
-    }
-    // A resumed run starts unpaused. Submitted and non-agent nodes normally
-    // discard stale in-flight markers and start a new attempt. A submitted
-    // interaction and an assistant-message node keep their exact attempt id
-    // so durable origin-session work is never detached from its contract.
-    delete state.paused;
-    if (resumedAttempt === undefined) {
-      delete state.currentNode;
-      delete state.currentAttemptId;
-      delete state.currentNodeStartedAt;
-      delete state.currentNodeTimeoutMs;
-      delete state.currentNodeElapsedMs;
-      delete state.currentSettingsScopeId;
-      delete state.currentSettingsChangeNumber;
-      delete state.currentSettingsHash;
-      delete state.statusDetail;
-    }
-    await this.persist(runId, state, {
-      scope: "run",
-      type: "run_resumed",
-      payload: {
-        ...(point.nodeId !== null ? { resumeAt: point.nodeId } : {}),
-        ...(resumedAttempt !== undefined ? { resumedAttemptId: resumedAttempt.attemptId } : {}),
-        replayedSteps: state.steps.length,
-      },
-    });
-    await this.onRunStarted?.(runId, state);
-
-    if (point.nodeId === null) {
-      // The last attempt finished before the terminal event was committed.
-      if (point.failedResult === undefined) {
-        await this.finishRun(runId, state, "completed", { finalOutput: point.lastOutput });
-      } else {
-        const timedOut = point.failedResult.outcome === "timed_out";
-        await this.finishRun(runId, state, timedOut ? "timed_out" : "failed", {
-          error: point.failedResult.error ?? `Workflow node failed: ${point.failedResult.nodeId}`,
-        });
-      }
-      return { runId, state };
-    }
-
+    this.bindCancelSignal(options.signal);
     try {
-      await this.executeGraph(
-        workflow,
-        state,
-        runId,
-        point.nodeId,
-        countExecutableSteps(workflow, state.steps),
-        point.lastOutput,
-        resumedAttempt,
-      );
-    } catch (error) {
-      if (isClaimLostError(error)) throw error;
-      if (isRunParkedError(error) || this.parked) {
+      const stored = await this.store.readRunState(runId);
+      if (stored === null) throw new Error(`Cannot resume unreadable workflow run: ${runId}`);
+      const sourceMismatch = workflowIdentityMismatch(stored, workflow, options.workflowSource);
+      if (sourceMismatch) {
+        throw new WorkflowSourceChangedError(runId);
+      }
+      const state = await this.store.prepareRunResume(runId);
+      try {
+        const point = this.resumePointFor(workflow, state);
+        const interruptedNode =
+          state.currentNode !== undefined ? workflow.nodes[state.currentNode] : undefined;
+        // A co-agent attempt keeps its exact attempt id only while that id still
+        // owns recoverable worker state. A row closed without an accepted report
+        // (park or cancel cleanup closed the worker) cannot launch again under the
+        // same id, so the node starts a fresh attempt and a fresh worker name.
+        const keepCoAgentAttempt =
+          interruptedNode?.nodeType === "co-agent" &&
+          state.currentNode !== undefined &&
+          state.currentAttemptId !== undefined &&
+          (await this.coAgentAttemptResumable(runId, state.currentNode, state.currentAttemptId));
+        let resumedAttempt: ResumedNodeAttempt | undefined;
+        if (
+          state.currentNode !== undefined &&
+          state.currentAttemptId !== undefined &&
+          state.currentNodeStartedAt !== undefined &&
+          (interruptedNode?.nodeType === "checkpoint" ||
+            keepCoAgentAttempt ||
+            (interruptedNode?.nodeType === "agent" &&
+              (assistantMessageConfig(interruptedNode) !== undefined ||
+                options.resumeInteractionAttemptId === state.currentAttemptId)))
+        ) {
+          const resumedSettings = await this.persistedSettingsBinding(state);
+          resumedAttempt = {
+            nodeId: state.currentNode,
+            attemptId: state.currentAttemptId,
+            startedAt: state.currentNodeStartedAt,
+            ...(state.currentNodeTimeoutMs === undefined
+              ? {}
+              : {
+                  timeoutMs: state.currentNodeTimeoutMs,
+                  elapsedMs: state.currentNodeElapsedMs ?? 0,
+                }),
+            ...(resumedSettings !== undefined ? { settings: resumedSettings } : {}),
+          };
+        }
+        // A resumed run starts unpaused. Submitted and non-agent nodes normally
+        // discard stale in-flight markers and start a new attempt. A submitted
+        // interaction and an assistant-message node keep their exact attempt id
+        // so durable origin-session work is never detached from its contract.
+        delete state.paused;
+        if (resumedAttempt === undefined) {
+          delete state.currentNode;
+          delete state.currentAttemptId;
+          delete state.currentNodeStartedAt;
+          delete state.currentNodeTimeoutMs;
+          delete state.currentNodeElapsedMs;
+          delete state.currentSettingsScopeId;
+          delete state.currentSettingsChangeNumber;
+          delete state.currentSettingsHash;
+          delete state.statusDetail;
+        }
+        if (this.cancelled) throw new CancelledError();
+        await this.persist(runId, state, {
+          scope: "run",
+          type: "run_resumed",
+          payload: {
+            ...(point.nodeId !== null ? { resumeAt: point.nodeId } : {}),
+            ...(resumedAttempt !== undefined ? { resumedAttemptId: resumedAttempt.attemptId } : {}),
+            replayedSteps: state.steps.length,
+          },
+        });
+        await this.onRunStarted?.(runId, state);
+        if (this.cancelled) throw new CancelledError();
+
+        if (point.nodeId === null) {
+          if (this.cancelled) {
+            await this.finishRun(runId, state, "cancelled", { error: "Workflow run cancelled" });
+            return { runId, state };
+          }
+          // The last attempt finished before the terminal event was committed.
+          if (point.failedResult === undefined) {
+            await this.finishRun(runId, state, "completed", { finalOutput: point.lastOutput });
+          } else {
+            const timedOut = point.failedResult.outcome === "timed_out";
+            await this.finishRun(runId, state, timedOut ? "timed_out" : "failed", {
+              error:
+                point.failedResult.error ?? `Workflow node failed: ${point.failedResult.nodeId}`,
+            });
+          }
+          return { runId, state };
+        }
+
+        try {
+          await this.executeGraph(
+            workflow,
+            state,
+            runId,
+            point.nodeId,
+            countExecutableSteps(workflow, state.steps),
+            point.lastOutput,
+            resumedAttempt,
+          );
+        } catch (error) {
+          if (isClaimLostError(error)) throw error;
+          if (isRunParkedError(error) || this.parked) {
+            return { runId, state };
+          }
+          await this.finishAfterError(runId, state, error);
+          return { runId, state };
+        }
+        return { runId, state };
+      } catch (error) {
+        if (isClaimLostError(error)) throw error;
+        if (isRunParkedError(error) || this.parked) {
+          return { runId, state };
+        }
+        await this.finishAfterError(runId, state, error);
         return { runId, state };
       }
-      await this.finishAfterError(runId, state, error);
-      return { runId, state };
+    } finally {
+      this.releaseCancelSignal();
     }
-    return { runId, state };
   }
 
   /**
@@ -1699,7 +1764,24 @@ export class WorkflowEngine {
    * the next cleanup pass retries it.
    */
   private async finalizeCoAgentInbox(runId: string): Promise<JsonValue | undefined> {
-    if (!this.coAgentUsed) return undefined;
+    if (!this.coAgentUsed) {
+      // A resumed run can reach a terminal transition before its co-agent node
+      // dispatches, while rows from the earlier execution are still open. Check
+      // those rows before skipping cleanup, without loading the transport for a
+      // run that never had co-agent attempts.
+      try {
+        const open = await this.store.findOpenCoAgentAttempts(runId);
+        if (open.length === 0) return undefined;
+      } catch (error) {
+        return {
+          schema: CO_AGENT_RUN_CLEANUP_SCHEMA,
+          purged: false,
+          closed: [],
+          retained: [],
+          error: `co-agent attempt lookup failed: ${errorMessage(error)}`,
+        } as unknown as JsonValue;
+      }
+    }
     // Join a teardown that outran the abort grace before closing anything: the
     // node is already closing that worker, and a second close would repeat an
     // uncertain side effect on the same terminal.

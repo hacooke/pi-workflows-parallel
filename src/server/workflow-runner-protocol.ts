@@ -4,6 +4,7 @@ export const MAX_WORKFLOW_RUNNER_PROTOCOL_MESSAGE_BYTES = 1024 * 1024;
 export const WORKFLOW_RUNNER_CONTENT_CHUNK_BYTES = 512 * 1024;
 export const WORKFLOW_RUNNER_MESSAGE_SCHEMA = "pi-workflows.runner-message.v1" as const;
 export const WORKFLOW_RUNNER_RESPONSE_SCHEMA = "pi-workflows.runner-response.v1" as const;
+export const WORKFLOW_RUNNER_CONTROL_SCHEMA = "pi-workflows.runner-control.v1" as const;
 export const WORKFLOW_RUNNER_CONTENT_REFERENCE_SCHEMA =
   "pi-workflows.runner-content-reference.v1" as const;
 export const WORKFLOW_RUNNER_CONTENT_CHUNK_SCHEMA = "pi-workflows.runner-content-chunk.v1" as const;
@@ -92,6 +93,19 @@ export type WorkflowRunnerResponse = {
   error?: string;
 };
 
+/** Server-to-runner control frame; the runner validates launch identity before acting. */
+export type WorkflowRunnerControl = {
+  schema: typeof WORKFLOW_RUNNER_CONTROL_SCHEMA;
+  kind: "runner.cancel";
+  runId: string;
+  generation: number;
+  runnerEpoch: string;
+};
+
+export type WorkflowRunnerServerFrame =
+  | { kind: "response"; response: WorkflowRunnerResponse }
+  | { kind: "control"; control: WorkflowRunnerControl };
+
 export type WorkflowRunnerContentReference = {
   schema: typeof WORKFLOW_RUNNER_CONTENT_REFERENCE_SCHEMA;
   sha256: string;
@@ -165,7 +179,9 @@ export function runnerKindForOperation(
   return "runner.progress";
 }
 
-export function encodeRunnerLine(message: WorkflowRunnerMessage | WorkflowRunnerResponse): Buffer {
+export function encodeRunnerLine(
+  message: WorkflowRunnerMessage | WorkflowRunnerResponse | WorkflowRunnerControl,
+): Buffer {
   const encoded = Buffer.from(`${canonicalJson(message)}\n`, "utf8");
   if (encoded.byteLength > MAX_WORKFLOW_RUNNER_PROTOCOL_MESSAGE_BYTES) {
     throw new Error("Runner protocol message exceeds 1 MiB");
@@ -207,8 +223,27 @@ export function parseRunnerMessage(line: Buffer | string): WorkflowRunnerMessage
   return value as WorkflowRunnerMessage;
 }
 
+export function encodeRunnerControlFrame(message: WorkflowRunnerControl): Buffer {
+  return encodeRunnerLine(message);
+}
+
 export function parseRunnerResponse(line: Buffer | string): WorkflowRunnerResponse {
+  return validateRunnerResponse(parseRunnerValue(line));
+}
+
+export function parseRunnerControlFrame(line: Buffer | string): WorkflowRunnerControl {
+  return validateRunnerControl(parseRunnerValue(line));
+}
+
+export function parseRunnerServerFrame(line: Buffer | string): WorkflowRunnerServerFrame {
   const value = parseRunnerValue(line);
+  if (value.schema === WORKFLOW_RUNNER_CONTROL_SCHEMA) {
+    return { kind: "control", control: validateRunnerControl(value) };
+  }
+  return { kind: "response", response: validateRunnerResponse(value) };
+}
+
+function validateRunnerResponse(value: Record<string, unknown>): WorkflowRunnerResponse {
   if (value.schema !== WORKFLOW_RUNNER_RESPONSE_SCHEMA)
     throw new Error("Invalid workflow runner response schema");
   requireText(value.messageId, "messageId");
@@ -219,6 +254,19 @@ export function parseRunnerResponse(line: Buffer | string): WorkflowRunnerRespon
     throw new Error("Runner response error must be text");
   }
   return value as WorkflowRunnerResponse;
+}
+
+function validateRunnerControl(value: Record<string, unknown>): WorkflowRunnerControl {
+  if (value.schema !== WORKFLOW_RUNNER_CONTROL_SCHEMA) {
+    throw new Error("Invalid workflow runner control schema");
+  }
+  if (value.kind !== "runner.cancel") throw new Error("Invalid workflow runner control kind");
+  requireText(value.runId, "runId");
+  requireText(value.runnerEpoch, "runnerEpoch");
+  if (!Number.isSafeInteger(value.generation) || (value.generation as number) <= 0) {
+    throw new Error("Runner control generation must be positive");
+  }
+  return value as WorkflowRunnerControl;
 }
 
 function parseRunnerValue(line: Buffer | string): Record<string, unknown> {

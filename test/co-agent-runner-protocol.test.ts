@@ -4,8 +4,12 @@ import { describe, expect, it, vi } from "vitest";
 import { WorkflowClient } from "../src/client/client.js";
 import { WorkflowServer } from "../src/server/server.js";
 import {
+  WORKFLOW_RUNNER_CONTROL_SCHEMA,
   WORKFLOW_RUNNER_STORE_OPERATIONS,
+  encodeRunnerControlFrame,
+  parseRunnerControlFrame,
   parseRunnerMessage,
+  parseRunnerServerFrame,
 } from "../src/server/workflow-runner-protocol.js";
 import { StateDatabase } from "../src/state/database.js";
 import { canonicalJson } from "../src/state/json.js";
@@ -204,6 +208,36 @@ function coAgentRows(databasePath: string, runId: string) {
 }
 
 describe("co-agent runner protocol", () => {
+  it("encodes and parses server cancellation control frames with launch identity", () => {
+    const frame = {
+      schema: WORKFLOW_RUNNER_CONTROL_SCHEMA,
+      kind: "runner.cancel" as const,
+      runId: "cancel-run",
+      generation: 2,
+      runnerEpoch: "runner-epoch-1",
+    };
+    const encoded = encodeRunnerControlFrame(frame);
+    const line = encoded.subarray(0, encoded.byteLength - 1);
+    expect(parseRunnerControlFrame(line)).toEqual(frame);
+    expect(parseRunnerServerFrame(line)).toEqual({ kind: "control", control: frame });
+    expect(() =>
+      parseRunnerControlFrame(
+        canonicalJson({
+          ...frame,
+          runnerEpoch: "",
+        }),
+      ),
+    ).toThrow(/runnerEpoch/u);
+    expect(() =>
+      parseRunnerControlFrame(
+        canonicalJson({
+          ...frame,
+          generation: 0,
+        }),
+      ),
+    ).toThrow(/generation/u);
+  });
+
   it("keeps the co-agent store operations on the private runner allowlist", () => {
     const operations = [
       "store.beginCoAgentLaunch",

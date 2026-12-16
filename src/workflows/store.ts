@@ -2283,6 +2283,27 @@ export class WorkflowRunStore {
 
   /** Marks the attempt closed and records why. Closing twice is a no-op. */
   closeCoAgentAttempt(runId: string, request: CoAgentCloseRequest): CoAgentAttemptRecord {
+    return this.closeCoAgentAttemptWithAuthority(runId, request, "claim");
+  }
+
+  /**
+   * Terminal-run cleanup close: allowed under a live cleanup claim or on a
+   * terminal run whose lease is no longer live. Reuses the same close write
+   * and event as every other close path so replay stays idempotent.
+   */
+  closeCoAgentAttemptAtTerminalCleanup(
+    runId: string,
+    request: CoAgentCloseRequest,
+  ): CoAgentAttemptRecord {
+    this.synchronizeRevision(runId);
+    return this.closeCoAgentAttemptWithAuthority(runId, request, "terminalCleanup");
+  }
+
+  private closeCoAgentAttemptWithAuthority(
+    runId: string,
+    request: CoAgentCloseRequest,
+    authority: "claim" | "operator" | "terminalCleanup",
+  ): CoAgentAttemptRecord {
     if (request.error !== undefined) assertCoAgentText(request.error, "co-agent error");
     return this.state.transaction(() => {
       const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
@@ -2292,7 +2313,12 @@ export class WorkflowRunStore {
         nodeId: current.nodeId,
         attemptId: request.attemptId,
         type: "co_agent_closed",
-        payload: { launchStatus: current.launchStatus, error: request.error ?? null },
+        payload: {
+          launchStatus: current.launchStatus,
+          error: request.error ?? null,
+          ...(authority === "operator" ? { operator: true } : {}),
+        },
+        authority,
         apply: (now) => {
           this.state.connection
             .prepare(
@@ -2316,33 +2342,7 @@ export class WorkflowRunStore {
    * the store only enforces the claim and the row guards.
    */
   closeCoAgentAttemptAsOperator(runId: string, request: CoAgentCloseRequest): CoAgentAttemptRecord {
-    if (request.error !== undefined) assertCoAgentText(request.error, "co-agent error");
-    return this.state.transaction(() => {
-      const current = this.requireCoAgentAttemptInRun(runId, request.attemptId);
-      if (current.launchStatus === "closed") return current;
-      this.commitCoAgentTransition({
-        runId: current.runId,
-        nodeId: current.nodeId,
-        attemptId: request.attemptId,
-        type: "co_agent_closed",
-        payload: {
-          launchStatus: current.launchStatus,
-          error: request.error ?? null,
-          operator: true,
-        },
-        authority: "operator",
-        apply: (now) => {
-          this.state.connection
-            .prepare(
-              `UPDATE co_agent_attempts
-               SET launch_status = 'closed', error = ?, updated_at = ?
-               WHERE attempt_id = ? AND launch_status <> 'closed'`,
-            )
-            .run(request.error ?? current.error, now, request.attemptId);
-        },
-      });
-      return this.requireCoAgentAttempt(request.attemptId);
-    });
+    return this.closeCoAgentAttemptWithAuthority(runId, request, "operator");
   }
 
   /**
@@ -2743,15 +2743,19 @@ export class WorkflowRunStore {
     /**
      * `claim` (default) is the runner path and requires the current run claim.
      * `operator` is the HCO-80 close path: it requires the run to be unclaimed,
-     * so an operator can never displace a live runner.
+     * so an operator can never displace a live runner. `terminalCleanup` is the
+     * server fallback path: it accepts a live cleanup claim or a terminal run
+     * whose lease is no longer live.
      */
-    authority?: "claim" | "operator";
+    authority?: "claim" | "operator" | "terminalCleanup";
     apply: (now: number) => void;
   }): void {
     const context = this.contextFor(options.runId);
     const run = this.requireRunRow(options.runId);
     if (options.authority === "operator") this.assertUnclaimedRun(run);
-    else this.assertWriteAuthority(run, context.revision);
+    else if (options.authority === "terminalCleanup") {
+      this.assertTerminalCleanupAuthority(run, context.revision);
+    } else this.assertWriteAuthority(run, context.revision);
     const revision = context.revision + 1;
     const now = Date.now();
     const at = new Date(now).toISOString();
@@ -4991,6 +4995,44 @@ export class WorkflowRunStore {
           : `until ${new Date(claim.expiresAt).toISOString()}`;
       throw new Error(
         `Workflow run ${run.runId} is still claimed by ${claim.ownerId} ${expiry}; the operator surface never overrides a run claim while that lease is live`,
+      );
+    }
+  }
+
+  /**
+   * Terminal cleanup close authority: the live run/control claim when one is
+   * available, otherwise an already terminal run whose lease is not live.
+   * Another runner's live claim is always refused.
+   */
+  private assertTerminalCleanupAuthority(run: RunRow, expectedRevision: number): void {
+    const authority = this.authorityProvider?.(run.runId);
+    if (authority !== undefined) {
+      this.assertWriteAuthority(run, expectedRevision);
+      return;
+    }
+    if (!isTerminalRunStatus(run.status)) {
+      throw new ClaimLostError(run.runId, "missingAuthority");
+    }
+    const lease = this.state.connection
+      .prepare(
+        "SELECT owner_id AS ownerId, expires_at AS expiresAt FROM leases WHERE resource_id = ?",
+      )
+      .get(run.resourceId);
+    if (!isRecord(lease)) throw new Error("Workflow run lease is missing");
+    const now = Date.now();
+    const ownerLive =
+      typeof lease.ownerId === "string" &&
+      lease.ownerId.length > 0 &&
+      (typeof lease.expiresAt !== "number" || lease.expiresAt > now);
+    if (ownerLive) {
+      throw new Error(
+        `Workflow run ${run.runId} is still claimed by ${String(lease.ownerId)}; terminal cleanup cannot close its co-agent attempts while another owner is live`,
+      );
+    }
+    const actualRevision = this.requireResourceRevision(run.resourceId);
+    if (actualRevision !== expectedRevision) {
+      throw new Error(
+        `Workflow run revision conflict: expected ${expectedRevision}, got ${actualRevision}`,
       );
     }
   }

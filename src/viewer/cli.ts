@@ -565,9 +565,11 @@ function readWorkflowInputArgument(value: string): unknown {
  * workflow server: `list` reads the durable attempt rows, `close` and `retry`
  * settle one row, and `adopt` binds one proven live worker to one row.
  *
- * The server owns the row and the run claim but never opens the transport state
- * root, so the operator's own client asks the terminal backend for the evidence
- * and then asks the server to write. `adopt` requires a live terminal whose name
+ * The server owns the row and the run claim; this operator path does not open
+ * the transport state root, so the operator's own client asks the terminal
+ * backend for the evidence and then asks the server to write. (Server terminal
+ * cleanup/cancellation reconciliation uses its lazy-loaded transport
+ * separately.) `adopt` requires a live terminal whose name
  * carries the attempt's identity; `retry` requires both listing scopes to answer
  * and every matching worker to be provably gone. A close and a retry then purge
  * the run's participant inbox in this client when the receipt says nothing is

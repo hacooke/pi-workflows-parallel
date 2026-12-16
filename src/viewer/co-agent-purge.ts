@@ -1,11 +1,12 @@
 /**
  * Post-close inbox purge for the operator command (HCO-80).
  *
- * The workflow server owns SQLite and the run claim, and it never opens the
- * `pi-co-agent` state root, so the only process that may purge a finished run's
- * participant inbox is the operator's own client. This module loads the
- * co-agent client lazily so CLI startup for unrelated commands does not import
- * the transport unless a purge is actually requested.
+ * The workflow server owns SQLite and the run claim. This operator close path
+ * does not open the `pi-co-agent` state root (server terminal cleanup and
+ * cancellation reconciliation use their own lazy-loaded transport separately),
+ * so the operator's own client purges a finished run's participant inbox here.
+ * This module loads the co-agent client lazily so CLI startup for unrelated
+ * commands does not import the transport unless a purge is actually requested.
  *
  * The purge is attempted only after the operator closed the last open row of a
  * terminal run. Terminal-run cleanup normally settles every row itself; this

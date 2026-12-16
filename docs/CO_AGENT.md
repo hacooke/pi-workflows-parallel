@@ -28,8 +28,10 @@ may pass backend-specific spawn options through `backendOptions`, but the
 workflow package does not import a backend module.
 
 The workflow runner is the only consumer of the worker report inbox. The
-workflow server owns SQLite, claims, and runner supervision; it never opens the
-`pi-co-agent` state root.
+workflow server owns SQLite, claims, and runner supervision. Ordinary runs and
+operator row commands never open the `pi-co-agent` state root; the server
+lazily loads the co-agent transport only for terminal cleanup or cancellation
+reconciliation of a run that durably recorded co-agent attempts.
 
 A co-agent worker is a separate Pi process. It does not share the origin Pi
 conversation, model history, or tool state. It receives the node prompt and the
@@ -1040,6 +1042,36 @@ The runtime interrupts and closes the worker according to retention, then
 records the close. A claimed runner that lost its claim stops instead of
 cleaning up another runner's worker.
 
+A server-driven `run.cancel` is a cooperative engine cancellation while the
+run claim stays live. The server sends the runner a validated `runner.cancel`
+control frame, keeps renewing the claim, and waits for the runner to unwind
+under its bounded cancel grace; it does not terminalize the queue or kill the
+runner first. The engine aborts the active node, waits for the co-agent
+teardown, runs the same terminal cleanup, and commits `run_cancelled` with its
+`coAgentInbox` result while cleanup writes are still authorized. Only after
+that grace expires does the server use the existing stop escalation
+(SIGTERM then SIGKILL). Cancellation during the launch/spawn race is handled by
+the same runtime: a worker spawned after the abort is discarded through the
+existing interrupt/close path and its row closes (or stays open with the
+blocker when the close is unproven); a row without a backend id remains
+findable by its deterministic attempt hash.
+
+If the runner exits or is killed before the engine commits its terminal event,
+the server runs the same idempotent terminal cleanup itself while its claim (or
+control claim) is live, then terminalizes the run with the cleanup result
+recorded on the cancellation event (`run.queue_cancelled` carries
+`coAgentInbox`, while the engine path records it on `run_cancelled`). The
+server's own terminal failure transitions (workflow load failure and missing
+submission) run the same cleanup under their claim before marking the run
+failed and record `coAgentInbox` on the failure event. While a control claim is
+held for pending or parked cleanup, the scheduler cannot claim that run and
+start a runner over the cleanup. The server lazily loads the co-agent transport
+only when the run has durable `co_agent_attempts` rows, so non-co-agent runs
+never load it. A failed or
+unproven close leaves the row open, keeps the run inbox, names the error in the
+cleanup result, and is never silently dropped; a repeated cancel performs one
+idempotent reconciliation pass that closes nothing already closed.
+
 Before the run goes terminal, the engine waits for that teardown, so a
 `cancelled`, `timed_out`, or `failed` run does not leave a worker the run can no
 longer see. The wait is bounded by `coAgentAbortCleanupGraceMs` (60 seconds by
@@ -1080,9 +1112,23 @@ The run inbox is purged only when a re-read of the durable rows leaves nothing
 open. The cleanup result is part of the terminal run event as
 `pi-workflows.co-agent-run-cleanup.v1`: `purged`, the `closed` attempts it
 settled, the `retained` attempts that still block it, and an `error` naming every
-reason, as `node:attempt:terminal:backend`. Running it again is safe: a second
-pass finds no open row, closes nothing, and retries the purge. Cleanup is best
-effort and never turns a terminal run into a failed one.
+reason, as `node:attempt:terminal:backend`. The engine records it on
+`run_cancelled` or `run_failed` using open rows even when a resumed run is
+cancelled before its co-agent node dispatches. The same result is attached to
+the server's `run.queue_cancelled` event when the server fallback terminalizes a
+run whose runner did not commit its own terminal event, and is returned in the
+cancel receipt. If a terminal cancellation event already committed without
+`coAgentInbox` evidence, or with retained/error evidence that a later
+reconciliation supersedes by proving the close and purge, the server records
+one `run.co_agent_terminal_cleanup` queue event carrying the newer
+`coAgentInbox` result. Running it again is safe: a second pass finds no open
+row, closes nothing, retries the purge, and appends no duplicate evidence. Cleanup is best effort and never
+turns a terminal run into a failed one.
+
+Close writes use the same `co_agent_closed` transition and event in every path.
+The terminal-cleanup authority accepts the live server claim or control claim
+for pre-terminal cleanup, or an already terminal run whose lease is no longer
+live for reconciliation; it refuses another runner's live claim.
 
 ## Viewer projection
 
@@ -1215,11 +1261,14 @@ still live keeps running and can recreate the participant inbox after a purge.
 When the receipt says the worker is still live, close it in its terminal backend
 first and then repeat the `close` command to purge the recreated mailbox.
 
-The workflow server never opens the transport state root, so the backend probe
-and the purge run in the operator's own client through the `pi-co-agent` API,
-and the purge outcome is part of the output: `purged`, `skipped` with the
-reason, or `failed` with the error. A skip never reads as a purge, and a purge
-never runs while another attempt could still report.
+The operator command's own client opens the transport state root, so its
+backend probe and purge run through the `pi-co-agent` API, and the purge outcome
+is part of the output: `purged`, `skipped` with the reason, or `failed` with the
+error. A skip never reads as a purge, and a purge never runs while another
+attempt could still report. Outside operator commands the server opens the
+transport only for terminal cleanup or cancellation reconciliation of a run
+that durably recorded co-agent attempts; ordinary runs and operator commands do
+not load it.
 
 ### Exact safety limits
 
@@ -1256,9 +1305,9 @@ never runs while another attempt could still report.
   only when the receipt reports the run terminal with no open attempt row left;
   another open attempt, a non-terminal run, a missing transport package, or a
   purge error all leave the mailbox in place and say so in the output. The
-  server never opens the transport state root and never runs a backend command,
-  and the engine's terminal-transition cleanup still applies its liveness probe
-  when it runs first.
+  operator command never runs a backend command, and the engine's
+  terminal-transition cleanup (or the server fallback for server-driven
+  cancellation) still applies its liveness probe when it runs first.
 
 ### HCO-80 review notes
 

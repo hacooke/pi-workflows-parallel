@@ -7,11 +7,15 @@ import { ServerProcessRegistry, type ProcessIdentity } from "./processes.js";
 import type { WorkflowRunnerLaunchEnvelope, RunnerOutcome } from "./state.js";
 import {
   MAX_WORKFLOW_RUNNER_PROTOCOL_MESSAGE_BYTES,
+  WORKFLOW_RUNNER_CONTROL_SCHEMA,
+  encodeRunnerControlFrame,
   encodeRunnerLine,
   parseRunnerMessage,
   type WorkflowRunnerMessage,
   type WorkflowRunnerResponse,
 } from "./workflow-runner-protocol.js";
+
+const CANCEL_EXIT_WAIT_MS = 2_000;
 
 export type WorkflowRunnerResult = SupervisedRunnerResult;
 
@@ -75,5 +79,25 @@ export class WorkflowRunnerSupervisor {
 
   async stop(outcome: RunnerOutcome = "cancelled"): Promise<void> {
     await this.supervisor.stop(outcome);
+  }
+
+  /**
+   * Cooperative cancellation: send the runner cancel control frame and give
+   * the engine its cleanup grace before escalating to the existing stop path.
+   */
+  async cancel(graceMs: number): Promise<{ exitedWithinGrace: boolean }> {
+    this.supervisor.sendControl(
+      encodeRunnerControlFrame({
+        schema: WORKFLOW_RUNNER_CONTROL_SCHEMA,
+        kind: "runner.cancel",
+        runId: this.envelope.runId,
+        generation: this.envelope.generation,
+        runnerEpoch: this.envelope.runnerEpoch,
+      }),
+    );
+    if (await this.supervisor.waitForExit(graceMs)) return { exitedWithinGrace: true };
+    await this.supervisor.stop("cancelled");
+    await this.supervisor.waitForExit(CANCEL_EXIT_WAIT_MS);
+    return { exitedWithinGrace: false };
   }
 }

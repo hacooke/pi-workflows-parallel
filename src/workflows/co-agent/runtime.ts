@@ -2,7 +2,11 @@ import { existsSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SpawnCoAgentParams } from "@hacooke/pi-co-agent";
-import { coAgentDisplayLabel, coAgentInboxKeyFromTerminal } from "../../state/co-agent.js";
+import {
+  CO_AGENT_RUN_CLEANUP_SCHEMA,
+  coAgentDisplayLabel,
+  coAgentInboxKeyFromTerminal,
+} from "../../state/co-agent.js";
 import { canonicalJson, type JsonValue } from "../../state/json.js";
 import { CancelledError, errorMessage, isClaimLostError, TimeoutError } from "../errors.js";
 import {
@@ -145,7 +149,7 @@ export const CO_AGENT_RETENTION_KEY_PREFIX = "co-agent:retention:";
 export const CO_AGENT_RETENTION_SCHEMA = "pi-workflows.co-agent-retention.v1";
 
 /** Versioned schema id of the terminal run-cleanup result. */
-export const CO_AGENT_RUN_CLEANUP_SCHEMA = "pi-workflows.co-agent-run-cleanup.v1";
+export { CO_AGENT_RUN_CLEANUP_SCHEMA };
 
 /** Publish a workflow update for the active attempt, keyed for idempotency. */
 export type CoAgentPublishUpdate = (
@@ -761,6 +765,7 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   // Before the row and the spawn: an identity message that beats the
   // registration can only be recognised once the run's directory is known.
   init.orchestrator.setSessionDir(session.sessionDir);
+  if (signal.aborted) throw abortError(signal);
   if (!init.relaunch) {
     await store.beginCoAgentLaunch(runId, {
       attemptId,
@@ -777,6 +782,8 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
   let worker: CoAgentWorker | undefined;
   let spawnedBackendId: string | undefined;
   try {
+    // A cancel that landed after the launch intent must not spawn a worker.
+    if (signal.aborted) throw abortError(signal);
     const spawned = await client.spawn(
       spawnParams({
         node,
@@ -811,6 +818,10 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
       );
     }
     worker = { backendId: spawned.value.backendId, terminalName, inboxKey };
+    // A cancel that landed while spawn was in flight owns this just-spawned
+    // worker: the existing launch-failure path closes it and the row through
+    // the same interrupt/close decision, or keeps the row open for cleanup.
+    if (signal.aborted) throw abortError(signal);
     await store.completeCoAgentLaunch(runId, {
       attemptId,
       backendId: worker.backendId,
@@ -820,6 +831,7 @@ async function launchWorker(init: LaunchOptions): Promise<CoAgentWorker> {
       // must say so explicitly for the store to accept the new identity.
       ...(init.relaunch ? { relaunch: true } : {}),
     });
+    if (signal.aborted) throw abortError(signal);
   } catch (error) {
     // Any throw between the launch intent and the recorded identity must leave
     // neither a live worker nor an open row. The worker is best-effort cleaned
